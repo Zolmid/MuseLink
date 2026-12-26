@@ -127,7 +127,7 @@ cmp "$tmp/home.html" "$tmp/server/public/index.html"
 tests=(cargo test --locked --manifest-path client/Cargo.toml --test local_cloudflare)
 "${tests[@]}" -- --list > "$tmp/scenarios"
 [[ "$(grep -c ': test$' "$tmp/scenarios")" -ge 16 ]]
-for scenario in enrollment::public_enrollment_confirms_once_then_creates_first_group governance::v2_governance_handoff_refreshes_reviews_and_closes_invalid_requests interrupted_worker_redelivery v2_all_writes v2_watch_zero_group_gets_private_hint_and_automatic_delivery; do
+for scenario in v2_private_named_handoff_and_membership_lifetime history_extra::v2_history_grants_across_reentry_and_replay enrollment::public_enrollment_confirms_once_then_creates_first_group governance::v2_governance_handoff_refreshes_reviews_and_closes_invalid_requests interrupted_worker_redelivery v2_all_writes v2_watch_zero_group_gets_private_hint_and_automatic_delivery; do
     grep -Fxq "$scenario: test" "$tmp/scenarios" || {
         echo "Required integration scenario missing: $scenario" >&2
         exit 1

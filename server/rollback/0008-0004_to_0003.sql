@@ -18,13 +18,13 @@ CREATE TEMP TABLE rollback_guard (
 INSERT OR ROLLBACK INTO temp.rollback_guard
 SELECT (SELECT count(*) FROM main.d1_migrations)=3
    AND (SELECT count(*) FROM v1.d1_migrations)=3
-   AND (SELECT count(*) FROM v2.d1_migrations)=7
+   AND (SELECT count(*) FROM v2.d1_migrations)=8
    AND (SELECT count(*) FROM main.d1_migrations WHERE name IN
         ('0001_directory.sql','0002_device_proofs.sql','0003_admin_forms.sql'))=3
    AND NOT EXISTS (SELECT name FROM main.d1_migrations EXCEPT SELECT name FROM v1.d1_migrations)
    AND NOT EXISTS (SELECT name FROM v1.d1_migrations EXCEPT SELECT name FROM v2.d1_migrations)
    AND (SELECT count(*) FROM v2.d1_migrations WHERE name IN
-        ('0004_self_service.sql','0005_admission.sql','0006_connection_reports.sql','0007_public_enrollment.sql'))=4
+        ('0004_self_service.sql','0005_admission.sql','0006_connection_reports.sql','0007_public_enrollment.sql','0008_connection_method.sql'))=5
    AND (SELECT count(*) FROM pragma_table_info('memberships','main'))=2
    AND (SELECT count(*) FROM pragma_table_info('chat_groups','main'))=2
    AND NOT EXISTS (SELECT 1 FROM pragma_foreign_key_check(NULL,'v1'))

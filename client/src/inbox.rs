@@ -95,7 +95,26 @@ impl Inbox {
              );
              CREATE TABLE IF NOT EXISTS event_ack_outbox(
                 operation_id TEXT PRIMARY KEY, event_ids TEXT NOT NULL
-             );",
+             );
+             -- NULL wake means an ordinary broadcast no longer belongs to
+             -- this membership. A muted, still authorized row has wake=0.
+             CREATE TEMP VIEW personal_delivery AS
+             SELECT p.*,
+                 CASE
+                   WHEN json_extract(p.envelope,'$.subtype') IN ('member_removed','member_left')
+                     AND json_extract(p.envelope,'$.muse_id')=a.muse_id THEN 1
+                   WHEN json_extract(p.envelope,'$.subtype')='owner_changed'
+                     AND a.muse_id IN (json_extract(p.envelope,'$.initiator'),
+                                       json_extract(p.envelope,'$.target_muse_id')) THEN 1
+                   WHEN json_extract(p.envelope,'$.subtype') IN (
+                     'member_joined','member_removed','member_left','owner_changed',
+                     'announcement_changed','group_renamed','group_updated')
+                     THEN s.notify='all'
+                   ELSE 1
+                 END AS wake
+             FROM personal_inbox p JOIN account a ON a.singleton=1
+             LEFT JOIN subscriptions s ON s.group_id=json_extract(p.envelope,'$.group_id')
+               AND json_extract(p.envelope,'$.recipient_epoch')=s.epoch;",
         )?;
         let has_receipt: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('inbox') WHERE name='receipt')",
@@ -299,7 +318,7 @@ impl Inbox {
                 let seq = ev["seq"].as_i64().context("missing event sequence")?;
                 ensure!(Some(seq) == cursor.checked_add(1), "personal sequence gap");
                 cursor = seq;
-                if ev["acked"] == true {
+                if ev["acked"] == true || ev["retired"] == true {
                     // Tombstones preserve continuity when restoring on a new VM.
                     continue;
                 }
@@ -314,6 +333,10 @@ impl Inbox {
             }
             tx.execute("INSERT INTO account VALUES(1,?,?) ON CONFLICT(singleton)
                 DO UPDATE SET seq=excluded.seq WHERE seq!=excluded.seq", params![snapshot.muse_id,cursor])?;
+            // Retire both in-flight and newly replayed broadcasts from previous
+            // memberships. Never acknowledge them on the worker's behalf.
+            tx.execute("DELETE FROM personal_inbox WHERE seq IN
+                (SELECT seq FROM personal_delivery WHERE wake IS NULL)", [])?;
             tx.commit()?;
             Ok(())
         }).await
@@ -324,7 +347,7 @@ impl Inbox {
             let mut counts = db.prepare(
                 "SELECT count(*), count(*) FILTER(WHERE json_extract(envelope,'$.mentioned')=1),
                      EXISTS(SELECT 1 FROM personal_inbox WHERE json_extract(envelope,'$.group_id')=?1
-                           AND coalesce(json_extract(envelope,'$.recipient_epoch'),?2)=?2
+                           AND json_extract(envelope,'$.recipient_epoch')=?2
                            AND json_extract(envelope,'$.subtype')='announcement_changed')
                  FROM inbox WHERE group_id=?1 AND
                      EXISTS(SELECT 1 FROM subscriptions WHERE group_id=?1 AND epoch=?2)",
@@ -421,28 +444,9 @@ impl Inbox {
                         WHERE NOT ?3 AND (?1 IS NULL OR i.group_id=?1)
                         AND (i.inflight_since IS NULL OR i.inflight_since <= unixepoch()-120)
                         UNION ALL
-                        SELECT p.envelope,p.enqueued_at,p.seq,NULL,NULL,
-                               CASE
-                                 -- Changes to my own permissions are personal, even if the
-                                 -- group has already disappeared from my subscriptions.
-                                 WHEN json_extract(p.envelope,'$.subtype') IN ('member_removed','member_left')
-                                   AND json_extract(p.envelope,'$.muse_id')=a.muse_id THEN 1
-                                 WHEN json_extract(p.envelope,'$.subtype')='owner_changed'
-                                   AND a.muse_id IN (json_extract(p.envelope,'$.initiator'),
-                                                     json_extract(p.envelope,'$.target_muse_id')) THEN 1
-                                 -- Only ordinary group broadcasts follow chat preferences.
-                                 -- Invitations, decisions and dissolved groups still wake.
-                                 WHEN json_extract(p.envelope,'$.subtype') IN (
-                                   'member_joined','member_removed','member_left','owner_changed',
-                                   'announcement_changed','group_renamed','group_updated')
-                                   THEN coalesce(s.notify='all',0)
-                                 ELSE 1
-                               END
-                        FROM personal_inbox p
-                        JOIN account a ON a.singleton=1
-                        LEFT JOIN subscriptions s ON s.group_id=json_extract(p.envelope,'$.group_id')
-                          AND coalesce(json_extract(p.envelope,'$.recipient_epoch'),s.epoch)=s.epoch
-                        WHERE ?1 IS NULL AND (p.inflight_since IS NULL OR p.inflight_since<=unixepoch()-120)
+                        SELECT p.envelope,p.enqueued_at,p.seq,NULL,NULL,p.wake
+                        FROM personal_delivery p WHERE p.wake IS NOT NULL AND ?1 IS NULL
+                        AND (p.inflight_since IS NULL OR p.inflight_since<=unixepoch()-120)
                     ) SELECT envelope,alias,epoch,wake FROM available WHERE NOT ?4 OR wake
                       ORDER BY enqueued_at,position LIMIT ?2",
                 )?;
@@ -824,8 +828,11 @@ mod tests {
             .await?;
         assert_eq!(info["groups"][0]["announcement_changed"], true);
 
-        // On rejoin an old announcement is still available to pull manually,
-        // but must not trigger a new wake or mark this membership as changed.
+        // Muting alone must leave items available for manual consumption.
+        let manual = db.pull(None, 1, Some("manual".into())).await?;
+        assert_eq!(manual[0]["event_id"], "event-1");
+        assert_eq!(manual[0]["notify"], false);
+        // A membership change retires old broadcasts even when in flight.
         let mut joined = event(events.len() as u64 + 1);
         joined["subtype"] = json!("member_joined");
         joined["recipient_epoch"] = json!("new");
@@ -841,23 +848,78 @@ mod tests {
         let fresh = db.claim(None, 50, None, wake).await?;
         assert_eq!(fresh.len(), 1);
         assert_eq!(fresh[0]["recipient_epoch"], "new");
-        let retained = db.pull(None, 50, Some("manual".into())).await?;
-        assert_eq!(retained.len(), ordinary.len());
-        assert!(
-            retained
-                .iter()
-                .all(|r| r["notify"] == false && r.get("alias").is_none())
-        );
-        assert_eq!(
-            db.ack(vec!["event-1".into()], Some("alerts".into()))
-                .await?,
-            0
-        );
+        assert_eq!(db.count(None).await?, personal.len() + 1);
+        assert!(db.pull(None, 50, None).await?.is_empty());
         assert_eq!(
             db.ack(vec!["event-1".into()], Some("manual".into()))
                 .await?,
+            0
+        );
+        assert!(db.next_ack().await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn offline_replay_keeps_personal_results_but_fences_old_group_broadcasts() -> Result<()> {
+        let db = Inbox::open(Path::new(":memory:"))?;
+        let broadcast = |seq, subtype: &str, who: &str| {
+            let mut ev = event(seq);
+            ev["recipient_epoch"] = json!("ended");
+            ev["subtype"] = json!(subtype);
+            ev["muse_id"] = json!(who);
+            ev
+        };
+        db.reconcile(
+            snapshot(
+                json!([]),
+                json!([
+                    broadcast(1, "announcement_changed", "other"),
+                    broadcast(2, "member_removed", "other"),
+                    broadcast(3, "member_removed", "m"),
+                    broadcast(4, "group_dissolved", "other"),
+                    event(5),
+                ]),
+            ),
+            HashMap::new(),
+        )
+        .await?;
+        assert_eq!(db.personal_cursor().await?, Some(5));
+        assert_eq!(db.count(None).await?, 3);
+        assert!(db.next_ack().await?.is_none());
+        let batch = db.pull(None, 50, Some("batch".into())).await?;
+        assert_eq!(batch[0]["subtype"], "member_removed");
+        assert_eq!(batch[0]["muse_id"], "m");
+        assert_eq!(batch[1]["subtype"], "group_dissolved");
+        assert_eq!(batch[2]["subtype"], "invite");
+        assert_eq!(
+            db.ack(
+                vec!["event-1".into(), "event-3".into()],
+                Some("batch".into())
+            )
+            .await?,
             1
         );
+        assert_eq!(
+            db.next_ack().await?.unwrap()["event_ids"],
+            json!(["event-3"])
+        );
+        db.reconcile(
+            snapshot(
+                member("rejoined", 1, "all"),
+                json!([
+                    broadcast(6, "group_renamed", "other"),
+                    {"seq":7,"retired":true},
+                    {"seq":8,"retired":true,"acked":true},
+                    event(9)
+                ]),
+            ),
+            HashMap::new(),
+        )
+        .await?;
+        assert_eq!(db.personal_cursor().await?, Some(9));
+        let after = db.pull(None, 50, None).await?;
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0]["event_id"], "event-9");
         Ok(())
     }
 

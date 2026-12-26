@@ -151,13 +151,17 @@ impl Bridge {
                 "Malformed or unsupported request",
             )]);
         };
-        if matches!(
+        let delivery = if matches!(
             request,
             Request::Pull { .. } | Request::Ack { .. } | Request::UnreadCount { .. }
-        ) && !self.remote.ready().await
-        {
-            return Ok(vec![error("offline", "Waiting for a verified directory")]);
-        }
+        ) {
+            let Some(guard) = self.remote.delivery_guard().await else {
+                return Ok(vec![error("offline", "Waiting for a verified directory")]);
+            };
+            Some(guard)
+        } else {
+            None
+        };
         let response = match request {
             Request::Ping => json!({"op":"pong"}),
             Request::Pull {
@@ -218,6 +222,7 @@ impl Bridge {
                     return Ok(vec![error("invalid_limit", "One batch has at most 50 IDs")]);
                 }
                 let count = self.db.ack(msg_ids, receipt).await?;
+                drop(delivery);
                 if count > 0 {
                     // The outbox survives shutdown, including after the server
                     // commits its ACK but before this process sees the response.

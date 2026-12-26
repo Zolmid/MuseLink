@@ -26,7 +26,7 @@ pub fn runtime_target(os: &str, arch: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-const CAPABILITIES: [&str; 8] = [
+const CAPABILITIES: [&str; 10] = [
     "groups",
     "personal_inbox",
     "history",
@@ -35,6 +35,8 @@ const CAPABILITIES: [&str; 8] = [
     "private_connection_handoff",
     "receipt_ack",
     "owner_approved_enrollment",
+    "private_connection_by_name",
+    "target_membership_epoch",
 ];
 const DOCUMENTS: [(&str, &str); 5] = [
     ("bootstrap.md", "docs/bootstrap.md"),
@@ -327,7 +329,7 @@ fn verify_manifest(
         "Release manifest has expired or is not yet valid"
     );
     ensure!(
-        m.service_origin == origin && m.websocket == ws && m.guide == path("bootstrap.md"),
+        m.service_origin == origin && m.websocket == ws,
         "Release origin mismatch"
     );
     let version = Version::parse(VERSION)?;
@@ -339,6 +341,10 @@ fn verify_manifest(
             && m.command_protocol == "/v1/command"
             && m.capabilities == CAPABILITIES,
         "Incompatible MuseLink release or protocol"
+    );
+    ensure!(
+        m.guide == path("bootstrap.md"),
+        "Unexpected release guide path"
     );
     let expected = inputs();
     ensure!(m.files.len() == expected.len(), "Incomplete release");
@@ -415,8 +421,18 @@ pub fn preview(
         "verified_files":manifest.files,"package":path(&package(target)),"guide":docs["bootstrap.md"],
         "templates":{"daemon_toml":daemon,"mcp":mcp,"hook_sh":docs["hook.sh"],"systemd_user":docs["muselink.service"]},
         "actions_performed":[],"owner_approval_required":[
+            format!("Install the client on the Muse {target} VM and create private config and queue directories"),
+            "Save the device key and enrollment binding on the VM with mode 0600",
+            "Enroll online with two display names. The owner confirms activation personally",
+            "Connect to the service and receive group and personal events",
+            "Enable the persistent user service. Request separate approval for lingering",
+            "Register MCP tools for normal turns and the wake worker",
+            "Schedule a hook that passes eligible messages to Muse wake"
+        ],
+        "owner_approval_required_zh_cn":[
             format!("在 Muse {target} 运行时安装客户端并创建配置和私有队列目录"),
-            "主人事先授权后自助申请注册，在 VM 保存 0600 设备密钥和绑定记录，由主人核对后激活",
+            "在 VM 内保存权限为 0600 的设备密钥和绑定记录",
+            "联网发送两个显示名申请注册，主人本人核对并确认激活",
             "开始连接服务和接收群消息、个人事件",
             "启用常驻或开机服务（如适用）",
             "登记一对一回合与 worker 的 MCP，允许调用群管理工具",

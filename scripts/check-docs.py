@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Check the public Markdown tree and paired MuseLink examples from the repo root."""
+
+import json
+import os
+import re
+import subprocess
+import sys
+from collections import defaultdict
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+LINK = re.compile(r"\[([^]]*)\](?:\(\s*|:\s+)(?:<([^>]+)>|([^\s)]+))")
+
+
+def chinese(page):
+    return page.with_suffix(".zh-CN.md")
+
+
+def scan(page, targets, errors):
+    """Collect local links and fenced examples separately, preserving exact bytes."""
+    links = set()
+    blocks = defaultdict(list)
+    lines = enumerate(page.read_bytes().decode().splitlines(keepends=True), 1)
+    for number, line in lines:
+        fence = re.match(r"^ {0,3}(`{3,}|~{3,})[ \t]*(\S*)", line)
+        if fence:
+            marker, language = fence.groups()
+            body = []
+            for _, content in lines:
+                end = content.strip()
+                if end.startswith(marker) and not end.strip(marker[0]):
+                    break
+                body.append(content)
+            else:
+                errors.append(f"{page}:{number}: unclosed code fence")
+            blocks[language.lower()].append((number, "".join(body)))
+            continue
+
+        # Inline links, images and reference definitions. Ignore example markup in code spans.
+        line = re.sub(r"`[^`]*`", "", line)
+        for label, quoted, plain in LINK.findall(line):
+            url = urlsplit(quoted or plain)
+            if url.scheme or url.netloc or not url.path:
+                continue
+            dest = Path(os.path.normpath(page.parent / unquote(url.path)))
+            if dest not in targets:
+                errors.append(f"{page}:{number}: missing public link target {dest}")
+            links.add((label, dest))
+    return links, blocks
+
+
+def shape(value):
+    """Keep operation names, keys, array shape and types while allowing translated text."""
+    if isinstance(value, dict):
+        return {k: v if k in ("op", "method") else shape(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [shape(v) for v in value]
+    return str if isinstance(value, str) else (type(value), value)
+
+
+def examples(page, blocks, errors):
+    commands = []
+    for start, body in blocks["json"]:
+        for number, line in enumerate(body.splitlines(), start + 1):
+            if not line.strip():
+                continue
+            try:
+                command = json.loads(line)
+                if not isinstance(command, dict):
+                    raise ValueError("expected a JSON object")
+                commands.append(shape(command))
+            except ValueError as exc:
+                errors.append(f"{page}:{number}: {exc}")
+    if not commands:
+        errors.append(f"{page}: missing JSON examples")
+    return commands
+
+
+def main():
+    paths = subprocess.check_output(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"]
+    ).decode().split("\0")
+    files = {Path(p) for p in paths if p and Path(p).is_file()}
+    targets = files | {parent for path in files for parent in path.parents}
+    errors = []
+    links, blocks = {}, {}
+    for page in sorted(files):
+        if page.suffix == ".md":
+            links[page], blocks[page] = scan(page, targets, errors)
+
+    readme = Path("README.md")
+    api = Path("docs/api.md")
+    bootstrap = Path("docs/bootstrap.md")
+    pages = {readme, api, bootstrap}
+    for page in links:
+        if page.parts[0] == "docs":
+            pages.add(page.with_name(page.stem.removesuffix(".zh-CN") + ".md"))
+    skill = Path("skills/muselink/SKILL.md")
+    if skill not in links:
+        errors.append(f"missing {skill}")
+
+    for page in sorted(pages):
+        pair = {"English": page, "简体中文": chinese(page)}
+        for source in pair.values():
+            if source not in links:
+                errors.append(f"missing {source}")
+                continue
+            for label, target in pair.items():
+                if (label, target) not in links[source]:
+                    errors.append(f"{source}: expected [{label}]({target.name})")
+
+    # A language switch must not conceal a page missing from its own navigation.
+    for root, edition in [(readme, pages), (chinese(readme), {chinese(p) for p in pages})]:
+        if root not in links:
+            continue
+        seen = set()
+        todo = [root]
+        while todo:
+            page = todo.pop()
+            if page in seen:
+                continue
+            seen.add(page)
+            todo.extend(dest for _, dest in links.get(page, ()) if dest in edition)
+        for page in sorted(edition - seen):
+            errors.append(f"{page}: unreachable from {root}")
+
+    if bootstrap in blocks and chinese(bootstrap) in blocks:
+        en_bash, zh_bash = (blocks[p]["bash"] for p in (bootstrap, chinese(bootstrap)))
+        if not en_bash or not zh_bash or not en_bash[0][1].strip() or en_bash[0][1] != zh_bash[0][1]:
+            errors.append("docs/bootstrap: first bash examples must exist and match exactly")
+    commands = []
+    if api in blocks and chinese(api) in blocks:
+        commands, translated = (examples(p, blocks[p], errors) for p in (api, chinese(api)))
+        if commands != translated:
+            errors.append("docs/api: JSON command examples differ in order or structure")
+
+    if errors:
+        sys.exit("\n".join(errors))
+    print(f"Checked {len(links)} Markdown files, {len(pages)} bilingual pairs "
+          f"and {len(commands)} API examples.")
+
+
+if __name__ == "__main__":
+    main()

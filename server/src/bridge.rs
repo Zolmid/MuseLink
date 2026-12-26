@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use worker::{Result, Url};
 
 pub fn cleanup(tx: &mut Tx<'_>, departing: Option<&str>) -> Result<()> {
-    tx.sql("UPDATE connections SET link=NULL WHERE group_id=?1 AND status='official' AND (?2='' OR initiator=?2 OR target_muse_id=?2)",&[tx.group,departing.unwrap_or_default()])?;
+    tx.sql("UPDATE connections SET link=NULL,handoff_closed=1,version=version+1 WHERE group_id=?1 AND status='official' AND handoff_closed=0 AND (?2='' OR initiator=?2 OR target_muse_id=?2)",&[tx.group,departing.unwrap_or_default()])?;
     tx.sql("UPDATE connections SET status='cancelled',link=NULL,version=version+1 WHERE group_id=?1 AND status='pending' AND (?2='' OR initiator=?2 OR target_muse_id=?2)",&[tx.group,departing.unwrap_or_default()])
 }
 fn forbidden() -> Value {
@@ -23,6 +23,23 @@ fn official_link(s: &str, origin: &str) -> bool {
                 && url.origin().ascii_serialization() != origin
         })
 }
+
+// Name-based pairing is an explicit alternative, never a fallback when a link
+// is missing. Only the two Muse runtimes can resolve an official display name.
+fn method<'a>(body: &'a Value, origin: &str) -> Option<(&'static str, &'a str)> {
+    match body.get("method").map(Value::as_str) {
+        None | Some(Some("link")) => {
+            let link = field(body, "official_link");
+            official_link(link, origin).then_some(("link", link))
+        }
+        Some(Some("name"))
+            if body.get("official_link").is_none() && body["target_confirmed"] == true =>
+        {
+            Some(("name", ""))
+        }
+        _ => None,
+    }
+}
 async fn common(tx: &Tx<'_>, other: &str) -> Result<bool> {
     Ok(other!=tx.actor && one(tx.db,"SELECT 1 AS ok FROM memberships a JOIN memberships b USING(group_id)
         JOIN chat_groups g USING(group_id) WHERE group_id=? AND a.muse_id=? AND b.muse_id=? AND dissolved_at IS NULL",
@@ -38,11 +55,22 @@ fn view(row: &Value, actor: &str) -> Value {
     };
     let initiator = row["initiator"] == actor;
     let mut value = json!({"request_id":row["request_id"],"group_id":row["group_id"],"version":row["version"],"status":status,
+        "method":row["method"],"side":if initiator{"initiator"}else{"recipient"},
         "peer_muse_id":row[if initiator{"target_muse_id"}else{"initiator"}],"expires_at":row["expires_at"],
         "official_status":"unverified","message":"请在官方渠道核实"});
     value["my_report"] = row[if initiator { "a_state" } else { "c_state" }].clone();
     if status == "official" {
         value["next_tool"] = json!("connection.list");
+        value["handoff_closed"] = json!(row["handoff_closed"] == 1);
+        if row["method"] == "name" && row["handoff_closed"] == 0 {
+            value["message"] = if initiator {
+                json!(
+                    "先核对官方列表和既有提交记录。仅首次发起且主人已明确核对目标时使用 connection.invite create，再请主人在官方界面确认。"
+                )
+            } else {
+                json!("等待对方主人在官方渠道确认发起。收到官方邀请后，由本方主人核对并接受。")
+            };
+        }
         if value["my_report"] == "pending" {
             value["message"] = json!("本人上次查询时官方邀请仍在等待，需在官方渠道重新核对");
         }
@@ -104,21 +132,37 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
     let op = field(b, "op");
     let target = field(b, "target_muse_id");
     if op == "connect_request" {
-        let link = field(b, "official_link");
-        if b["owner_authorized"] != true
-            || !official_link(link, tx.origin)
-            || !common(tx, target).await?
-        {
+        let Some((method, link)) = method(b, tx.origin) else {
             return Ok(forbidden());
+        };
+        if b["owner_authorized"] != true || !common(tx, target).await? {
+            return Ok(forbidden());
+        }
+        if let Some(epoch) = b.get("target_epoch") {
+            let Some(member) = one(
+                tx.db,
+                "SELECT epoch FROM memberships WHERE group_id=? AND muse_id=?",
+                &[g, target],
+            )
+            .await?
+            else {
+                return Ok(forbidden());
+            };
+            if epoch != &member["epoch"] {
+                return Ok(err(
+                    "conflict",
+                    "Refresh the group roster and confirm the target",
+                ));
+            }
         }
         if one(tx.db,"SELECT request_id FROM connections WHERE group_id=?1 AND ((initiator=?2 AND target_muse_id=?3) OR (initiator=?3 AND target_muse_id=?2)) AND status IN ('pending','official') AND expires_at>unixepoch()",&[g,a,target]).await?.is_some(){return Ok(err("pending_connection","Check the existing request"))}
         let rid = id("connect");
         let until = now() + 86400;
         tx.sql("UPDATE connections SET status='expired',link=NULL,version=version+1 WHERE group_id=? AND status IN ('pending','official') AND expires_at<=unixepoch()",&[g])?;
-        tx.sql("INSERT INTO connections(request_id,group_id,initiator,target_muse_id,link,expires_at) VALUES(?,?,?,?,?,?)",&[&rid,g,a,target,link,&until.to_string()])?;
-        tx.event(target,"connect_request",json!({"initiator":a,"target_muse_id":target,"request_id":rid,"version":1,"expires_at":until,"owner_decision_required":true}))?;
+        tx.sql("INSERT INTO connections(request_id,group_id,initiator,target_muse_id,link,expires_at,method) VALUES(?,?,?,?,nullif(?,''),?,?)",&[&rid,g,a,target,link,&until.to_string(),method])?;
+        tx.event(target,"connect_request",json!({"initiator":a,"target_muse_id":target,"request_id":rid,"method":method,"version":1,"expires_at":until,"owner_decision_required":true}))?;
         return Ok(
-            json!({"op":op,"group_id":g,"request_id":rid,"version":1,"status":"pending","delivery":"queued","expires_at":until}),
+            json!({"op":op,"group_id":g,"request_id":rid,"method":method,"version":1,"status":"pending","delivery":"queued","expires_at":until}),
         );
     }
     let rid = field(b, "request_id");
@@ -133,6 +177,8 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
     if op == "connect_link" {
         if sender
             || result["status"] != "official"
+            || row["method"] != "link"
+            || row["handoff_closed"] != 0
             || row["link"].is_null()
             || !common(tx, &peer).await?
         {
@@ -156,8 +202,15 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
         {
             match b["approve"].as_bool() {
                 Some(true) if common(tx, &peer).await? => {
-                    result["next_tool"] = json!("connection.invite accept");
-                    result["retrieve_with"] = json!("connect_link");
+                    if row["method"] == "link" {
+                        result["next_tool"] = json!("connection.invite accept");
+                        result["retrieve_with"] = json!("connect_link");
+                    } else {
+                        result["next_tool"] = json!("connection.list");
+                        result["message"] = json!(
+                            "已同意私下对接，待发起方主人在官方渠道确认，再由本方主人核对官方邀请。"
+                        );
+                    }
                     "official"
                 }
                 Some(false) => "declined",
@@ -216,7 +269,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
     tx.event(
         &peer,
         "connect_result",
-        json!({"request_id":rid,"version":next,"status":status,"peer_muse_id":a}),
+        json!({"request_id":rid,"version":next,"status":status,"peer_muse_id":a,"method":row["method"]}),
     )?;
     result["status"] = json!(status);
     result["version"] = json!(next);

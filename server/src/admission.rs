@@ -11,6 +11,29 @@ const AUDIT: &str =
     "INSERT INTO admission_audit(group_id,actor_id,op,result,subject_id,invite_id,application_id)
                      VALUES(?,?,?,?,?,?,?)";
 
+// A block in another Room can invalidate an invitation and its applications
+// between the preflight reads and this Room's batch. Recheck when inserting,
+// and compare the exact version on every later decision. The NOT NULL
+// constraints roll back the entire D1 batch (including events and receipt)
+// on a conflict. A conditional UPDATE alone would silently change zero rows.
+const ISSUE: &str = "INSERT INTO invitations(
+        invite_id,group_id,inviter_id,inviter_epoch,target_id,approved_by,code_hash,status,expires_at)
+    VALUES(?1,?2,?3,?4,NULLIF(?5,''),NULLIF(?6,''),NULLIF(?7,''),
+           CASE WHEN NOT EXISTS(SELECT 1 FROM invite_blocks
+             WHERE recipient_id=?5 AND source_id=?3) THEN ?8 END,?9)";
+const SET_DELIVERY: &str = "UPDATE invitations SET
+    owner_delivery=CASE WHEN ?1='owner' THEN ?2 ELSE owner_delivery END,
+    official_delivery=CASE WHEN ?1='official' THEN ?2 ELSE official_delivery END,
+    version=CASE WHEN version=?3 THEN version+1 END WHERE invite_id=?4";
+const ROTATE_CODE: &str = "UPDATE invitations SET code_hash=?1,
+    owner_delivery='generated',official_delivery='generated',
+    version=CASE WHEN version=?2 THEN version+1 END WHERE invite_id=?3";
+const SET_INVITATION: &str = "UPDATE invitations SET status=?1,
+    approved_by=CASE WHEN ?1='active' THEN ?2 ELSE approved_by END,
+    version=CASE WHEN version=?3 THEN version+1 END WHERE invite_id=?4";
+const SET_APPLICATION: &str = "UPDATE join_applications SET status=?1,
+    version=CASE WHEN version=?2 THEN version+1 END WHERE application_id=?3";
+
 fn invalid() -> Value {
     err("invalid_invite", "请核对邀请和接收者，或向邀请人索取新邀请")
 }
@@ -406,9 +429,20 @@ async fn create(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
     let invite = id("inv");
     let token = ready.then(code).transpose()?;
     let hash = token.as_deref().map(digest).unwrap_or_default();
-    tx.sql("INSERT INTO invitations(invite_id,group_id,inviter_id,inviter_epoch,target_id,approved_by,code_hash,status,expires_at)
-            VALUES(?,?,?,?,NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),?,?)",
-        &[&invite,tx.group,tx.actor,epoch,target,if tx.actor==owner {owner}else{""},&hash,status,&expires.to_string()])?;
+    tx.sql(
+        ISSUE,
+        &[
+            &invite,
+            tx.group,
+            tx.actor,
+            epoch,
+            target,
+            if tx.actor == owner { owner } else { "" },
+            &hash,
+            status,
+            &expires.to_string(),
+        ],
+    )?;
     audit(tx, status, target, &invite, "")?;
     let result = json!({"op":"invite_create","invite_id":invite,"group_id":tx.group,"version":1,"status":status,
         "expires_at":expires,"target_muse_id":tx.body["target_muse_id"]});
@@ -497,8 +531,8 @@ async fn update(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
             return Ok(stale());
         }
         tx.sql(
-            &format!("UPDATE invitations SET {col}=?,version=version+1 WHERE invite_id=?"),
-            &[outcome, invite],
+            SET_DELIVERY,
+            &[channel, outcome, &version.to_string(), invite],
         )?;
         audit(tx, &format!("{channel}_{outcome}"), target, invite, "")?;
         result["delivery"] = json!(outcome);
@@ -517,9 +551,8 @@ async fn update(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
             let token = code()?;
             notify_closed(tx, invite, "")?;
             tx.sql(
-                "UPDATE invitations SET code_hash=?,version=version+1,
-                      owner_delivery='generated',official_delivery='generated' WHERE invite_id=?",
-                &[&digest(&token), invite],
+                ROTATE_CODE,
+                &[&digest(&token), &version.to_string(), invite],
             )?;
             audit(tx, "reissued", target, invite, "")?;
             return present(tx, g, result, token, !target.is_empty()).await;
@@ -575,9 +608,8 @@ async fn update(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
         notify_closed(tx, invite, "")?
     }
     tx.sql(
-        "UPDATE invitations SET status=?1,version=version+1,
-            approved_by=CASE WHEN ?1='active' THEN ?2 ELSE approved_by END WHERE invite_id=?3",
-        &[next, tx.actor, invite],
+        SET_INVITATION,
+        &[next, tx.actor, &version.to_string(), invite],
     )?;
     audit(tx, next, target, invite, "")?;
     result["status"] = json!(next);
@@ -714,10 +746,7 @@ async fn decide_application(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
         }
     };
     audit(tx, next, applicant, invite, app)?;
-    tx.sql(
-        "UPDATE join_applications SET status=?,version=version+1 WHERE application_id=?",
-        &[next, app],
-    )?;
+    tx.sql(SET_APPLICATION, &[next, &version.to_string(), app])?;
     let result =
         json!({"op":op,"application_id":app,"version":version+1,"status":next,"group_id":tx.group});
     tx.event(
@@ -747,7 +776,7 @@ fn admit(
     let mut result =
         json!({"op":field(tx.body,"op"),"group_id":tx.group,"status":"joined","muse_id":candidate});
     if let Some((app, version)) = application {
-        tx.sql("UPDATE join_applications SET status='approved',version=version+1 WHERE application_id=?",&[app])?;
+        tx.sql(SET_APPLICATION, &["approved", &version.to_string(), app])?;
         tx.event(
             candidate,
             "application_result",
@@ -941,6 +970,66 @@ mod tests {
         )?;
         let count: i64 = db.query_row("SELECT count(*) FROM live_invitations", [], |r| r.get(0))?;
         assert_eq!(count, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_block_rolls_back_stale_issue_review_delivery_and_application()
+    -> rusqlite::Result<()> {
+        let mut db = fixture()?;
+        // Preflight saw an active invitation, a request to invite and an
+        // application, each at version 1. Simulate the other Room's block.
+        let issue = |id| [id, "g", "a", "legacy", "b", "a", "", "active", "4000000000"];
+        db.execute(ISSUE, issue("initial"))?;
+        db.execute_batch(
+            "INSERT INTO invitations(invite_id,group_id,inviter_id,inviter_epoch,target_id,status,expires_at)
+               VALUES('review','g','d','legacy','c','pending',unixepoch()+600);
+             INSERT INTO join_applications(application_id,group_id,applicant_id,invite_id,reason,status,expires_at)
+               VALUES('app','g','b','direct','','pending',unixepoch()+600);
+             INSERT INTO invite_blocks VALUES('b','a'),('c','d');
+             UPDATE invitations SET status='revoked',version=version+1 WHERE target_id IS NOT NULL;",
+        )?;
+        let hash = digest("unused");
+        for (statement, args) in [
+            (ISSUE, &issue("late")[..]),
+            (SET_INVITATION, &["active", "a", "1", "review"][..]),
+            (ROTATE_CODE, &[hash.as_str(), "1", "direct"][..]),
+            (SET_DELIVERY, &["owner", "queued", "1", "direct"][..]),
+            (SET_APPLICATION, &["cancelled", "1", "app"][..]),
+        ] {
+            let tx = db.transaction()?;
+            tx.execute(
+                "INSERT INTO personal(recipient,seq,event_id,subtype,detail)
+                        VALUES('b',1,'evt','group_invite','{}')",
+                [],
+            )?;
+            let failure = tx
+                .execute(statement, rusqlite::params_from_iter(args))
+                .unwrap_err();
+            assert_eq!(
+                failure.sqlite_error().map(|e| e.extended_code),
+                Some(rusqlite::ffi::SQLITE_CONSTRAINT_NOTNULL)
+            );
+            tx.rollback()?;
+        }
+        let count: i64 = db.query_row("SELECT count(*) FROM personal", [], |r| r.get(0))?;
+        assert_eq!(count, 0);
+        let state: String = db.query_row(
+            "SELECT status FROM join_applications WHERE application_id='app'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(state, "invalid");
+        // Unbound invitations remain available to other applicants.
+        db.execute(SET_DELIVERY, ["official", "queued", "1", "forward"])?;
+        db.execute(ROTATE_CODE, [hash.as_str(), "2", "forward"])?;
+        db.execute(SET_INVITATION, ["revoked", "a", "3", "forward"])?;
+        let version: i64 = db.query_row(
+            "SELECT version FROM invitations WHERE invite_id='forward' AND status='revoked'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(version, 4);
         Ok(())
     }
 }

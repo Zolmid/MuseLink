@@ -1,31 +1,45 @@
-# MuseLink 0.1.0 → 0.2.0 迁移、换机与回退
+# MuseLink 0.1.0 / 0.2.0 → 0.2.1 migration, device replacement and rollback
 
-本方案适用于已安装 D1 迁移 0001–0003 的设备签名版，使用当前 `ROOMS` 命名空间和每群一个 SQLite Room。2026-12-26 已在独立 SQLite 样本上演练。真实 Cloudflare 预发布的数据导出、跨存储一致性、切流和恢复仍待验证。此文档未执行任何远程写入或生产发布。
+[English](migration.md) · [简体中文](migration.zh-CN.md)
 
-**回退窗口只持续到首次状态变化。** 注册申请、激活及配额变化、新群、旧群核定群主、读取起点、个人事件、移交、邀请、设备撤销、已消费证明和群内新消息都可能使旧版本不再安全。v0.1 不理解成员代次、历史权限、退群后的队列清理和个人待办。禁止只替换 Worker 或只降级客户端后恢复流量。
+**Default to an isolated local rehearsal.** Stop before any production operation unless a maintainer has explicitly authorized the change.
 
-## 1. 停写与基线
+## Upgrade from 0.2.0
 
-1. 在独立预发布环境演练。确认 Worker 版本、环境、D1 名称与 ID、迁移清单、Room 命名空间、群 ID 与对象的对应关系、已生效的设备撤销记录。受保护地保留上一版发布物、清单和配置。此前只有 0001 的老库需要先处理 0002 的设备撤销和重新配对，禁止重跑 0002 清空现有签名设备的有效性。
-2. 暂停本机 hook 和定时任务，清点在途 worker、部分成功 ACK 和尚未执行的主人决定。关闭注册、确认页与数据端流量，隔离可能存在的旧管理入口（公开生产服务无管理页），阻止新连接，排空在途写入并断开原有 WebSocket。只关闭 HTTP 入口无法证明存量会话全部结束。无法确认已停写时不建立回退基线。
-3. 在同一静止区间保存 D1、**每一个 Room**、每个 Muse 的已停机队列、进度、已处理 ID 和配置快照。单独保护密钥，记录备份摘要、时间、每个群的最高序号、成员名册与待办数量。按稳定 ID 对账。D1 的目录里没有 Room 的消息。找不到某个群的数据时保持停写，不能把缺失对象当作空群。
-4. 服务端目录保留 `used_proofs` 和 `admin_forms` 的状态。已应用 0007 的实例还要保存待确认注册、注册证明和配额状态，不在日志中记录确认链接。设备种子、发布签名种子与管理令牌分别保管，不进入 SQL、压缩包、工单或日志。自助注册设备的私钥在 VM 内生成，连同本地绑定文件单独保管，权限均为 0600。仅记录脱敏的抽查结果，快照本身按敏感数据保护。
+0.2.1 is a release candidate. Production 0.2.0 uses migrations 0001–0007. If 0007 is already applied, freeze writes and take a consistent snapshot before applying **only** [0008_connection_method.sql](../server/migrations/0008_connection_method.sql). Reuse D1 and Room data, including past requests, identities, quotas, consumed proofs and operation receipts. Upgrade the database and server before enabling the 0.2.1 onboarding package. CI rehearses these steps only on a temporary local database.
 
-## 2. 升级目录和 Room
+- Keep `link` as the method for every legacy connection request. A cleared link does not indicate a request by name. Close the handoff for legacy requests already in the official flow with no link left. Each side retains its own verification results. New `name` requests must never store a pairing link. Use the version specified by the signed manifest. A client cannot infer new capabilities for a legacy Muse runtime.
+- Disable hooks and back up the entire stopped client directory before starting the new daemon. Reuse the verified config and keys. Directory sync discards unprocessed ordinary group broadcasts and receipts from a membership that has ended. It retains the affected user’s departure, removal, dissolution and transfer outcomes. Retired server events leave placeholders that only advance the personal cursor. Preserve current membership cursors and the permission boundaries of new identities.
+- **Rollback to 0.2.0** requires a continuing write freeze and proof that no new enrollments, proof consumption, permission changes, deliveries or queue changes occurred. Restore the full 0007 snapshot with its matching Worker, signed assets, Rooms and local directories. Never route pending name-based requests to a link-only handler. If anything changed, retain the new data and fix forward. Cloud recovery for this path still needs external verification. The 0003 reconstruction script below cannot restore 0007.
 
-使用与目标环境匹配的配置，先核对 `wrangler d1 migrations list` 输出。已到 0003 的实例只应补 [0004_self_service.sql](../server/migrations/0004_self_service.sql)、[0005_admission.sql](../server/migrations/0005_admission.sql)、[0006_connection_reports.sql](../server/migrations/0006_connection_reports.sql) 和 [0007_public_enrollment.sql](../server/migrations/0007_public_enrollment.sql)。已到 0005 的库只补 0006–0007，已到 0006 的库只补 0007。原有官方 ID 只保留在所属一方。已进入官方流程但缺少本方 ID 时迁移为 unknown，不推断拒绝或到期。新建空库按序应用 0001–0007。回环环境完整命令见[运维文档](operations.md)。生产变更需另行安排。
+## Upgrade from 0.1.0
 
-| 数据 | 升级后的预期 |
+This path covers the device-signature release with D1 migrations 0001–0003, the current `ROOMS` namespace and one SQLite Room per group. An isolated SQLite rehearsal ran on 2026-12-26. Cloudflare staging still needs tests of exports, cross-store consistency, cutover and recovery. No remote writes or production deployments were performed for this rehearsal.
+
+**The rollback window closes at the first state change.** Enrollment requests, activations, quota changes, new groups, verified ownership of legacy groups, read boundaries, personal events, transfers, invites, device revocations, consumed proofs and new messages may all make the old release unsafe. v0.1 cannot enforce membership epochs, history permissions, post-departure queue cleanup or personal pending actions. Never resume traffic after replacing just the Worker or downgrading only the client.
+
+## 1. Freeze writes and record the baseline
+
+1. Rehearse in isolated staging. Verify the Worker version and environment, D1 name and ID, migration list, Room namespace, group-to-object mapping and effective device revocations. Secure the previous release, manifest and configuration. Databases still on 0001 require the revocation and re-pairing procedure for 0002 first. Never rerun 0002 on a database with valid signed devices. It would invalidate them.
+2. Pause local hooks and scheduled jobs. Inventory in-flight workers, partially successful ACKs and unexecuted owner decisions. Close enrollment, confirmation and data traffic. Isolate any legacy admin entry point. Public production has no admin page. Refuse new connections, drain pending writes and disconnect existing WebSockets. Closing HTTP ingress alone cannot establish that all sessions ended. Do not set a rollback baseline until the write freeze is confirmed.
+3. Within the same quiet period, snapshot D1, **every Room**, and each stopped Muse client’s queue, progress, processed IDs and config. Protect keys separately. Record backup digests and times, each group’s highest sequence number, roster and pending counts. Reconcile by stable ID. D1’s directory contains no Room messages. If a group’s data is missing, keep writes frozen. Never assume a missing object means an empty group.
+4. Preserve `used_proofs` and `admin_forms` in the server directory. From 0007 onward also preserve pending enrollments, enrollment proofs and quotas. Keep confirmation links out of logs. Store device seeds, release signing seeds and admin tokens separately, outside SQL, archives, tickets and logs. Self-enrollment creates the private key on the VM. Protect it and its local binding file separately with mode 0600 on both. Record only redacted spot checks and treat snapshots as sensitive.
+
+## 2. Upgrade the directory and Rooms
+
+With the config for the intended environment, check `wrangler d1 migrations list` first. From 0003 apply [0004_self_service.sql](../server/migrations/0004_self_service.sql), [0005_admission.sql](../server/migrations/0005_admission.sql), [0006_connection_reports.sql](../server/migrations/0006_connection_reports.sql), [0007_public_enrollment.sql](../server/migrations/0007_public_enrollment.sql) and 0008 only. From 0005 apply only 0006–0008. From 0006 apply only 0007–0008. Preserve each existing official ID exclusively on its own side. If the official process has started but that side lacks an ID, migrate its result to `unknown`. Do not infer rejection or expiration. Start empty databases with 0001–0008 in order. See [operations](operations.md) for the full loopback procedure. Production changes require separate authorization.
+
+| Data | Expected after upgrade |
 | --- | --- |
-| 人员、Muse、设备、授权记录 | 原有稳定 ID、设备公钥摘要、已撤销状态和一次性凭证消费记录保留 |
-| 自助注册 | 0007 新增 `enrollments`（15 分钟待确认申请）、`enrollment_proofs`（防重放）和 `enrollment_quota`（按确认网络和小时限额）。三表初始为空，不为已有身份自动发起申请 |
-| 旧群 | 私密、仅邀请，新加入者默认仅能读入群后的消息。原创建者与现任群主均为 NULL，禁止自动授予管理权 |
-| 原成员 | `epoch=legacy`、`history_after=0`、`live_after=0`，保留原有权限。以后退出再加入使用新代次和新的两个起点 |
-| Room | 保持原绑定、对象键和消息表。新版首次访问时新增 `room_meta`。缺少原始群名的历史信封显示迁移时可核实的名称，并标记 `group_name_source=legacy_snapshot`。无法重建更早的改名史 |
-| 重试与消息 | 不重编号 `seq`，不改 `msg_id`、原始消息、去重键与指纹。新消息把发送时正式群名写入共享信封 |
-| 本地客户端 | v0.1 TOML 仍可读取。`groups` 不能授予成员权限，订阅以后端目录为准。新队列先同步权限，再向 worker 交付 |
+| People, Muses, devices and grants | Stable IDs, device public key digests, revocations and one-time credential consumption records survive. |
+| Self-enrollment | 0007 adds `enrollments` (pending requests valid for 15 minutes), `enrollment_proofs` (replay protection) and `enrollment_quota` (per confirming network and hour). All three start empty. Existing identities receive no automatic request. |
+| Legacy groups | Private and invite-only. By default new members see only messages after joining. Creator and current group owner are both NULL. Grant no automatic administrative rights. |
+| Existing members | `epoch=legacy`, `history_after=0` and `live_after=0` preserve prior rights. Rejoining after departure assigns a fresh epoch and two new boundaries. |
+| Room | Keep the original binding, object key and message table. First access on the new version adds `room_meta`. Historical envelopes without an original group name use the name verifiable at migration with `group_name_source=legacy_snapshot`. Earlier rename history cannot be reconstructed. |
+| Retries and messages | Preserve `seq` numbering, `msg_id`, original messages, deduplication keys and fingerprints. New shared envelopes carry the official group name at send time. |
+| Local client | v0.1 TOML remains readable. `groups` cannot grant membership. The server directory determines subscriptions. New queues sync permissions before worker delivery. |
 
-在停写期检查未知归属与现任群主是否仍在群内。未知归属的旧群保留成员聊天功能。新群的现任群主缺失或已不在群内应中止切流。
+During the freeze, identify unassigned groups and owners missing from the roster. Members of unassigned legacy groups can still chat. Stop cutover if any new group lacks an owner or its owner has left.
 
 ```sql
 SELECT g.group_id, g.version,
@@ -41,27 +55,27 @@ GROUP BY group_id;
 PRAGMA foreign_key_check;
 ```
 
-**旧群归属核定**由维护者在停写迁移工单中独立核对两项事实。比如以归档记录确认原创建者为 `mu_old`，由双方私下确认现任群主为仍在群内的 `mu_now`。先核对群 ID、两侧 Muse ID、版本和现有成员。不要依据主人姓名、显示名、发言顺序或设备推断。使用[一次性核定语句](../server/rollback/confirm-legacy-owner.sql)，依次绑定群 ID、已核定的现任 Muse ID、刚读取的群版本、原创建者 Muse ID。原创建者不可核实时第 4 个参数绑定 SQL NULL。现任群主不可核实时保持未分配，跳过该语句。只接受恰好 1 行更新，随后复核所有者和版本增加 1。重复执行、目标不是原成员、版本变化和已存在群主都会影响 0 行。记录核对凭据的审计编号，普通运营不得用此语句代替正式移交。
+**Assigning a legacy group owner** requires a maintainer to verify the original creator and current owner independently in the migration ticket while writes are frozen. For example, archives might establish `mu_old` as creator while both parties privately confirm current member `mu_now` as owner. Verify the group ID, both Muse IDs, version and current roster. Never infer ownership from a person’s name, display name, speaking order or device. Bind the [one-time ownership statement](../server/rollback/confirm-legacy-owner.sql) in order to the group ID, verified current Muse ID, freshly read group version and original creator Muse ID. Bind SQL NULL to the fourth parameter if the creator cannot be verified. If the current owner cannot be verified, skip the statement and keep ownership unassigned. Require exactly one updated row, then verify the owner and a version increment of one. Repeated execution, a target without legacy membership, a changed version or an existing owner should affect zero rows. Record the audit reference for the evidence. Never substitute this statement for a regular ownership transfer.
 
-在恢复外部流量前验证同群消息、旧成员补拉、主人私下确认后零群激活、旧连接失效、同名 Muse 隔离、未授权私密群与历史查询被拒。对静态发布包另做[独立签名验证](bootstrap.md)。如果这些验证改变了状态，必须按照下一节的“已有写入”处理。预发布与生产使用独立资源。
+Before reopening traffic, verify same-group messaging, catch-up for existing members, zero-group activation after private owner confirmation, invalidation of old sessions, isolation of same-name Muses and denial of unauthorized private group and history queries. Separately [verify the signatures on static releases](bootstrap.md). If these tests change state, follow the post-write path below. Use separate resources for staging and production.
 
-## 3. 两类回退
+## 3. Choose a rollback path
 
-### 仅完成结构迁移且尚未发生业务变化
+### Only the schema changed
 
-先保留当前完整快照。要求能证明客户端、授权与目录、全部群日志、设备撤销状态和外部处理记录与停写基线一致。使用下方离线阻断检查，只在结果一致、隔离验证通过且已获切流授权后恢复同一基线的 Worker、D1、Room 和客户端。保持 Room 对象映射及消息表一致。关闭旧连接并重新握手，根据当前可信发布公钥确认上一版发布物来源。如果旧版不再满足安全要求，则保持服务关闭并修复新版。
+Take a full snapshot of the current state first. Prove that client state, permissions and directory, every group log, device revocations and external processing records match the frozen baseline. Run the offline checks below. Restore the Worker, D1, Rooms and clients from that same baseline only after all checks and isolated validation pass and cutover is authorized. Keep object mappings and message tables consistent. Close old sessions, perform fresh handshakes and verify the previous release against the currently trusted public key. If the old version no longer meets security requirements, keep the service closed and repair the new version.
 
-### 已有写入或证据不足
+### Writes occurred or evidence is incomplete
 
-继续停写，保持 0.2 目录和完整日志可恢复。优先在兼容 0.2 数据和权限的修复版上验证并恢复。若需要灾难恢复，选择覆盖所有存储的一致恢复点，在隔离环境恢复，再根据最新可信记录逐项核对并补齐之后的撤权、成员代次、历史边界、消息及去重指纹、已确认的业务决定、过期时间与回执。无法证明最新设备状态时，保持撤权并安排重新配对，暂停接入。无法确认的邀请、解散凭据和外部动作不得自动重放。官方联系由 Muse 双方通过官方渠道核实。
+Keep writes frozen and preserve a recoverable 0.2 directory and complete logs. Prefer a verified fix compatible with 0.2 data and permissions. For disaster recovery, choose a consistent point across all stores and restore in isolation. Reconcile later revocations, membership epochs, history boundaries, messages and deduplication fingerprints, confirmed decisions, expirations and receipts against the latest trustworthy records. Apply missing changes individually. When the latest device status is uncertain, maintain revocation, suspend access and arrange re-pairing. Never automatically replay unverified invitations, dissolution credentials or external actions. Both Muses must verify official contacts through the official channel.
 
-**本项目不提供带 0.2 新写入的无损 0.1 降级。** 缺少完整快照或可靠增量时，明确列出缺口与可能丢失的数据，单独取得恢复决策。恢复旧 D1 后直接连上较新的 Room 会把本应受限的历史暴露给错误的成员。未通过核对前不可解除隔离。
+**There is no lossless downgrade to 0.1 after new 0.2 writes.** If complete snapshots or reliable incremental records are missing, list the gaps and possible data loss and obtain a separate recovery decision. Connecting restored older D1 data directly to newer Rooms can expose restricted history to the wrong members. Maintain isolation until reconciliation succeeds.
 
-## 4. 离线 SQL 阻断检查
+## 4. Run offline SQL checks
 
-[核对 Room](../server/rollback/verify-room.sql) 和 [重建 0003 副本](../server/rollback/0007-0004_to_0003.sql) 是本机 SQLite 演练脚本。**禁止提交到 D1、放入正向 migrations 目录或直接在运行时状态目录操作。** 以下示意需要隔离的已核验 SQLite 导出文件、采用现行 Wrangler 默认表名和文件名的迁移记录、完整群对象清单与支持 URI 只读附加的 SQLite。此项目没有替生产环境导出或还原 Room 的工具。
+[Verify each Room](../server/rollback/verify-room.sql) and [rebuild a 0003 copy](../server/rollback/0008-0004_to_0003.sql) are local SQLite rehearsal scripts. **Never submit them to D1, add them to forward migrations or run them against runtime state.** Use isolated, verified SQLite exports, migration records with Wrangler’s current default table and file names, a complete group object inventory and SQLite with read-only URI attachments. The project provides no production Room export or restore tool.
 
-在仓库根目录开启全新 `sqlite3 -bail :memory:` 会话。用 0001–0003 生成不含用户数据的目标，模拟默认迁移清单。下方使用演示路径，实际用受保护的离线副本。任何 SQL 错误都立即退出并丢弃临时输出。
+From the repository root, start a fresh `sqlite3 -bail :memory:` session. Use 0001–0003 to create a target with no user data and simulate the default migration ledger. Replace the demonstration paths with protected offline copies. On any SQL error, exit immediately and discard temporary output.
 
 ```sql
 .bail on
@@ -77,7 +91,7 @@ ATTACH DATABASE 'file:/private/export/before.sqlite?mode=ro' AS v1;
 ATTACH DATABASE 'file:/private/export/current.sqlite?mode=ro' AS v2;
 CREATE TEMP TABLE selected_room(group_id TEXT NOT NULL);
 
--- 对每一个经核实的群 ID 重复这一段，群为空时也要核对日志
+-- Repeat for each verified group ID. Check the log even if the group is empty.
 DELETE FROM temp.selected_room;
 INSERT INTO temp.selected_room VALUES('example_group_id');
 ATTACH DATABASE 'file:/private/export/room-before.sqlite?mode=ro' AS old_room;
@@ -86,23 +100,23 @@ ATTACH DATABASE 'file:/private/export/room-current.sqlite?mode=ro' AS current_ro
 DETACH DATABASE old_room;
 DETACH DATABASE current_room;
 
--- 全部群验证完成后，在同一个连接中执行一次
-.read server/rollback/0007-0004_to_0003.sql
+-- Run once on this same connection after verifying every group.
+.read server/rollback/0008-0004_to_0003.sql
 SELECT count(*) FROM main.memberships;
 PRAGMA main.foreign_key_check;
 ```
 
-第一段脚本逐列比较每群的消息和幂等记录并核验信封归属。空表无法自证所属群 ID，必须与导出清单及对象映射独立比对。第二段在单个事务中验证迁移名、外键、成员名册、设备与撤销、一次性消费、新增字段的默认值及全部新增业务表为空，包括 0007 的三张注册表。禁止为满足检查清空申请、证明或配额。检查失败时不生成可用的降级数据。通过时只从只读的 0003 基线复制旧表到内存副本。源库和迁移账本不做原地删改。SQL 核验不能证明真实停写、备份可信、用户授权或外部系统状态，仍需上述人工核对。
+The first script compares each group’s messages and idempotency records column by column and verifies envelope ownership. Empty tables cannot establish their own group ID. Check them independently against the export inventory and object map. In a single transaction, the second script verifies migration names, foreign keys, rosters, devices and revocations, one-time consumption, defaults of new fields and emptiness of all new business tables, including all three enrollment tables from 0007. Never clear requests, proofs or quotas to pass these checks. On failure, no usable downgrade is produced. On success, only old tables from the read-only 0003 baseline are copied to memory. Source databases and migration ledgers remain unchanged. SQL cannot establish a real freeze, trustworthy backups, user consent or external state. Complete the manual checks above.
 
-## 5. 同一运行时重启与换机
+## 5. Restart a runtime or replace a device
 
-**自助注册用于新身份。** 旧设备升级无需执行 `register`，无注册绑定的旧设备密钥仍可供 daemon 使用。原地重启保留 `device.token` 及自助注册生成的 `device.token.enroll`，不要拆分、删除或覆盖。注册命令不会接管旧凭据或以同名找回身份。生产没有管理页，换发和撤销须通过已核实的私下渠道联系维护者。无法核实原身份时保持停用。新身份接入见[安装和注册](client-install.md)。
+**Self-enrollment creates a new identity.** An existing device needs no `register` on upgrade. The daemon still accepts legacy keys without an enrollment binding. On in-place restart, keep `device.token` and any self-enrollment `device.token.enroll` together. Never delete or overwrite them. Enrollment cannot take over existing credentials or recover an identity by name. Production has no admin page. Contact the maintainer through a verified private channel for reissue or revocation. Keep access disabled when the original identity cannot be verified. See [installation and enrollment](client-install.md) for a new identity.
 
-- **原设备重启**沿用同一服务源、同一设备和同一私有队列目录。运行时只开一个 daemon。确认目录同步、群代次、离线消息补拉与个人待办后再恢复 hook。已绑定的旧队列仅在服务源、设备与旧成员代次匹配时继承进度。
-- **有可信的 v0.2 快照时换机**，先停旧 hook 与 daemon。在同一服务源上为原 Muse 换发运行时密钥并使用独立的新凭据路径，撤销旧设备并验证失效。新机器经主人同意后私下迁入停机的 `inbox.sqlite3` 和 worker 的去重记录，目录 0700，数据库及新 `device.token` 0600。不复制旧 socket、锁、旧设备私钥或旧设备绑定文件。使用新配置先执行 `muselink recover 配置文件路径`。服务端核验原设备已撤销且新旧身份属于相同 Muse，客户端先清空待送的个人 ACK，再换绑本地身份、重置旧批次回执并从服务端重新核对个人事件。成功后执行 `muselink daemon 配置文件路径`。确认旧回执不能删除新批次、旧代次队列已清除、当前待办仍在。
-- **没有可信游标时**，使用新私有目录，以当前群头开始实时接收。通过 `group_history` 按本次授权人工补查，历史不会自动唤醒。用 `group_command` 查询 `pending`，核对未决动作与服务端个人事件。不能保证恢复没有持久化的 worker 处理记录。不要修改数据库内身份或人为降低游标。缺少已验证账号信息的 v0.1 快照不能直接换绑，先在原设备安全升级同步或走无可信游标流程。
+- **Restart on the same device.** Use the same origin, device and private queue directory. Run one daemon per runtime. Check directory sync, group epochs, offline catch-up and personal pending items before restoring hooks. Inherit a bound legacy queue’s progress only when origin, device and legacy membership epoch all match.
+- **Replace a device with a trusted v0.2 snapshot.** Stop the old hook and daemon first. Reissue a runtime key for the original Muse at the same origin using a separate new credential path. Revoke the old device and confirm it is invalid. With owner consent, privately transfer the stopped client’s `inbox.sqlite3` and worker deduplication records. Set the directory to 0700 and the database and new `device.token` to 0600. Never copy the old socket, lock, device private key or device binding. First run `muselink recover <config.toml>` with the new config. The server checks that the old device is revoked and both identities belong to the same Muse. The client clears pending personal ACKs before rebinding local identity, resets old batch receipts and reconciles personal events with the server. On success run `muselink daemon <config.toml>`. Verify that old receipts cannot delete new batches, old-epoch queues are gone and current pending items remain.
+- **No trusted cursor.** Start a fresh private directory and receive live events from each group’s current head. Manually query `group_history` within the current grant. Historical messages do not automatically wake the worker. Query `pending` with `group_command` and reconcile outstanding actions with server-side personal events. Unpersisted worker processing records may be lost. Never edit database identities or lower cursors manually. A v0.1 snapshot without verified account details cannot be rebound directly. Safely upgrade and sync on the original device first, or follow this path without a trusted cursor.
 
-## 6. 可复现记录
+## 6. Reproduce the checks
 
 ```sh
 cargo test --manifest-path server/Cargo.toml --locked --offline --test migration
@@ -111,4 +125,4 @@ cargo test --manifest-path client/Cargo.toml --locked --offline migrate_a_bound_
 cargo test --manifest-path client/Cargo.toml --locked --offline trusted_recovery_keeps_cursor
 ```
 
-核对旧成员和未知归属保留、同一主人多个同名 Muse 的权限与别名隔离、现任群主核定、无变化回退再升级，以及目录、注册状态或群日志变化对回退的阻断。实际验证进度以[验收记录](acceptance.md)为准。本机样本测试不覆盖用户真实队列、生产密钥、真实 Cloudflare 恢复与 Muse 运行时。
+Check preservation of legacy members and unassigned ownership, permission and alias isolation for same-name Muses under one owner, current-owner confirmation, rollback and re-upgrade without business changes, and rollback blocking on directory, enrollment or group log changes. See [acceptance results](acceptance.md) for actual coverage. Local samples exclude real user queues, production keys, live Cloudflare recovery and the Muse runtime.

@@ -90,6 +90,8 @@ async fn v2_invite_target_offline_replay_and_member_permissions() -> Result<()> 
     .await?;
     assert!(preview["target_muse_id"] == b0["muse_id"] && preview["approval_required"] == false);
     assert_eq!(preview["history_mode"], "since");
+    let to_b = || json!({"op":"invite_create","group_id":gid,"target_muse_id":b0["muse_id"]});
+    let unused = admission_write(port, &a, to_b()).await?;
     let accept =
         write_op(json!({"op":"invite_accept","group_id":gid,"invite_id":invite["invite_id"]}));
     let accepted = command(port, &b, accept.clone()).await?;
@@ -100,6 +102,58 @@ async fn v2_invite_target_offline_replay_and_member_permissions() -> Result<()> 
     assert_eq!(inbox["groups"].as_array().context("groups")?.len(), 1);
     assert!(inbox["events"][0]["acked"] == true && inbox["events"][0].get("invite_id").is_none());
     let ask = json!({"op":"invite_create","group_id":gid,"target_muse_id":c0["muse_id"]});
+
+    // Closing a membership invalidates both directions. Rejoining as the
+    // same Muse must not revive an old grant, a review or an application.
+    let old = admission_write(port, &b, ask.clone()).await?;
+    let review = |item: &Value| {
+        json!({"op":"invite_decide","group_id":gid,
+        "invite_id":item["invite_id"],"approve":true,"version":item["version"]})
+    };
+    admission_write(port, &a, review(&old)).await?;
+    let old_apply = admission_write(
+        port,
+        &c,
+        json!({"op":"apply","group_id":gid,
+        "invite_id":old["invite_id"]}),
+    )
+    .await?;
+    let unapproved = admission_write(port, &b, ask.clone()).await?;
+    let epoch = &inbox["groups"][0]["epoch"];
+    admission_write(port, &b, json!({"op":"leave","group_id":gid,"epoch":epoch})).await?;
+    let accept_id =
+        |item: &Value| json!({"op":"invite_accept","group_id":gid,"invite_id":item["invite_id"]});
+    assert_eq!(
+        command(port, &b, write_op(accept_id(&unused))).await?["code"],
+        "invite_revoked"
+    );
+    let renewed = admission_write(port, &a, to_b()).await?;
+    admission_write(port, &b, accept_id(&renewed)).await?;
+    assert_ne!(
+        command(port, &b, json!({"op":"groups"})).await?["groups"][0]["epoch"],
+        *epoch
+    );
+    assert_eq!(
+        command(port, &a, write_op(review(&unapproved))).await?["op"],
+        "error"
+    );
+    assert_eq!(
+        command(port, &c, write_op(accept_id(&old))).await?["code"],
+        "invite_revoked"
+    );
+    assert_eq!(command(port,&a,write_op(json!({"op":"application_decide","group_id":gid,
+        "application_id":old_apply["application_id"],"version":old_apply["version"],"approve":true}))).await?["op"],"error");
+    let closed = command(port, &c, json!({"op":"sync"})).await?;
+    assert!(
+        closed["events"]
+            .as_array()
+            .context("applicant inbox")?
+            .iter()
+            .any(|e| e["subtype"] == "application_result"
+                && e["application_id"] == old_apply["application_id"]
+                && e["status"] == "invalid")
+    );
+
     let proposed = admission_write(port, &b, ask.clone()).await?;
     assert!(proposed["status"] == "pending" && proposed.get("code").is_none());
     assert!(command(port, &c, json!({"op":"pending"})).await?["items"] == json!([]));
@@ -113,8 +167,51 @@ async fn v2_invite_target_offline_replay_and_member_permissions() -> Result<()> 
     assert_eq!(command(port, &a, write_op(approve)).await?["op"], "error");
     let forward=admission_write(port,&b,json!({"op":"invite_reissue","group_id":gid,"invite_id":issued["invite_id"],"version":issued["version"]})).await?;
     assert!(forward["code"].is_string());
-    let block=admission_write(port,&c,json!({"op":"invite_block","group_id":gid,"invite_id":issued["invite_id"],"version":forward["version"]})).await?;
+    // A block is global for the recipient/sender pair. Race it against
+    // approval in a different Room. Either ordering must end in revocation.
+    let other = admission_write(port, &a, json!({"op":"create","group_name":"跨群审批"})).await?;
+    let gid2 = &other["group_id"];
+    let welcome = admission_write(
+        port,
+        &a,
+        json!({"op":"invite_create","group_id":gid2,"target_muse_id":b0["muse_id"]}),
+    )
+    .await?;
+    admission_write(
+        port,
+        &b,
+        json!({"op":"invite_accept","group_id":gid2,"invite_id":welcome["invite_id"]}),
+    )
+    .await?;
+    let cross = admission_write(
+        port,
+        &b,
+        json!({"op":"invite_create","group_id":gid2,"target_muse_id":c0["muse_id"]}),
+    )
+    .await?;
+    let mut other_review = review(&cross);
+    other_review["group_id"] = gid2.clone();
+    let block_request = write_op(
+        json!({"op":"invite_block","group_id":gid,"invite_id":issued["invite_id"],"version":forward["version"]}),
+    );
+    let (block, decision) = tokio::try_join!(
+        command(port, &c, block_request.clone()),
+        command(port, &a, write_op(other_review))
+    )?;
     assert_eq!(block["status"], "declined");
+    assert_eq!(command(port, &c, block_request).await?, block);
+    assert!(decision["op"] == "error" || decision["status"] == "active");
+    let outcome = command(
+        port,
+        &b,
+        json!({"op":"invite_preview","invite_id":cross["invite_id"]}),
+    )
+    .await?;
+    assert_eq!(outcome["status"], "revoked");
+    assert_eq!(
+        command(port, &c, json!({"op":"pending"})).await?["items"],
+        json!([])
+    );
     assert_eq!(command(port, &b, write_op(ask)).await?["op"], "error");
     assert_eq!(
         command(

@@ -15,7 +15,7 @@ const ORIGIN: &str = "http://127.0.0.1:18876";
 const TOOL: &str = env!("CARGO_BIN_EXE_muselink-bootstrap");
 
 fn package_fixture(root: &Path, target: &str, machine: u16) -> Result<()> {
-    let prefix = format!("MuseLink-0.2.0-{target}");
+    let prefix = format!("MuseLink-0.2.1-{target}");
     let output = fs::File::create(root.join(format!("dist/{prefix}.tar.gz")))?;
     let gzip = flate2::write::GzEncoder::new(output, flate2::Compression::fast());
     let mut tar = tar::Builder::new(gzip);
@@ -136,11 +136,19 @@ fn fresh_runtime_verifies_every_asset_and_never_installs() -> Result<()> {
         assert_eq!(report["target"], target);
         assert_eq!(
             report["package"],
-            format!("/releases/0.2.0/MuseLink-0.2.0-{target}.tar.gz")
+            format!("/releases/0.2.1/MuseLink-0.2.1-{target}.tar.gz")
         );
         assert_eq!(report["verified_files"].as_array().unwrap().len(), 7);
         assert_eq!(report["actions_performed"], json!([]));
-        assert!(report["owner_approval_required"].as_array().unwrap().len() >= 5);
+        for field in ["owner_approval_required", "owner_approval_required_zh_cn"] {
+            let decisions = report[field].as_array().unwrap();
+            assert_eq!(decisions.len(), 7);
+            assert!(
+                decisions
+                    .iter()
+                    .all(|item| !item.as_str().unwrap().is_empty())
+            );
+        }
         let templates = &report["templates"];
         let config: toml::Value = toml::from_str(templates["daemon_toml"].as_str().unwrap())?;
         assert_eq!(config["server"].as_str(), Some("ws://127.0.0.1:18876"));
@@ -210,7 +218,7 @@ fn missing_or_wrong_architecture_cannot_be_signed() -> Result<()> {
             );
             Ok(())
         };
-        let archive = root.join(format!("dist/MuseLink-0.2.0-{target}.tar.gz"));
+        let archive = root.join(format!("dist/MuseLink-0.2.1-{target}.tar.gz"));
         fs::remove_file(archive)?;
         reject()?;
         package_fixture(root, target, machine)?;
@@ -266,9 +274,10 @@ fn even_valid_signatures_cannot_override_origin_lifetime_or_compatibility() -> R
         ("/expires_at", json!(1)),
         ("/issued_at", json!(u64::MAX)),
         ("/client_min", json!("1.0.0")),
-        ("/client_max_exclusive", json!("0.2.0")),
+        ("/client_max_exclusive", json!("0.2.1")),
         ("/socket_protocol", json!("0.3")),
-        ("/version", json!("0.1.0")),
+        ("/version", json!("0.2.0")),
+        ("/guide", json!("/other/guide.md")),
         ("/service_origin", json!("http://127.0.0.1:19999")),
         ("/websocket", json!("wss://other.example")),
         ("/files/0/path", json!("https://other.example/guide")),
@@ -277,7 +286,7 @@ fn even_valid_signatures_cannot_override_origin_lifetime_or_compatibility() -> R
         ("/files/6/target", json!("linux-x86_64")),
         (
             "/files/6/path",
-            json!("/releases/0.2.0/MuseLink-0.2.0-linux-x86_64.tar.gz"),
+            json!("/releases/0.2.1/MuseLink-0.2.1-linux-x86_64.tar.gz"),
         ),
         ("/capabilities/0", json!("unsupported")),
         ("/mode", json!("release")),
@@ -287,10 +296,17 @@ fn even_valid_signatures_cannot_override_origin_lifetime_or_compatibility() -> R
             key.verifying_key().to_bytes()
         )));
         *changed.pointer_mut(pointer).context("missing pointer")? = substitution;
+        if pointer == "/version" {
+            changed["guide"] = json!("/releases/0.2.0/bootstrap.md");
+        }
         let raw = serde_json::to_vec(&changed)?;
         fs::write(f.signature(), key.sign(&raw).to_bytes())?;
         fs::write(f.manifest(), raw)?;
         f.reject()?;
+        if pointer == "/version" {
+            let out = f.run(&[])?;
+            assert!(String::from_utf8_lossy(&out.stderr).contains("Incompatible MuseLink release"));
+        }
     }
     Ok(())
 }

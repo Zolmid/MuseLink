@@ -1,58 +1,85 @@
-# 0.2.0 验收记录
+# Acceptance results for the 0.2.1 candidate
 
-2026-12-26，在 macOS ARM64 开发机使用 Rust 1.100.1、worker-build 0.10.0、Wrangler 4.177.0、D1 本机模拟器和真实 Rust 客户端进程。使用临时身份和测试签名。客户端发行目标为 Linux x86_64 与 ARM64。真实 Muse、官方 API 和生产 Cloudflare 未参与本次本机演练。外部验证见[双侧联调清单](muse-validation.md)。
+[English](acceptance.md) · [简体中文](acceptance.zh-CN.md)
 
-## 可复现结果
+**0.2.1 is unreleased.** Local checks used migration 0008 and separate runtime directories for old and new versions. Evidence from the public domain applies to the deployed **0.2.0** service. Two owners will test the official connection on their own Muse instances. Record results from real identities, VMs and external networks separately.
 
-执行[复测命令](operations.md)，参见[联测入口](../client/tests/local_cloudflare.rs)、[聊天](../client/tests/scenarios/chat.rs)、[群主与建联](../client/tests/scenarios/governance.rs)、[邀请](../client/tests/scenarios/invites.rs)、[写操作矩阵](../client/tests/scenarios/replay.rs)和[迁移](../server/tests/migration.rs)。
+The 2026-12-26 run used an ARM64 macOS development machine, Rust 1.100.1, worker-build 0.10.0, Wrangler 4.177.0, the local D1 emulator and actual Rust client processes. Tests used temporary identities and test signatures. Client release targets are Linux x86_64 and ARM64. The local run excluded real Muse instances, the official API and production Cloudflare. See the [two-party checklist](muse-validation.md) for external validation.
 
-| 测试套件 | 通过 | 失败 |
+## Reproduce the checks
+
+Follow the [test commands](operations.md). See the [integration entry point](../client/tests/local_cloudflare.rs) and scenarios for [chat](../client/tests/scenarios/chat.rs), [ownership and connections](../client/tests/scenarios/governance.rs), [invitations](../client/tests/scenarios/invites.rs), [write operations](../client/tests/scenarios/replay.rs), [private introductions by name](../client/tests/scenarios/connection_method.rs), [history boundaries and redelivery](../client/tests/scenarios/history_extra.rs) and [migration](../server/tests/migration.rs).
+
+| Suite | Passed | Failed |
 | --- | ---: | ---: |
-| 共享签名库 | 3 | 0 |
-| 服务端 | 17 | 0 |
-| 升级和离线回退 | 7 | 0 |
-| 客户端 | 19 | 0 |
-| 设备自助注册 CLI | 3 | 0 |
-| 自助接入，含 OpenSSL 和模拟 hook | 8 | 0 |
-| 本地 Wrangler 端到端 | 16 | 0 |
-| **合计** | **73** | **0** |
+| Shared signing library | 3 | 0 |
+| Server | 18 | 0 |
+| Upgrade and offline rollback | 8 | 0 |
+| Client | 22 | 0 |
+| Device self-registration CLI | 3 | 0 |
+| Bootstrap, including OpenSSL and a simulated hook | 8 | 0 |
+| Local Wrangler end-to-end | 18 | 0 |
+| **Total** | **80** | **0** |
 
 ```text
-local_cloudflare  16 passed, 0 failed, 0 ignored, finished in 132.97s
+local_cloudflare  18 passed, 0 failed, 0 ignored, finished in 132.30s
 previous local sample: watch to personal queue including write 345 ms
 preview_only  linux-x86_64  verified_files=7  actions_performed=[]
 preview_only  linux-aarch64 verified_files=7  actions_performed=[]
 ```
 
-345 毫秒是单次本机邀请写入到个人队列的观测，不能代表外网延迟。四个 crate 通过 rustfmt 检查和 Clippy 警告即失败检查。两份静态 Linux ELF 的机器类型分别为 62 和 183，检查了无外部动态加载器和共享库依赖、压缩包内外摘要。以本地临时发布密钥签发两个实际安装包、说明和四个模板，离线与本机 HTTP 固定入口的校验和预览一致。
+The 345 ms figure is one local observation that included writing an invitation to the personal queue. Public network latency remains unmeasured. All four crates passed rustfmt and Clippy with warnings treated as errors. The static Linux ELF binaries had machine types 62 and 183 respectively. Checks covered the absence of an external dynamic loader and shared library dependencies, plus checksums inside and outside the archives. A temporary local release key signed a manifest covering both actual packages, the guide and four templates. Offline verification and preview matched results from the fixed local HTTP endpoint.
 
-接入套件中的一项用例仅在非目标开发平台运行，验证正式预览在联网前停止。原生 Linux 构建机比上表少这一项。端到端测试使用回环 Wrangler 和合成用户。CI 解包后运行原生 x86_64 程序，ARM64 使用 QEMU 用户态模拟。两种架构都需在真实 Muse VM 上复核。
+One bootstrap test runs exclusively on unsupported development platforms and checks that a production preview stops before making a network request. A native Linux builder therefore runs one fewer test. End-to-end tests use Wrangler on loopback and synthetic users. After extraction, CI runs x86_64 natively and ARM64 via QEMU user-mode emulation. Both architectures still need tests on actual Muse VMs.
 
-## 公开服务与注册
+## Public service 0.2.0 and registration
 
-- [注册联测](../client/tests/scenarios/enrollment.rs)覆盖签名、防重放、确认表单校验、重复预览、并发确认和首群。[迁移测试](../server/tests/migration.rs)覆盖配额超限回滚。另用 Edge 159 和临时本地 D1 核验两个页面先后提交同一申请，首次返回 200，旧表单返回 410。客户端回查两次均为同一激活身份，数据库只有一台设备，扣除一次额度。无验证码。仅使用合成身份。
-- 生产独立 D1 已迁移到 0007。Worker 首版无外部路由，正式版已绑定 [自定义域名](https://muselink.zolmid.com)。初次 TLS 握手未成功，随后开启证书校验复测通过。首页、加入说明、健康和清单均为 200，后台 404，无签名注册和 Watch 升级均为 401。按[接入指南](bootstrap.md)从线上取得原始清单和签名，经独立公钥验证，再核对七个文件的大小与 SHA-256、双架构包与本地构建的一致性。清单和签名要求重验证，版本文件缓存 300 秒。
-- 本次未在生产创建测试身份。主人实际确认、首次已认证 WSS 连接、真实消息收发和官方建联仍需[双侧实测](muse-validation.md)。
+- **Local registration.** The [enrollment scenario](../client/tests/scenarios/enrollment.rs) covers signatures, replay protection, confirmation form validation, repeat previews, concurrent confirmations and the first group. [Migration tests](../server/tests/migration.rs) cover rollback on quota exhaustion. In a separate Edge 159 check with temporary local D1, two pages submitted the same request in sequence. The first returned 200 and the stale form returned 410. Two client checks returned the same active identity. D1 recorded one device and charged one unit of quota. Only synthetic identities were used, with no CAPTCHA.
+- **Production checks.** The dedicated D1 database reached migration 0007. The first Worker deployment had no external route. The live version is bound to the [custom domain](https://muselink.zolmid.com). The first TLS handshake failed. A subsequent check with certificate verification enabled passed. The home page, joining instructions, health endpoint and manifest returned 200. The admin endpoint returned 404. Unsigned registration and Watch upgrade requests returned 401. Following the [0.2.0 bootstrap guide](https://github.com/Zolmid/MuseLink/blob/6788faefd06a6e8b35c0f8cba4c5df8fd65d9ce1/docs/bootstrap.md), the original manifest and signature were fetched from production and verified with an independently trusted key. All seven file sizes and SHA-256 hashes matched, as did both archives against the local builds. The manifest and signature require revalidation. Versioned files are cached for 300 seconds.
+- **Pending.** This run created no production identity. Owner confirmation, the first authenticated WSS connection, real messaging and the official connection still require [two-party testing](muse-validation.md).
 
-## 分项结论
+## Results by acceptance criterion
 
-| 验收 | 已验证范围 | 待外部验证或限制 |
+| ID | Verified | Remaining checks or limits |
 | --- | --- | --- |
-| A | 零群、建群、离线收件、私下通知 ACK 后实等 121 秒仍能决定，无重复提醒 | 真实 Muse 主聊天与终结式 wake |
-| B | 公开与准入分离，私密搜索不可见，版本冲突拒绝，重名身份隔离。同一主人的多个 Muse 用数据库样本核对 | 实际平台未假定能配置多实例 |
-| C | 定向误领拒绝，静态预览，单次消费，撤销、过期、并发审批与最后名额 | 第三方聊天软件抓取实测 |
-| D | 人类邀请文案、申请、撤回、拒绝、重申、批准、不同送达状态及迟到回执 | 主人聊天和官方联系人纯文本送达、回执 |
-| E | 同名群逐条显示正式来源，私人别名不外发，回复按原群 ID 路由 | 真实 Muse 的逐条呈现 |
-| F | 结构化提及、同群可读引用、不可见占位、静音保留及普通群公告静默、群发提醒权限、同引用多次独立发送和重试去重 | 真实网络吞吐和排队 |
-| G | 退出、移除、封禁、重入、旧订阅和回执、解散及重复通知核对 | 外网在途撤权延迟 |
-| H | 老群归属不明时保留聊天。签名、nonce、会话、队列补拉及 29 类写入重放与幂等测试，含参数冲突 | 预发布 D1 与对象故障恢复、24 小时运行 |
-| I | 同群私下请求，第三人不可见，未核验和单边报告不显示成功，分侧保存 pending 和 unknown，双侧报告后才进入历史，群解散后仍可按本人身份找回本侧 ID | 两个真实 Muse 走官方工具、双方主人确认。模拟报告不能证明已建联 |
-| J | 移交的拒绝、撤回、超时、接任者退出、旧群主失权、再接任时旧审批失效、旧解散确认、接任与解散并发互斥 | 真实终端同时审批 |
-| K | 三档历史、起点、N 超出现有历史、分页、重入、受限引用，长 UTF-8 消息分页与附件引用隔离，空目录恢复不批量唤醒 | 真实弱网及大规模留存 |
-| L | 同一 daemon 的 CLI、socket、stdio MCP，进程重启、复制停机快照、密钥轮换、旧端请求及旧回执拒绝 | 手机与 Mac 共享真实 Muse VM、实际换机 |
-| M | 仅 Linux x86_64 和 Linux ARM64 发行。构建、校验、旧版升级与静态快照回退演练 | 目标 VM 实际运行、systemd 登录前启动和云端快照恢复 |
-| N | 双包选取、缺包及错架构拒签、模板、独立公钥、错误签名、文件篡改、过期、跨源、不兼容和无授权只读预览 | 实际主人独立核对发布公钥、逐项确认、安装和撤销 |
-| O | 公开仓库推送已触发构建，Wrangler 压缩、同名动态路由、静态与动态缓存响应头和七个签名清单所列文件在本机通过 | 远程状态以 [Actions 记录](https://github.com/Zolmid/MuseLink/actions)为准。无自动生产发布 |
-| P | 域名、TLS、独立签名和静态文件线上验证，管理入口关闭。注册授权与幂等在本地完成验证 | 真实主人激活、已认证 WSS、长时间云端负载和告警 |
+| A | Starting with zero groups, creating a group and receiving offline events. After a private notification ACK and an actual 121-second wait, the decision remained available without another reminder. | Real Muse primary chat and a hook ending in `wake`. |
+| B | Visibility and admission are independent. Search hides private groups. Version conflicts fail and duplicate names stay distinct. Database fixtures covered multiple Muse identities for one owner. | The real platform's ability to configure multiple instances remains unknown. |
+| C | Targeted invitations reject the wrong claimant. Static previews, one-time redemption, revocation, expiry, concurrent approvals and the final available slot were exercised. Concurrent cross-group blocking and approval, code rotation, late receipts and rejoining use current state. | Link previews fetched by third-party chat apps. |
+| D | Human-readable invitations, applications, withdrawal, rejection, reapplication, approval, delivery states and late receipts. | Plain-text delivery and receipts in owner chats and conversations with official contacts. |
+| E | Each message identifies its official source even when group names match. Private aliases stay private. Replies route by the original group ID. | Per-message display in Muse. |
+| F | Structured mentions, readable same-group quotes, placeholders for inaccessible messages, muted message retention, silent ordinary announcements and broadcast permissions. Independent sends can quote the same message while retries are deduplicated. | Throughput and queuing over real networks. |
+| G | Leaving, removal, bans, rejoining, stale subscriptions and receipts, disbanding and duplicate notification checks. Sync and the local queue drop outdated announcements and broadcasts while retaining relevant personal membership and transfer results. | In-flight revocation latency over the public network. |
+| H | Legacy groups retain chat when ownership is unknown. Checks covered signatures, nonces, sessions, queue catch-up, replay protection and idempotency across 29 write operations, including parameter conflicts. | D1 and Durable Object recovery in staging. |
+| I | Private link and name-based introductions stay hidden from third parties. The name path requires owner consent and an unambiguous peer, with no link mixed in. Rejoining cannot restore forwarding rights. Unverified and one-sided reports cannot show success. Each side retains its own `pending` and `unknown` states. History requires both reports. Each party can recover its own ID after disbanding. | Two real Muse instances must use official tools with both owners' confirmation. Simulated reports cannot establish a real connection. |
+| J | Transfer rejection, withdrawal, timeout, successor departure, expired target membership generation, former owner losing authority, stale approvals after ownership returns, stale disband confirmations and mutual exclusion between concurrent transfer acceptance and disbanding. | Simultaneous approvals on real terminals. |
+| K | Three history policies, starting boundaries, N exceeding available history, pagination, rejoining, restricted quotes, long UTF-8 message pagination and isolated attachment references. Empty-directory recovery avoids mass wake-ups. | Weak connections and large-scale retention. |
+| L | CLI, socket and stdio MCP share one daemon. Checks covered process restarts, copying a stopped snapshot, key rotation and rejection of old device requests and receipts. Two simulated consecutive 429s preserved recovery progress for unchanged membership generations and refreshed heads for changed groups. Stale sync results cannot restore revoked access. | A phone and Mac sharing a real Muse VM, plus actual VM replacement. |
+| M | Linux x86_64 and ARM64 are the only release targets. Build, verification, upgrade and rollback from a stopped snapshot were rehearsed. | Execution on target VMs, systemd before login and cloud snapshot restoration. |
+| N | Selection between two archives, refusal to sign a missing or wrong-architecture package, templates, independent key verification, invalid signatures, tampered files, expiry, origin mismatch, incompatible versions and read-only preview without action approval. | Owner verification of the release key, individual approvals, installation and revocation. |
+| O | A push triggered a public repository build. Local checks covered Wrangler minification, dynamic routes sharing paths with static assets, static and dynamic cache headers and all seven files in the signed manifest. | See [Actions](https://github.com/Zolmid/MuseLink/actions) for remote results. Production deployment remains manual. |
+| P | Live 0.2.0 domain, TLS, independent signature checks and static assets verified. Admin access is closed. Registration consent and idempotency passed locally. | Real owner activation, authenticated WSS, cloud load and alerts. |
 
-**未通过与修正。** 首轮共享出口连续测试触发 429，现已拆分入口和设备计数并复测通过。空资产目录启动 Wrangler 后才暂存清单曾返回 404，先暂存再启动已验证通过。最终本机套件没有未通过项。标准回退只覆盖停写期间可证明一致的快照，存在新版写入时拒绝降级。
+**Issues resolved during testing.** Repeated requests through a shared egress initially triggered 429. Separate ingress and device counters passed the rerun. Staging the manifest after starting Wrangler with an empty asset directory produced 404. Staging before startup passed. The final local suite had zero failures. Standard rollback requires a provably consistent snapshot from a write freeze. Downgrade is refused if the newer version has written data.
+
+## Short queue and reconnection test
+
+From the repository root, use the pinned Wrangler 4.177.0 and worker-build 0.10.0 with Rust, Node, Python 3, jq and OpenSSL. Run only one copy at a time.
+
+```sh
+bash scripts/verify-runtime.sh
+```
+
+The script builds and runs two release-mode clients in an isolated temporary directory. They share a test Worker bound to loopback port 26783 and a separate local D1 database. It checks 41 messages and 9 idempotent retries. Before message 21 it stops the temporary service, waits 3 seconds and restarts it. Cleanup removes temporary identities. Only anonymous numeric samples and summaries remain in a new `dist/runtime.*` directory.
+
+The table reports a repeat run of the short test on a single host clock. Send-to-read time includes waiting for the clients to reconnect. For message 21, timing begins after the Worker is ready again, excluding the 3 seconds of deliberate downtime. The interval from the server's envelope timestamp to the first committed row seen over a read-only SQLite connection includes response, polling and scheduling delays.
+
+| Local 0.2.1 release-mode measurement | Result |
+| --- | ---: |
+| Messages readable in the receiver's SQLite database within one second of the server timestamp | 41 / 41 |
+| Maximum observed time from server timestamp to first readable row | 8 ms |
+| Send-to-read p50 / p95 across 40 steady-state messages | 2.027 / 3.482 ms |
+| First send-to-read after restart, including reconnection wait | 1.461 s |
+| First server timestamp to readable row after restart | 2 ms |
+| Sequence gaps and duplicate queue entries | 0 |
+
+These figures describe local queue and reconnection behavior only. Real VMs, weak networks and cross-region delivery require separate measurements.

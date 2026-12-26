@@ -6,7 +6,7 @@ use rusqlite::{Connection, Result, params};
 use std::{fs, path::PathBuf};
 use uuid::Uuid;
 
-const MIGRATIONS: [(&str, &str); 7] = [
+const MIGRATIONS: [(&str, &str); 8] = [
     (
         "0001_directory.sql",
         include_str!("../migrations/0001_directory.sql"),
@@ -35,10 +35,14 @@ const MIGRATIONS: [(&str, &str); 7] = [
         "0007_public_enrollment.sql",
         include_str!("../migrations/0007_public_enrollment.sql"),
     ),
+    (
+        "0008_connection_method.sql",
+        include_str!("../migrations/0008_connection_method.sql"),
+    ),
 ];
 const OWNER: &str = include_str!("../rollback/confirm-legacy-owner.sql");
 const CHECK_ROOM: &str = include_str!("../rollback/verify-room.sql");
-const RESTORE: &str = include_str!("../rollback/0007-0004_to_0003.sql");
+const RESTORE: &str = include_str!("../rollback/0008-0004_to_0003.sql");
 
 fn apply(db: &Connection, from: usize, to: usize) -> Result<()> {
     db.execute_batch(
@@ -233,7 +237,7 @@ fn no_change_rebuilds_an_isolated_v1_copy_and_allows_reupgrade() -> Result<()> {
     out.execute_batch(CHECK_ROOM)?;
     out.execute_batch(RESTORE)?;
     assert_eq!(scalar(&out, "SELECT count(*) FROM main.d1_migrations")?, 3);
-    assert_eq!(scalar(&out, "SELECT count(*) FROM v2.d1_migrations")?, 7);
+    assert_eq!(scalar(&out, "SELECT count(*) FROM v2.d1_migrations")?, 8);
     for table in [
         "people",
         "muses",
@@ -362,7 +366,7 @@ fn old_official_reports_keep_private_ids_without_guessing() -> Result<()> {
         ("new", "unreported", "unreported"),
     ] {
         let n: i64 = db.query_row(
-            "SELECT count(*) FROM connections WHERE request_id=? AND a_state=? AND c_state=?",
+            "SELECT count(*) FROM connections WHERE request_id=? AND a_state=? AND c_state=? AND method='link'",
             [id, own, peer],
             |row| row.get(0),
         )?;
@@ -397,5 +401,43 @@ fn activation_quota_and_one_use_proposal_are_transactional() -> Result<()> {
     }
     assert_eq!(scalar(&db, "SELECT count(*) FROM enrollments")?, 1);
     assert_eq!(scalar(&db, "SELECT accepted FROM enrollment_quota")?, 10);
+    Ok(())
+}
+
+#[test]
+fn named_handoffs_do_not_infer_a_method_from_link_retention() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    legacy(&db)?;
+    apply(&db, 3, 7)?;
+    db.execute_batch(
+        "INSERT INTO connections(request_id,group_id,initiator,target_muse_id,status,expires_at)
+      VALUES('old','g','ma','mb','verified',100)",
+    )?;
+    apply(&db, 7, 8)?;
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM connections WHERE method='link' AND link IS NULL"
+        )?,
+        1
+    );
+    db.execute_batch(
+        "INSERT INTO connections(request_id,group_id,initiator,target_muse_id,method,expires_at)
+      VALUES('new','g','mb','mc','name',100)",
+    )?;
+    assert!(
+        db.execute(
+            "UPDATE connections SET link='invalid' WHERE request_id='new'",
+            []
+        )
+        .is_err()
+    );
+    assert!(
+        db.execute(
+            "UPDATE connections SET method='unknown' WHERE request_id='new'",
+            []
+        )
+        .is_err()
+    );
     Ok(())
 }

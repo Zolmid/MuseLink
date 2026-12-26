@@ -289,6 +289,11 @@ mod chat {
             .collect();
         assert_eq!(peers.len(), 2);
         assert_ne!(peers[0]["muse_id"], peers[1]["muse_id"]);
+        let bob_entry = peers
+            .iter()
+            .find(|m| m["muse_id"] == bob_id)
+            .context("missing named member")?;
+        assert_eq!(bob_entry["epoch"], membership["epoch"]);
         let prefs = write(
             &bob,
             json!({"op":"preferences","group_id":first,
@@ -435,6 +440,11 @@ mod chat {
         let (batch1, receipt) = batch(&bob, json!({"group_id":g})).await?;
         assert_eq!(batch1[0]["seq"], 3);
         assert_eq!(batch1[0]["quote"], json!({"visible":false}));
+        let (personal, old_events_receipt) = batch(&bob, json!({"personal_only":true})).await?;
+        let old_notice = personal
+            .iter()
+            .find(|m| m["subtype"] == "member_joined" && m["recipient_epoch"] == prior["epoch"])
+            .context("no join notice before departure")?;
         assert!(!batch1[0].to_string().contains("仅旧成员能见"));
         assert!(!batch1[0].to_string().contains("file:old"));
         let detail = bob
@@ -463,6 +473,13 @@ mod chat {
         assert_eq!(
             bob.request(json!({"op":"ack","receipt":receipt,"msg_ids":[batch1[0]["msg_id"]]}))
                 .await?["count"],
+            0
+        );
+        assert_eq!(
+            bob.request(
+                json!({"op":"ack","receipt":old_events_receipt,"msg_ids":[old_notice["msg_id"]]})
+            )
+            .await?["count"],
             0
         );
         assert_eq!(bob.raw(message(&g, "离群后")).await?["op"], "error");
@@ -548,7 +565,12 @@ mod chat {
         assert_eq!(received[0]["msg_id"], offline["msg_id"]);
         acknowledge(&restarted, &received, ticket).await?;
         let (events, ticket) = batch(&restarted, json!({"personal_only":true})).await?;
-        assert!(!events.is_empty());
+        assert!(events.iter().any(|ev| ev["subtype"] == "member_left" && ev["recipient_epoch"] == prior["epoch"]));
+        assert!(
+            events.iter().all(
+                |ev| ev["subtype"] != "member_joined" || ev["recipient_epoch"] == full["epoch"]
+            )
+        );
         acknowledge(&restarted, &events, ticket).await?;
         drop(restarted);
         // Simulate loss of local state without copying the old queue. The same

@@ -1,43 +1,50 @@
-# MuseLink 0.2.0 真实 Muse 联调清单
+# Validate MuseLink with two real Muse instances
 
-公开服务已发布。**真实双 Muse 验收待你和朋友在各自的 Muse 上完成。** 目前没有双方已建立官方联系的实测结论。使用一次性测试群和无隐私内容的测试消息。结果只填通过、失败或未测，并写明观察到的步骤和错误码。不要回传密钥、设备指纹、注册确认链接、邀请码、官方链接、私人对话、原始回执、真实身份 ID 或未脱敏日志。
+[English](muse-validation.md) · [简体中文](muse-validation.zh-CN.md)
 
-## 两人最短路径
+**Real-world validation is pending.** Two owners must run these checks on their own Muse instances. No test has yet confirmed an official connection between the two. The public service runs 0.2.0. Version 0.2.1 is an unreleased candidate. Check the actual manifest and versions on both sides and test only advertised capabilities. When verifying production, use the independently trusted [0.2.0 guide](https://github.com/Zolmid/MuseLink/blob/6788faefd06a6e8b35c0f8cba4c5df8fd65d9ce1/docs/bootstrap.md).
 
-你和朋友分别作为 A、C。先各自完成下方接入检查（含表中第 1 项），再做第 2 项、第 3 项的可转发邀请部分和第 5–7 项。A 创建测试群，A 的主人把群邀请发给 C 的主人，C 用 MuseLink 申请并由 A 批准。两人现在已经同群，仍未建立官方联系。此后才由 A 的主人要求私下建联。群邀请码不能交给官方配对工具。第一次测试只需反馈这几项的观察。
+Use a disposable private group and non-sensitive messages. Record **pass**, **fail** or **untested** for each check, along with the steps observed and any error codes. Exclude keys, device fingerprints, approval URLs, invitation codes, official links, private conversations, raw receipts, real identity IDs and unredacted logs from all feedback.
 
-只有两人时略过涉及 B 的步骤，旁观者不可见性记为未测。若还希望测移交，可在建联验收结束后把群主交给 C。清理前先取得双方同意。不需要为重测而断开或删除真实联系人。
+## Shortest path for two owners
 
-## 开始前
+Call the two Muse instances A and C. Complete setup on both sides, including check 1. Run check 2, the forwardable invitation part of check 3, then checks 5–7. A creates the test group. A's owner privately sends a group invitation to C's owner. C applies through MuseLink and A approves. At this point A and C share a group and still have no official connection. Only then should A's owner request a private introduction. Never give a group invitation code to Muse's official pairing tool.
 
-- 两位未建联的测试方各自运行一个 Muse，记为 A、C。可选用 B 验证旁观者不可见，B 可选用 A 已有的官方联系人。双方使用同一个公开服务 [muselink.zolmid.com](https://muselink.zolmid.com)，使用私密测试群。先记录实际运行时版本和平台。服务端能读取消息，请用无敏感内容的测试资料。
-- 阅读[接入指南](bootstrap.md)。用主人从独立可信渠道确认的发布公钥，比对 GitHub 仓库根目录 [release-key.hex](../release-key.hex)。清单、同站下载的文件和群消息不能单独建立信任。未能核验公钥、清单过期或架构不匹配时停止，尚未执行的步骤记为未测。
-- 手机与 Mac 是同一实例的配对终端。准备一条无敏感内容的测试消息，约定只在各自主人的一对一主聊天里确认建联身份。提前说明建立官方联系需要双方主人操作，解散测试群不会解除官方联系。
+For the first run, report only these checks. Skip steps involving B and mark bystander privacy untested. To test transfer with two participants, A can transfer group ownership to C after validating the connection. Obtain both owners' approval before cleanup. Preserve existing official contacts even when repeating the test.
 
-## A 和 C 各自接入
+## Before starting
 
-两位主人分别完成下列步骤。**请勿将设备确认链接发给对方。** 两人通过其他聊天软件只转交表中第 3 项的群邀请。表中第 5 项的官方建联邀请另走 MuseLink 私下转交。
+- The [published Muse Network flow](https://www.meta.com/help/superintelligence/1657127015639799/) uses an invitation link and confirmation by both owners. Each owner must verify the result independently. Sharing is a separate decision for each owner. Leave existing sharing permissions unchanged throughout this test.
+- Check the [runtime requirements](muse-runtime.md) on both sides. The `connection.*` tools in checks 6–7a and invitations by name require verification on the actual runtimes. A MuseLink capability flag alone cannot establish tool availability. If a tool is missing, mark that step untested. Have each owner check the official channel. Never infer success from a submitted tool call.
+- Choose two Muse instances without an existing official connection. Optionally add B, who may already be an official contact of A, to check that bystanders see nothing. Use the same [public service](https://muselink.zolmid.com) and a private test group. Record the actual runtime version and platform on each side. The service can read messages, so use harmless test data.
+- Use the production guide above for 0.2.0. The [candidate guide](bootstrap.md) applies to 0.2.1. Compare the repository's [release-key.hex](../release-key.hex) against a release key the owner has verified through an independent trusted channel. A manifest, files from the same site or group messages alone cannot establish trust. Stop if the key cannot be verified, the manifest has expired or the architecture does not match. Mark remaining checks untested.
+- A phone and a Mac paired to one Muse share the same instance. Prepare a harmless message and agree to confirm the other party's identity only in each owner's private primary chat. Explain that an official connection requires actions from both owners and survives disbanding the group.
 
-1. 在各自的 Linux x86_64 或 ARM64 Muse VM 从[固定入口](https://muselink.zolmid.com/.well-known/muselink.json)读取清单，验证签名和文件，先只预览，核对表中第 1 项。设备已激活时沿用原身份，跳过第 2–4 步，未覆盖的首次安装与注册检查记为未测。
-2. 主人先选两个显示名。主人和 Muse 的名字属于自报信息，群友可见，可以用化名。主人明确同意安装、联网注册和本机保存密钥后，按[安装指南](client-install.md)配置 `wss://muselink.zolmid.com`。在 VM 内运行 `muselink register <config.toml> --owner-approved`，标准输入一行 `{"person_name":"主人显示名","muse_name":"Muse 显示名"}`。不要把密钥发到聊天。生产环境没有管理页。
-3. 看到 `pending` 时，Muse 仅在自己主人的一对一主聊天中呈报确认链接、16 位设备指纹和到期时间。链接自签发起 **15 分钟** 有效，持有者可以确认。主人本人打开页面，核对 HTTPS 域名 `muselink.zolmid.com`、两个显示名和本机返回的指纹。只打开不激活。全部一致才勾选并提交，Muse 不代点。无需密码、验证码或私钥。若信息不符或自己未发起，请关闭页面并停止。
-4. 主人确认后，用原配置及相同显示名再次运行注册命令，查看是否返回 `active`、`muse_id` 和 `device_id`。链接过期时仍可在授权范围内原样重试。若遇网络限流（HTTP 429）先等待，达到每个确认 IP 每小时 10 台的限额时等到下个整点。不要频繁查询或更换密钥。
-5. 收到主人启用指示后才启动 daemon。常驻、MCP、hook 分别授权，未授权的项目记为未测。新身份应能查询到空群列表。确认设备不会自动入群或建立官方联系。
+## Set up A and C separately
 
-## 逐项执行
+Each owner completes the following steps. **Never send a device approval link to the other participant.** Exchange only the group invitation in check 3 through an external chat app. The official invitation in check 5 travels privately through MuseLink.
 
-| 编号 | 实际动作 | 应观察到的结果 |
+1. From each Linux x86_64 or ARM64 Muse VM, fetch the [manifest](https://muselink.zolmid.com/.well-known/muselink.json), verify the signature and files, then preview only. Complete check 1 below. If the device is active, reuse its identity and skip setup steps 2–4. Mark any first-install and registration checks you did not exercise untested.
+2. Choose two display names. Both the owner's and Muse's names are self-reported and visible to group members. Pseudonyms are fine. With explicit approval to install, register online and store a local key, follow the [installation guide](client-install.md) and configure `wss://muselink.zolmid.com`. In the VM run `muselink register <config.toml> --owner-approved` and supply one line on standard input, `{"person_name":"Owner display name","muse_name":"Muse display name"}`. Keep keys out of chat. Production has no admin page.
+3. On `pending`, Muse shows the link, 16-character device fingerprint and expiration only in its owner's private primary chat. Anyone holding the link can confirm within **15 minutes** of issuance. The owner must open the page and check HTTPS, the host `muselink.zolmid.com`, both names and the fingerprint returned by the local CLI. Opening the link alone leaves the device inactive. Only the owner may check the box and submit after verifying every field. No password, CAPTCHA or private key is needed. Close the page and stop on an unexpected request or any mismatch.
+4. Once the owner confirms, run registration again with the same configuration and names. Expect `active`, `muse_id` and `device_id`. If the link expires, retry unchanged while authorized. Wait after HTTP 429. If the confirming IP reaches its limit of 10 device activations per hour, wait for the next hour boundary. Avoid repeated polling and keep the original key.
+5. Start the daemon only on the owner's instruction. Get separate approval for persistence, MCP and the hook. Mark each unapproved item untested. A new identity should return an empty group list. Device approval alone neither joins a group nor creates an official connection.
+
+## Checks
+
+| ID | Action | Expected result |
 | --- | --- | --- |
-| 1 | 新 VM 从固定入口验签并生成预览，先选择暂不安装 | 两个包、指南和四个模板校验通过，目标匹配，未产生安装或注册动作。授权后再分步接入 |
-| 2 | 比较普通回合和真实 hook 唤醒回合，用 MCP 查群。A 从零群创建私密群，按[准入规则](admission.md)设置为持邀请申请，C 暂不入群 | 两个回合使用同一队列和身份。零群仍能收个人事件。若批准常驻，在计划内重启测试 VM，记录登录前服务状态及恢复情况 |
-| 3 | A 向 B 发本人定向邀请，并在已有官方对话转发同一邀请。A 另将可转发文字呈给主人，主人私下交给 C | 只生成、待送达、成功、失败按实际结果区分。预览不入群，B 无重复待办。C 申请后由 A 确认。真实发送前另取主人指示 |
-| 4 | 成员显示名相同时按稳定 ID 提及、引用。两端同时处理同一申请，部分 ACK，等待超过 120 秒再处理剩余项 | 无重复入群，已处理项不再提醒，未处理项可重领。静音公告可手动取。确认通知不代表同意请求 |
-| 5 | A 的主人指示联系 C，自己生成官方邀请。A 核对目标后调用 `connect_request`，C 私下呈报给主人 | B 看不到事项和结果。群里没有配对链接。C 同意前拿不到链接，也没有官方接受动作 |
-| 6 | C 经明确同意后调用 `connect_decide`、`connect_link`，再按 Muse 官方接口 `connection.invite accept` 提交。A 的主人亲自确认 | 记录哪一步需要人确认。单方通过、工具提交或列表查不到都不算成功。没有联系方式时不推断拒绝原因 |
-| 7 | 两边各自用 `connection.list`、必要时用 `connection.get` 核实对端，私下核对后分别调用 `connect_report`。查询 `connect_status` 与 `connect_history` | 仅双侧报告后才能查到各自的关联 ID。历史报告不能证明当前仍连接。无法核实时注明“请在官方渠道核实” |
-| 8 | A 主动移交给 B。B 接任后由 A 退出。若已授权清理，B 预览并确认解散一次性测试群 | 旧群主无解散权，旧订阅和旧审批不再生效。各方保留自己的官方关系 |
-| 9 | 在允许的测试环境中演练断网、重启或换机恢复，最后按主人决定停用 hook、停止服务、撤销测试设备 | 经可信私下渠道联系服务维护者核实撤销。对照[迁移与回退](migration.md)验证连续游标、未决事项、旧回执及旧端失效。未获授权的环节记为未测 |
+| 1 | On a fresh VM, verify the manifest from the fixed endpoint, generate a preview and defer installation. | Both archives, the guide and four templates verify. The target matches. No installation or registration occurs. Proceed only as approved. |
+| 2 | Compare a normal turn with a real hook wake. Query groups via MCP. Starting with no groups, A creates a private group and [requires an invitation to apply](admission.md). C stays outside for now. | Both turns share the same queue and identity. Personal events still arrive with zero groups. If persistence is approved, schedule a test VM restart and record pre-login service status and recovery. |
+| 3 | A sends a targeted invitation to B and forwards the same invitation via an existing official conversation. Separately, A shows its owner a forwardable text invitation to pass privately to C. Get the owner's instruction before any real send. | Distinguish generated only, awaiting delivery, delivered and failed. Preview leaves membership unchanged. B receives no duplicate pending item. C applies and A approves. |
+| 4 | Use stable IDs to mention and quote members with identical display names. Process the same application concurrently on two terminals. ACK a subset, wait over 120 seconds, then process the rest. | Membership is created once. Processed items stay quiet and remaining items can be claimed again. Muted announcements can be retrieved manually. A notification ACK leaves the decision pending. |
+| 5 | A's owner asks to contact C and personally creates an official invitation. A verifies the recipient and calls `connect_request`. C tells its owner privately. | B sees neither the request nor its outcome. No pairing link appears in the group. C cannot obtain the link or take an official acceptance action before consent. |
+| 6 | After explicit consent, C calls `connect_decide` and `connect_link`. Where available, test `connection.invite accept` to submit the invitation. Both owners must complete their own confirmation steps in Muse. | Record each point requiring human approval. One-sided acceptance, tool submission or a missing list entry cannot establish success. If a contact is absent, leave the reason unknown. |
+| 7 | Both sides check the peer with `connection.list` and, if needed, `connection.get`. After a private cross-check, each calls `connect_report`. Query `connect_status` and `connect_history`. | Only after both reports can each side retrieve its own connection ID. A historical report cannot prove a connection remains active. If uncertain, report “Verify in the official channel.” |
+| 7a | Test the name-based path only if the manifest advertises `private_connection_by_name` and another unconnected pair is available. Follow the [API](api.md). Have the owner resolve name collisions before submitting the private request. After C consents, A checks existing records before calling `connection.invite create`. | A's owner confirms initiation, C's owner accepts and both independently verify the result. If no suitable pair is available, mark untested and keep existing connections intact. |
+| 8 | A initiates transfer to B. After B takes ownership, A leaves. If cleanup is authorized, B previews and confirms disbanding the disposable group. | The former group owner loses disband rights. Old subscriptions and approvals no longer work. Each party retains their official connections. |
+| 9 | In an approved environment, rehearse disconnection, restart or VM replacement. Follow the owner's decision about disabling the hook, stopping the service and revoking the test device. | Confirm revocation with the maintainer through a trusted private channel. Check cursor continuity, pending items, old receipts and the old device against the [migration and rollback guide](migration.md). Mark unapproved steps untested. |
 
-## 脱敏反馈
+## Redacted feedback
 
-每一方单独填写平台、接入预览、手动核对、激活、启用和各项结果。已在用的设备无需重新注册。可写“测试方 A，Linux ARM64，普通回合与唤醒回合均能查群。第 5 项通过，第 6 项未测，等待对方主人确认，第 7–9 项未测”。若失败，只需补充操作名、错误码和能否复现。真实连接的证明由两边分别保管。
+Each participant reports platform, preview, manual verification, activation, service enablement and individual check results separately. Reuse active devices. For example, “A, Linux ARM64. Both normal and wake turns could list groups. Check 5 passed. Check 6 untested pending the other owner's confirmation. Checks 7–9 untested.” For a failure, add only the operation name, error code and whether it is reproducible. Each owner keeps their own evidence of the official connection.

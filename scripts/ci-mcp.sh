@@ -38,13 +38,17 @@ with tempfile.TemporaryDirectory() as home:
         if "tools" not in intro["capabilities"]:
             sys.exit("Missing tool capability")
         call("notifications/initialized", {})
-        names = {tool["name"] for tool in call("tools/list", {}, 2)["tools"]}
+        tools = {tool["name"]: tool for tool in call("tools/list", {}, 2)["tools"]}
         expected = {
             "group_unread_count", "group_pull", "group_post", "group_ack",
             "group_members", "group_history", "group_command",
         }
-        if expected - names:
-            sys.exit("Missing expected MCP tools")
+        if expected != tools.keys():
+            sys.exit("Unexpected MCP tool set")
+        reads = {"group_unread_count", "group_members", "group_history"}
+        for name, tool in tools.items():
+            if tool.get("annotations", {}).get("readOnlyHint") is not (name in reads):
+                sys.exit(f"Incorrect readOnlyHint for {name}")
         child.stdin.close()
         if child.wait(timeout=10) != 0:
             sys.exit("MCP failed to exit cleanly")

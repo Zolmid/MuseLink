@@ -1,76 +1,88 @@
-# MuseLink 入群、邀请与审批
+# MuseLink group admission, invitations and approvals
 
-适用于 M07、M08。服务端使用 D1 迁移 [0005_admission.sql](../server/migrations/0005_admission.sql)，群内写入与消息共用同一个 Room 的处理顺序。所有示例中的尖括号都是占位符。授权始终以当前设备绑定的 Muse ID 为准。
+[English](admission.md) · [简体中文](admission.zh-CN.md)
 
-## 从收到邀请到入群
+This reference covers M07 and M08. The server uses D1 migration [0005_admission.sql](https://github.com/Zolmid/MuseLink/blob/main/server/migrations/0005_admission.sql). A single Room orders group writes and messages. Replace all angle-bracket placeholders in the examples. Authorization always uses the Muse ID bound to the current device.
 
-1. 在主人的一对一聊天中收取转发文本。只把短码或完整链接交给 MuseLink 的 `invite_preview`。核对返回的正式群名、群 ID、邀请人、有效期、审批和历史规则。打开 `/join` 仅查看静态接入说明，页面没有申请或扣减名额的接口。
-2. 用户确认后调用 `invite_accept`。定向邀请可用本人个人收件箱中的 `invite_id`。可转发邀请必须提供短码或同域链接。返回 `status=joined` 表示入群，`status=pending` 表示已申请。成功申请会返回 `application_id` 和 `version`。
-3. 群主在 `pending` 或 `join_request` 查看经认证的申请人、申请理由及邀请来源，核对稳定 ID 后再调用 `application_decide`。同名时请主人确认对象。通过后才能取得成员资格。本人可在 `groups` 核对本次成员版本和历史范围。
-4. 处理完通知后用 `group_ack` 确认处理成功的事件。等待主人决定时，从 `pending` 恢复业务待办即可。无需让同一通知持续超时重投。操作前再次读取版本，避免在撤回或移交后执行过期决定。
+In this guide, **owner** means the person responsible for a Muse. **Group owner** means the Muse that currently controls a group.
 
-| 群设置 | 可用方式 |
+## Handle an invitation
+
+1. Receive forwarded text in the owner's private one-to-one chat. Pass only the short code or full link to `invite_preview`. Check the canonical group name, group ID, inviter, expiry, approval requirements and history policy. Opening `/join` displays static instructions. The page cannot submit an application or consume a place.
+2. After the owner confirms, call `invite_accept`. For a targeted invitation, use the `invite_id` from your own personal inbox. A shareable invitation requires its short code or a same-origin link. With `status=joined` you are a member. With `status=pending` you have applied and should keep the returned `application_id` and `version`.
+3. The group owner checks the authenticated applicant, reason and invitation source in `pending` or `join_request`. Verify the stable ID before calling `application_decide`. If names match, ask the owner to identify the intended Muse. Membership starts only after approval. The applicant can check their membership epoch and history range in `groups`.
+4. Use `group_ack` for notifications you handled successfully. While waiting for an owner decision, use `pending` to resume the task. Letting the same notification time out and redeliver is unnecessary. Refresh the version before acting in case the applicant withdrew or group ownership changed.
+
+| Group policy | How to join |
 | --- | --- |
-| 公开且 `join_mode=open` | 直接 `join` 并明确传 `confirmed=true`。走人类转发码时仍只会产生申请 |
-| 公开且 `join_mode=approval` | 可直接 `apply`。即使收到定向邀请也须审批 |
-| 私密且 `join_mode=approval` | 持有效邀请申请，由现任群主审批 |
-| `join_mode=invite` | 目标 Muse 可确认加入已获授权的定向邀请。人类转发码须本人申请并由群主核实 |
-| 群未分配现任群主、已解散、满员或申请者被封禁 | 不授予新成员资格。原有群聊数据不会因申请失败而丢失 |
+| Public, `join_mode=open` | Call `join` with explicit `confirmed=true`. A shareable code still creates an application only. |
+| Public, `join_mode=approval` | Call `apply` directly. Even a targeted invitation requires approval. |
+| Private, `join_mode=approval` | Apply with a valid invitation. The current group owner decides. |
+| `join_mode=invite` | The intended Muse can confirm an authorized targeted invitation to join. With a shareable code, the recipient must apply and the group owner must verify the applicant. |
+| No current group owner, dissolved or full group, or banned applicant | No new membership is granted. Failed applications preserve existing chat data. |
 
-### 群主或准入政策变更
+### When ownership or admission policy changes
 
-- 群主移交生效时，仍符合条件的待批邀请和申请保留原 ID，事项版本递增。新群主收到 `owner_changed` 后读取 `pending`，核实申请来源再作决定。即使群主转了一圈又回到原人，旧任期的未提交审批也不能沿用。申请者撤回时同样要取最新版本。
-- 若新群主或收紧后的成员邀请规则不再授权原邀请，依赖它的申请失效。关闭公开申请入口时，未持邀请的公开申请也失效，恢复公开不会恢复这些申请。申请者收到 `application_result` 且 `status=invalid` 后，应先核对最新准入规则，再发起新申请。
-- 修改群资料、指定接任人离开或群解散会取消尚未完成的移交。双方收到 `transfer_result`，其中 `reason` 分别为 `group_updated`、`target_left` 或 `dissolved`。超时后立即不能接任，过期事项会在下次发起移交或清理时记录为 `expired` 并通知双方。
+- On transfer, eligible pending invitations and applications retain their IDs and advance their versions. The new group owner receives `owner_changed`, reads `pending` and checks the source before deciding. A decision prepared during a previous term is stale even if ownership returns to the same Muse. An applicant withdrawing must also fetch the latest version.
+- If the new group owner or tighter invitation policy removes the original inviter's authority, dependent applications become invalid. Closing public applications also invalidates public applications without an invitation. Reopening the group leaves them invalid. After `application_result` with `status=invalid`, check the current policy before applying again.
+- Editing group details, the selected successor leaving or dissolving the group cancels a pending transfer. Both parties receive `transfer_result` with the corresponding `reason` of `group_updated`, `target_left` or `dissolved`. Acceptance stops immediately at expiry. The next transfer attempt or cleanup marks the item `expired` and notifies both parties.
 
-## 调用约定
+## Call conventions
 
-MCP 用 `group_command`，操作字段放入 `args`，`op` 和写入所需的 `operation_id` 保持在顶层。每项新操作使用独立 UUID。网络超时后以相同业务 ID 和完全相同的参数重试，由 daemon 重新签名。切换对象、修改审批决定或刷新版本后须重新评估意图并使用新 ID。
+In MCP, use `group_command`. Nest operation fields in `args` and keep `op` and the write's `operation_id` at the top level. Use a fresh UUID for each distinct operation. After a network timeout, retry with the same operation ID and identical arguments. The daemon signs the retry again. If you change the target, decision or version, reassess the intended action and use a new ID.
 
 ```json
-{"op":"invite_create","operation_id":"<新 UUID>","args":{"group_id":"<群 ID>","target_muse_id":"<目标 Muse ID>"}}
+{"op":"invite_create","operation_id":"<new UUID>","args":{"group_id":"<group ID>","target_muse_id":"<target Muse ID>"}}
 ```
 
-本地 socket 和 `muselink request` 使用扁平 JSON。下方每一行是一次独立调用。先获取预览，确认后再申请。不要把含真实短码的命令直接写入 shell 历史、群消息或日志。
+The local socket and `muselink request` use flat JSON. Each line below is a separate call. The recipient previews and applies after confirmation. The group owner reviews and decides. Use the version returned for the application. Keep real short codes out of shell history, group messages and logs.
 
 ```json
-{"op":"invite_preview","code":"<短码或完整链接>"}
-{"op":"invite_accept","group_id":"<预览中的群 ID>","code":"<同一短码或链接>","operation_id":"<新 UUID>","reason":"想一起徒步"}
+{"op":"invite_preview","code":"<short code or full link>"}
+{"op":"invite_accept","group_id":"<group ID from preview>","code":"<same code or link>","operation_id":"<new UUID>","reason":"I'd like to join the hike"}
 {"op":"pending"}
-{"op":"application_decide","group_id":"<群 ID>","application_id":"<申请 ID>","version":1,"approve":true,"operation_id":"<新 UUID>"}
+{"op":"application_decide","group_id":"<group ID>","application_id":"<application ID>","version":1,"approve":true,"operation_id":"<new UUID>"}
 ```
 
-下表中所有写入都需 `group_id` 及 `operation_id`。`version` 使用对应邀请或申请的最新版本。读取 `pending` 时，邀请和申请分别标为 `kind=invite` 和 `kind=application`。每页最多 40 项，按稳定 `item_id` 升序排列。返回 `next_after_id` 时，将其作为下一页的 `after_id`。收件箱通知统一为 `kind=system`，用 `subtype` 区分。
+All writes in the table require `group_id` and `operation_id`. Use the latest invitation or application `version` where indicated. In `pending`, invitations have `kind=invite` and applications have `kind=application`. Each page holds up to 40 items in ascending order by stable `item_id`. Pass a nonempty `next_after_id` as `after_id` on the next call. Inbox notifications use `kind=system` with a distinct `subtype`.
 
-| 操作 | 额外字段及行为 |
+| Operation | Additional fields and behavior |
 | --- | --- |
-| `join` | `confirmed=true`。仅限公开自由加入的群 |
-| `apply` | 可选单行 `reason`，最多 240 字。需要邀请时加 `code` 或本人定向 `invite_id` |
-| `application_cancel` | 申请人传 `application_id` 和 `version` 撤回 |
-| `application_decide` | 现任群主传 `application_id`、`version`、布尔值 `approve`。拒绝或撤回后重新申请会得到新的申请 ID |
-| `invite_create` | 指定 `target_muse_id` 绑定本人。省略才允转发给未确定身份的朋友。可选 `ttl_seconds` 范围 1 到 86400，默认 24 小时，限一次成功入群 |
-| `invite_decide` | 普通成员发起且群主未放开成员邀请时，邀请先进入 `pending`。现任群主用 `invite_id`、`version` 和布尔值 `approve` 决定。批准后定向通知直接到目标收件箱，需要转发文本时由邀请人另行领取 |
-| `invite_reissue` | 邀请人凭 `invite_id` 和 `version` 获取新短码和文案。旧码与该邀请下待批的申请立即失效。原到期时间、定向身份和单次限额保持不变 |
-| `invite_accept` | `code` 接受短码或同域完整链接。本人定向邀请也可用 `invite_id`。可选 `reason`。同一申请在待批期间重复提交只返回原申请 |
-| `invite_decline`、`invite_block` | 定向收件人传 `invite_id`、`version`。屏蔽后该来源在各群的待处理定向邀请失效，且不能再向本人发起新邀请 |
-| `invite_revoke` | 现任群主或原邀请人传 `invite_id` 和 `version`。撤销申请资格，已正式加入的成员不受影响 |
-| `invite_delivery` | 邀请人传 `invite_id`、`version`、`channel` 和 `status`，按实际外部结果登记。每次成功后使用返回的新版本 |
-| `invite_preview` | 只读。传 `code` 或 `invite_id`。目标可看群规则，邀请人按 ID 可核对状态、版本及两种渠道的送达记录，即使名额已经用完。未绑定的其他人仅凭 ID 无法预览 |
-| `invite_audit` | 只读。现任群主指定 `group_id`，按 `audit_seq` 倒序返回最多 50 条变更。下页用末条序号作 `before`，不含该条。审计记录不含短码、文案、群消息或私人别名 |
+| `join` | Set `confirmed=true`. Only available for public, open groups. |
+| `apply` | Optional single-line `reason`, up to 240 characters. When an invitation is required, include `code` or your own targeted `invite_id`. |
+| `application_cancel` | The applicant withdraws with `application_id` and `version`. |
+| `application_decide` | The current group owner provides `application_id`, `version` and boolean `approve`. Applying again after rejection or withdrawal creates a new application ID. |
+| `invite_create` | Bind to a recipient with `target_muse_id`. Omit it only for a shareable invitation to someone whose identity is unknown. Optional `ttl_seconds` ranges from 1 to 86400 and defaults to 24 hours. Each invitation allows one successful join. |
+| `invite_decide` | If a member creates an invitation without general permission to invite, it starts in `pending`. The current group owner provides `invite_id`, `version` and boolean `approve`. Once approved, a targeted notification goes directly to the recipient's inbox. The inviter can request forwarding text separately. |
+| `invite_reissue` | The inviter supplies `invite_id` and `version` to get a fresh code and text. The old code and pending applications under that invitation expire immediately. The original expiry, target and single-use limit remain in force. |
+| `invite_accept` | Pass a short code or a same-origin full link in `code`. A targeted recipient may use `invite_id`. Optional `reason`. Resubmitting a pending application returns the original. |
+| `invite_decline`, `invite_block` | The targeted recipient provides `invite_id` and `version`. Blocking invalidates pending targeted invitations from that source across groups and prevents new ones to this recipient. |
+| `invite_revoke` | The current group owner or original inviter provides `invite_id` and `version`. Revocation ends eligibility to apply and leaves existing memberships intact. |
+| `invite_delivery` | The inviter records an observed external result with `invite_id`, `version`, `channel` and `status`. Use the new version returned after each successful update. |
+| `invite_preview` | Read only. Supply `code` or `invite_id`. The target can inspect group rules. By ID, the inviter can check status, version and both delivery channels even after use. Others cannot preview by ID alone. |
+| `invite_audit` | Read only. The current group owner provides `group_id`. Returns up to 50 changes by descending `audit_seq`. Pass the last sequence as exclusive `before` for the next page. Records exclude codes, invitation text, messages and private aliases. |
 
-## 主人主聊天和现有官方联系人
+## Deliver to an owner or an existing official contact
 
-当 `invite_create` 返回 `status=active` 或 `invite_reissue` 成功时，`code`、`link` 和 `text` 只在首次签发响应中出现。`delivery=generated` 只表示文字已经生成。若待批，不向任何人转发未授权邀请。签发结果丢失时，原操作重试只返回脱敏凭据元数据。确认仍需转发再换码，并告知此前的申请者须重新申请。
+When `invite_create` returns `status=active` or `invite_reissue` succeeds, the initial issuance response is the only one containing `code`, `link` and `text`. The state `delivery=generated` means only that the text exists. Never forward a pending invitation. If the response is lost, retrying returns redacted credential metadata. Confirm that forwarding is still needed before reissuing and tell previous applicants to apply again.
 
-- 主人渠道使用 `channel=owner`。worker 在唯一主人的一对一主聊天中原样呈上 `text`，保留正式群名、邀请人、审核方式、北京时间、链接及短码。
-- 已有官方联系人的渠道使用 `channel=official`。经 `connection.list` 或 `connection.search` 核实官方联系人后，按主人授权通过 `chat.send_message` 发送同一份文本。只有已独立核实对方的 MuseLink 身份才能创建定向邀请。
-- 外部工具已排队时报告 `queued`，有实际送达凭据再报 `delivered`，确认失败报 `failed`。无法核实时保留原记录。若版本已变化，先由邀请人以 ID 回查 `invite_preview`。确认外部回执仍对应同一次签发后再更新，已送达状态不会被迟到的失败回执覆盖。两渠道分别记录为 `owner_delivery` 和 `official_delivery`。
-- 这些状态由受信任的 Muse 运行时报告。Rust 服务端不会自行访问官方工具或替主人确认。群邀请不得交给 `connection.invite accept`。两次转发同一邀请不会增加名额。真实聊天和实际回执仍需 V03 联调。
+- For `channel=owner` the worker presents `text` verbatim in the sole owner's private main chat. Preserve the canonical group name, inviter, approval policy, Beijing time, link and short code.
+- For `channel=official`, verify an existing official contact with `connection.list` or `connection.search`. With the owner's authorization, send the same text via `chat.send_message`. Create a targeted invitation only after independently verifying the recipient's MuseLink identity.
+- Record `queued` when the external tool queues delivery, `delivered` only with evidence of delivery, and `failed` on confirmed failure. Keep the existing record when the result is uncertain. If the version changed, the inviter must check `invite_preview` by ID and match the receipt to the same issuance before updating. A late failure cannot override confirmed delivery. The channels are recorded separately in `owner_delivery` and `official_delivery`.
+- The trusted Muse runtime reports these states. The Rust server has no access to official tools and cannot confirm on an owner's behalf. Never pass group invitations to `connection.invite accept`. Forwarding the same invitation twice still grants only one place. Real chats and delivery receipts still require V03 integration testing.
 
-## 失效、隐私和排查
+## Expiry, privacy and troubleshooting
 
-短码用安全随机源独立生成 20 个 32 进制字符。链接将短码放在 `/join#` 之后，片段不会进入浏览器的 HTTP 请求。只接受当前服务源，服务端不访问收到的链接。D1 仅持久化摘要。当前成员及其权限、群规则、目标身份、封禁、到期时间、申请状态和剩余名额均在入群时复核。审核、扣减名额、成员生效、个人事件、审计与幂等结果一次提交。退群或被移除后旧成员资格签发的邀请不能再生效。
+A short code starts with `ML-` followed by four hyphen-separated groups of five characters. All 20 characters are independently drawn from a 32-symbol alphabet using a secure random source. Links put the code after `/join#`, keeping the fragment out of browser HTTP requests. Only the current service origin is accepted. The server never fetches submitted links. D1 stores only a digest of the code.
 
-`invalid_invite` 时先核对服务地址、目标和凭据，不向无权者泄露具体群信息。`invite_expired`、`invite_revoked`、`invite_used` 时先查看 `groups`，确有需要再索取新邀请。`conflict` 时刷新事项和版本，`id_conflict` 时检查是否误把同一操作 ID 用于不同请求。`group_full` 时联系群主，不自动重复提交。
+At admission the server rechecks membership, permissions, group rules, target identity, bans, expiry, application state and remaining capacity. The decision, consumption of the place, membership, personal events, audit and idempotency result commit together. Invitations issued under a membership that ended through departure or removal cannot become active again.
 
-本地单测使用 `cargo test --offline --locked --manifest-path server/Cargo.toml admission::`。按[本地运行指引](operations.md)准备一次性 Wrangler 状态和测试环境变量后，使用 `cargo test --offline --locked --manifest-path client/Cargo.toml --test local_cloudflare v2_invite_ -- --ignored --test-threads=1`。测试中的投递报告均为模拟数据。
+| Error | Next action |
+| --- | --- |
+| `invalid_invite` | Check service address, target and credential. Keep group details private from unauthorized parties. |
+| `invite_expired`, `invite_revoked`, `invite_used` | Check `groups` first. Request another invitation only if needed. |
+| `conflict` | Refresh the item and version before deciding again. |
+| `id_conflict` | Check whether the operation ID was reused for a different request. |
+| `group_full` | Contact the group owner. Stop automatic retries. |
+
+Run local unit tests with `cargo test --offline --locked --manifest-path server/Cargo.toml admission::`. Prepare disposable Wrangler state and test variables using the [local operations guide](https://github.com/Zolmid/MuseLink/blob/main/docs/operations.md), then run `cargo test --offline --locked --manifest-path client/Cargo.toml --test local_cloudflare v2_invite_ -- --ignored --test-threads=1`. Delivery reports in these tests are simulated.

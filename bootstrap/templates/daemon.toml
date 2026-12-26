@@ -1,4 +1,4 @@
-# MuseLink v0.2.0. Do not paste secrets here. Groups are reconciled by the daemon.
+# MuseLink v0.2.1. Do not paste secrets here. Groups are reconciled by the daemon.
 server = "{{websocket}}"
 token_file = "~/.config/muselink/device.token"
 socket_path = "~/.local/share/muselink/bridge.sock"

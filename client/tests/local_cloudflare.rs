@@ -766,3 +766,7 @@ async fn v2_watch_zero_group_gets_private_hint_and_automatic_delivery() -> Resul
 }
 
 include!("scenarios/enrollment.rs");
+
+include!("scenarios/history_extra.rs");
+
+include!("scenarios/connection_method.rs");

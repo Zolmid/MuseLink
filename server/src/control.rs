@@ -298,6 +298,31 @@ fn ack(tx: &mut Tx<'_>) -> Result<Value> {
     Ok(json!({"op":"event_ack"}))
 }
 
+// A notification concerning the caller's own exit or ownership decision
+// survives membership loss. Ordinary group broadcasts do not. Use the same
+// D1 snapshot for event selection and membership, including on an empty VM.
+fn retired_broadcast(actor: &str, groups: &[Value], row: &Value, event: &Value) -> bool {
+    match field(row, "subtype") {
+        "member_left" | "member_removed" if event["muse_id"] == actor => return false,
+        "owner_changed" if event["initiator"] == actor || event["target_muse_id"] == actor => {
+            return false;
+        }
+        "member_joined"
+        | "member_left"
+        | "member_removed"
+        | "owner_changed"
+        | "announcement_changed"
+        | "group_renamed"
+        | "group_updated" => {}
+        _ => return false,
+    }
+    !groups.iter().any(|g| {
+        g["group_id"] == row["group_id"]
+            && g["epoch"].is_string()
+            && g["epoch"] == event["recipient_epoch"]
+    })
+}
+
 async fn read(tx: &Tx<'_>) -> Result<Value> {
     let (db, actor, body) = (tx.db, tx.actor, tx.body);
     let op = field(body, "op");
@@ -318,7 +343,7 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
         let after = field(body, "after_id");
         let mut items = admission::pending(db, actor, after).await?;
         items.extend(rows(db,"SELECT 'transfer' AS kind,transfer_id AS item_id,transfer_id,group_id,initiator,target_muse_id,version,expires_at,status FROM transfers WHERE status='pending' AND expires_at>unixepoch() AND (initiator=?1 OR target_muse_id=?1) AND transfer_id>?2 ORDER BY transfer_id LIMIT 41",&[actor,after]).await?);
-        items.extend(rows(db,"SELECT 'connect_request' AS kind,request_id AS item_id,request_id,group_id,initiator,target_muse_id,version,expires_at,status FROM connections WHERE status IN ('pending','official') AND expires_at>unixepoch() AND (initiator=?1 OR target_muse_id=?1) AND request_id>?2 ORDER BY request_id LIMIT 41",&[actor,after]).await?);
+        items.extend(rows(db,"SELECT 'connect_request' AS kind,request_id AS item_id,request_id,group_id,initiator,target_muse_id,method,version,expires_at,status FROM connections WHERE status IN ('pending','official') AND expires_at>unixepoch() AND (initiator=?1 OR target_muse_id=?1) AND request_id>?2 ORDER BY request_id LIMIT 41",&[actor,after]).await?);
         items.sort_by(|a, b| field(a, "item_id").cmp(field(b, "item_id")));
         let next = if items.len() > 40 {
             items[39]["item_id"].clone()
@@ -355,6 +380,12 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
             continue;
         }
         let mut event: Value = serde_json::from_str(field(row, "detail"))?;
+        if retired_broadcast(actor, &groups, row, &event) {
+            // The legacy acked bit lets 0.2.0 skip the sequence number.
+            // Nothing was delivered or acknowledged. Never mutate acked_at.
+            events.push(json!({"seq":row["seq"],"retired":true,"acked":true}));
+            continue;
+        }
         for k in ["seq", "event_id", "subtype", "created_at", "group_id"] {
             if !row[k].is_null() {
                 event[k] = row[k].clone()

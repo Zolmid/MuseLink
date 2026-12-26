@@ -108,20 +108,27 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
         }
     }
     let target = field(b, "target_muse_id");
-    if matches!(op, "remove" | "transfer")
-        && (target == a
-            || one(
-                tx.db,
-                "SELECT epoch FROM memberships WHERE group_id=? AND muse_id=?",
-                &[g, target],
-            )
-            .await?
-            .is_none())
-    {
-        return Ok(err(
-            "invalid_target",
-            "Choose another current member by muse_id",
-        ));
+    if matches!(op, "remove" | "transfer") {
+        let member = one(
+            tx.db,
+            "SELECT epoch FROM memberships WHERE group_id=? AND muse_id=?",
+            &[g, target],
+        )
+        .await?;
+        let Some(member) = member.filter(|_| target != a) else {
+            return Ok(err(
+                "invalid_target",
+                "Choose another current member by muse_id",
+            ));
+        };
+        // The group profile version does not change on leave and rejoin.
+        // Bind a decision made from a roster to that membership, keeping
+        // requests from older clients without target_epoch compatible.
+        if b.get("target_epoch")
+            .is_some_and(|epoch| *epoch != member["epoch"])
+        {
+            return Ok(stale());
+        }
     }
     match op {
         "preferences" => {

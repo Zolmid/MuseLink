@@ -71,11 +71,20 @@ impl Device {
     }
 }
 
-pub async fn members(db: &D1Database, group: &str, hash: &str) -> Result<Vec<Member>> {
+// Membership epochs belong to the live roster, never the immutable author
+// stored on a message. A delayed action can bind the selected membership.
+#[derive(Serialize, Deserialize)]
+pub struct RosterEntry {
+    #[serde(flatten)]
+    member: Member,
+    epoch: String,
+}
+
+pub async fn members(db: &D1Database, group: &str, hash: &str) -> Result<Vec<RosterEntry>> {
     // Bind the roster query itself to an active membership. A proof that
     // passed just before revocation does not grant access to a later roster.
     db.prepare(
-        "SELECT person_id, person_name, muse_id, muse_name
+        "SELECT person_id, person_name, muse_id, muse_name, memberships.epoch
          FROM memberships JOIN muses USING(muse_id) JOIN people USING(person_id)
          JOIN chat_groups g USING(group_id)
          WHERE group_id=?1 AND g.dissolved_at IS NULL AND EXISTS (

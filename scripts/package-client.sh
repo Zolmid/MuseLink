@@ -3,14 +3,15 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' client/Cargo.toml)"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-files=(muselink LICENSE api.md admission.md bootstrap.md client-install.md config.example.toml mcp.json muselink.service hook.sh daemon.toml)
+guides=({api,admission,bootstrap,client-install,muse-runtime}{,.zh-CN}.md)
+files=(muselink LICENSE "${guides[@]}" config.example.toml mcp.json muselink.service hook.sh daemon.toml)
 archives=()
 for arch in x86_64 aarch64; do
     name="MuseLink-$version-linux-$arch"
     dir="dist/$name"
     mkdir -p "$dir"
     install -m 755 "dist/muselink-linux-$arch" "$dir/muselink"
-    install -m 644 LICENSE docs/{api,admission,bootstrap,client-install}.md client/config.example.toml \
+    install -m 644 LICENSE "${guides[@]/#/docs/}" client/config.example.toml \
         bootstrap/templates/{mcp.json,muselink.service,hook.sh,daemon.toml} "$dir/"
     (cd "$dir" && shasum -a 256 "${files[@]}" > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
     # Package only the allowlisted files. Normalize timestamps and ownership so

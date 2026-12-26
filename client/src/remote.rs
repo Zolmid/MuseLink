@@ -59,11 +59,21 @@ pub struct Remote {
     server: Server,
     http: Client,
     db: Inbox,
-    routes: RwLock<Option<HashMap<String, Subscription>>>,
-    serial: Mutex<()>,
+    routes: RwLock<Directory>,
+    // Serializes directory sync. A cold start may need more authenticated
+    // head reads than fit in one rate-limit window.
+    recovery: Mutex<RecoveryHeads>,
     acks: Mutex<()>,
     refresh: Arc<Notify>,
 }
+
+#[derive(Default)]
+struct Directory {
+    revision: u64,
+    active: Option<HashMap<String, Subscription>>,
+}
+
+type RecoveryHeads = HashMap<String, (String, i64)>;
 
 struct Subscription {
     epoch: String,
@@ -124,8 +134,8 @@ impl Remote {
             server,
             http,
             db,
-            routes: RwLock::new(None),
-            serial: Mutex::new(()),
+            routes: RwLock::new(Directory::default()),
+            recovery: Mutex::new(HashMap::new()),
             acks: Mutex::new(()),
             refresh: Arc::new(Notify::new()),
         })
@@ -237,7 +247,7 @@ impl Remote {
             .send()
             .await?;
         if matches!(response.status().as_u16(), 401 | 403) {
-            *self.routes.write().await = None;
+            self.suspend().await;
             bail!("authentication rejected");
         }
         if response.status().as_u16() == 429 {
@@ -257,11 +267,27 @@ impl Remote {
         }
         let reply: Value = serde_json::from_slice(&bytes)?;
         ensure!(reply["op"].is_string(), "invalid command response");
+        if reply["op"] == "error" && reply["code"] == "revoked" {
+            self.suspend().await;
+        }
         Ok(reply)
     }
 
-    pub async fn ready(&self) -> bool {
-        self.routes.read().await.is_some()
+    // Keep the verified directory stable for the local SQLite operation.
+    // Never hold this guard across a network request.
+    pub async fn delivery_guard(&self) -> Option<impl Drop + '_> {
+        let routes = self.routes.read().await;
+        routes.active.as_ref()?;
+        Some(routes)
+    }
+
+    async fn suspend(&self) {
+        let mut routes = self.routes.write().await;
+        routes.revision = routes.revision.wrapping_add(1);
+        if routes.active.take().is_some() {
+            // Wake a sleeping 120 s audit, without looping on repeated failures.
+            self.refresh.notify_one();
+        }
     }
 
     pub async fn flush_acks(&self) -> Result<()> {
@@ -286,17 +312,20 @@ impl Remote {
     }
 
     async fn sync(&self) -> Result<Value> {
-        let _guard = self.serial.lock().await;
-        let result = self.sync_page().await;
-        if result.is_err() {
+        let mut recovery = self.recovery.lock().await;
+        let result = self.sync_page(&mut recovery).await;
+        if result.is_ok() {
+            recovery.clear();
+        } else {
             // Membership may have changed during the outage. Stop serving old
             // rows and subscriptions until a complete directory is available.
-            *self.routes.write().await = None;
+            self.suspend().await;
         }
         result
     }
 
-    async fn sync_page(&self) -> Result<Value> {
+    async fn sync_page(&self, recovery: &mut RecoveryHeads) -> Result<Value> {
+        let revision = self.routes.read().await.revision;
         let after = self.db.personal_cursor().await?;
         let mut result = self
             .send(&json!({"op":"sync","after":after.unwrap_or(0)}))
@@ -315,23 +344,34 @@ impl Remote {
                 valid_group(id) && directory.insert(id.clone(), item.epoch.clone()).is_none(),
                 "invalid or duplicate membership"
             );
+        }
+        // A retained head is a starting cursor, never proof of access. Always
+        // authenticate a fresh directory, then discard removed/changed epochs.
+        recovery.retain(|id, (epoch, _)| directory.get(id) == Some(epoch));
+        for item in &snapshot.groups {
+            let id = &item.group_id;
             // With no trusted cursor we start live at the current head. Older
             // readable content remains explicitly available through history.
             if after.is_none() && !(item.epoch == "legacy" && self.db.has_legacy_cursor(id).await?)
             {
+                if let Some((_, seq)) = recovery.get(id)
+                    && *seq >= item.live_after
+                {
+                    heads.insert(id.clone(), *seq);
+                    continue;
+                }
                 let head = self.send(&json!({"op":"head","group_id":id})).await?;
                 ensure!(
                     head["op"] == "head" && head["group_id"] == *id && head["epoch"] == item.epoch,
                     "membership changed during recovery"
                 );
-                heads.insert(
-                    id.clone(),
-                    head["seq"].as_i64().context("invalid recovery head")?,
-                );
+                let seq = head["seq"].as_i64().context("invalid recovery head")?;
+                ensure!(seq >= item.live_after, "invalid recovery cursor");
+                recovery.insert(id.clone(), (item.epoch.clone(), seq));
+                heads.insert(id.clone(), seq);
             }
         }
-        self.db.reconcile(snapshot, heads).await?;
-        self.subscribe(directory).await;
+        self.install(revision, snapshot, heads, directory).await?;
         if result["more"] == true {
             self.refresh.notify_one();
         }
@@ -342,9 +382,19 @@ impl Remote {
         self.db.group_counts(result).await
     }
 
-    async fn subscribe(&self, directory: HashMap<String, String>) {
+    async fn install(
+        &self,
+        revision: u64,
+        snapshot: Snapshot,
+        heads: HashMap<String, i64>,
+        directory: HashMap<String, String>,
+    ) -> Result<()> {
         let mut routes = self.routes.write().await;
-        let active = routes.get_or_insert_with(HashMap::new);
+        // Another command may have observed a revoked device while this
+        // directory or its recovery heads were still in flight.
+        ensure!(revision == routes.revision, "directory invalidated");
+        self.db.reconcile(snapshot, heads).await?;
+        let active = routes.active.get_or_insert_with(HashMap::new);
         active.retain(|id, subscription| {
             directory.get(id) == Some(&subscription.epoch) && !subscription.task.is_finished()
         });
@@ -361,6 +411,7 @@ impl Remote {
                 Subscription { epoch, route, task }
             });
         }
+        Ok(())
     }
 
     pub async fn command(&self, op: Op, data: Value) -> Value {
@@ -414,15 +465,27 @@ impl Remote {
             .http_base
             .join(&format!("/groups/{group}/members"))?;
         let auth = self.server.authorization(url.path())?;
-        let body = self
+        let response = self
             .http
             .get(url)
             .header("Authorization", auth)
             .send()
-            .await?
-            .error_for_status()?
-            .json::<Value>()
             .await?;
+        if matches!(response.status().as_u16(), 401 | 403)
+            && self
+                .routes
+                .read()
+                .await
+                .active
+                .as_ref()
+                .is_some_and(|r| r.contains_key(group))
+        {
+            // A forbidden roster can indicate either a lost membership or
+            // a disabled device. Reconcile before serving its queue again.
+            self.suspend().await;
+            let _ = self.sync().await;
+        }
+        let body = response.error_for_status()?.json::<Value>().await?;
         ensure!(body["members"].is_array(), "missing members");
         Ok(json!({"op":"members","members":body["members"]}))
     }
@@ -452,15 +515,22 @@ impl Remote {
         if !valid_text || !(1..=128).contains(&key.len()) || key.chars().any(char::is_control) {
             return invalid();
         }
-        let sender = self
+        let route = self
             .routes
             .read()
             .await
+            .active
             .as_ref()
             .and_then(|active| active.get(group))
-            .and_then(|subscription| subscription.route.borrow().clone());
-        let Some(sender) = sender else {
+            .map(|subscription| subscription.route.clone());
+        let Some(mut route) = route else {
             return error("offline", "Group is not connected");
+        };
+        // A newly joined group may not have completed its signed resume.
+        // Wait only on the original membership's channel, never cross a rejoin.
+        let sender = match timeout(IO_TIMEOUT, route.wait_for(Option::is_some)).await {
+            Ok(Ok(sender)) => sender.as_ref().expect("route is ready").clone(),
+            _ => return error("offline", "Group is not connected"),
         };
         let mut frame = json!({"type":"post","client_msg_id":key});
         for key in ["text", "reply_to", "mentions", "attachments", "extra"] {
@@ -826,6 +896,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cold_start_resumes_head_reads_only_for_unchanged_memberships() -> Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let db = Inbox::open(std::path::Path::new(":memory:"))?;
+        let remote = Remote::new(
+            &format!("ws://{}", listener.local_addr()?),
+            &"01".repeat(32),
+            db.clone(),
+        )
+        .await?;
+        let group = |id: &str, epoch: &str| {
+            json!({
+                "group_id":id, "group_name":"name","epoch":epoch,"live_after":0,"notify":"all"
+            })
+        };
+        let snapshot = |groups: Value| {
+            json!({
+                "op":"sync","muse_id":"m","groups":groups,"events":[],"more":false
+            })
+        };
+        let head = |id: &str, epoch: &str, seq: i64| {
+            json!({
+                "op":"head","group_id":id,"epoch":epoch,"seq":seq
+            })
+        };
+        // The first two windows allow just one head apiece. On the third
+        // attempt a rejoined with a new epoch, b is unchanged and c is gone.
+        let first = snapshot(json!([
+            group("a", "e1"),
+            group("b", "e1"),
+            group("c", "e1")
+        ]));
+        let final_page = snapshot(json!([group("a", "e2"), group("b", "e1")]));
+        let upstream = async {
+            for (id, reply) in [
+                ("", first.clone()),
+                ("a", head("a", "e1", 10)),
+                ("b", Value::Null),
+                ("", first),
+                ("b", head("b", "e1", 20)),
+                ("c", Value::Null),
+                ("", final_page),
+                ("a", head("a", "e2", 30)),
+            ] {
+                let mut io = BufReader::new(listener.accept().await?.0);
+                let mut length = None;
+                loop {
+                    let mut line = String::new();
+                    ensure!(io.read_line(&mut line).await? > 0, "truncated headers");
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = Some(value.trim().parse::<usize>()?);
+                    }
+                }
+                let mut bytes = vec![0; length.context("missing body length")?];
+                io.read_exact(&mut bytes).await?;
+                let request: Value = serde_json::from_slice(&bytes)?;
+                if id.is_empty() {
+                    assert_eq!(request, json!({"op":"sync","after":0}));
+                } else {
+                    assert_eq!(request, json!({"op":"head","group_id":id}));
+                }
+                let status = if reply.is_null() {
+                    "429 Too Many Requests"
+                } else {
+                    "200 OK"
+                };
+                let body = reply.to_string();
+                io.get_mut().write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let downstream = async {
+            for confirmed in 1..=2 {
+                assert!(remote.sync().await.is_err());
+                assert_eq!(remote.recovery.lock().await.len(), confirmed);
+                assert_eq!(db.personal_cursor().await?, None);
+                assert!(remote.delivery_guard().await.is_none());
+            }
+            remote.sync().await?;
+            assert!(remote.recovery.lock().await.is_empty());
+            assert_eq!(db.cursor("a").await?, 30);
+            assert_eq!(db.cursor("b").await?, 20);
+            assert_eq!(db.count(None).await?, 0);
+            remote.suspend().await;
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(10), async {
+            tokio::try_join!(upstream, downstream)
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_directory_cannot_restore_access_after_auth_rejection() -> Result<()> {
+        let db = Inbox::open(std::path::Path::new(":memory:"))?;
+        let remote = Remote::new("wss://example.invalid", &"01".repeat(32), db.clone()).await?;
+        let empty = || {
+            serde_json::from_value::<Snapshot>(json!({
+                "muse_id":"m","groups":[],"events":[],"more":false
+            }))
+        };
+        remote
+            .install(0, empty()?, HashMap::new(), HashMap::new())
+            .await?;
+        let revision = remote.routes.read().await.revision;
+        let guard = remote.delivery_guard().await.context("unverified")?;
+        assert!(remote.routes.try_write().is_err());
+        drop(guard);
+        remote.suspend().await;
+        assert!(remote.delivery_guard().await.is_none());
+        assert!(remote.refresh.notified().now_or_never().is_some());
+        let mut stale = empty()?;
+        stale.events.push(json!({"seq":1,"acked":true}));
+        assert!(
+            remote
+                .install(revision, stale, HashMap::new(), HashMap::new())
+                .await
+                .is_err()
+        );
+        assert!(remote.delivery_guard().await.is_none());
+        assert_eq!(db.personal_cursor().await?, Some(0));
+        let current = remote.routes.read().await.revision;
+        remote
+            .install(current, empty()?, HashMap::new(), HashMap::new())
+            .await?;
+        assert!(remote.delivery_guard().await.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn reconnect_from_committed_batch_before_ready() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let db = Inbox::open(std::path::Path::new(":memory:"))?;
@@ -837,20 +1041,16 @@ mod tests {
             db.clone(),
         )
         .await?;
-        db.reconcile(
+        remote.install(
+            0,
             serde_json::from_value(json!({
                 "muse_id":"m","groups":[{"group_id":"g","group_name":"name","epoch":"e","live_after":0,"notify":"all"}],
                 "events":[],"more":false
             }))?,
             HashMap::new(),
+            HashMap::from([("g".into(), "e".into())]),
         )
         .await?;
-        remote
-            .subscribe(HashMap::from([("g".into(), "e".into())]))
-            .await;
-        let mut route = remote.routes.read().await.as_ref().unwrap()["g"]
-            .route
-            .clone();
         let upstream = async {
             for cursor in 0..=1 {
                 let mut ws = accept_async(listener.accept().await?.0).await?;
@@ -900,7 +1100,8 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         };
         let downstream = async {
-            drop(route.wait_for(Option::is_some).await?);
+            // The caller may post immediately after joining. The daemon
+            // must wait for signed resume to finish, including a paged replay.
             let result = remote
                 .post(&json!({"group_id":"g","client_msg_id":"id","text":"hi","origin":"person"}))
                 .await;

@@ -15,6 +15,38 @@ mod governance {
     async fn identity(port: u16, d: &TempDir) -> Result<Value> {
         Ok(command(port, d, json!({"op":"groups"})).await?["muse_id"].clone())
     }
+    async fn roster_epoch(
+        port: u16,
+        owner: &TempDir,
+        group: &Value,
+        target: &Value,
+    ) -> Result<String> {
+        let key = DeviceKey::from_hex(&fs::read_to_string(owner.path().join("token"))?)
+            .context("invalid fixture")?;
+        let origin = format!("http://127.0.0.1:{port}");
+        let path = format!("/groups/{}/members", group.as_str().context("group ID")?);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+        let proof = key.http_proof(&origin, &path, now, &Uuid::new_v4().to_string());
+        let roster: Value = http()?
+            .get(format!("{origin}{path}"))
+            .header("Authorization", format!("MuseLink {proof}"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let member = roster["members"]
+            .as_array()
+            .context("roster")?
+            .iter()
+            .find(|member| member["muse_id"] == *target)
+            .context("target not in roster")?;
+        Ok(member["epoch"]
+            .as_str()
+            .filter(|e| !e.is_empty())
+            .context("missing roster epoch")?
+            .to_owned())
+    }
     async fn create(port: u16, a: &TempDir, b: &TempDir) -> Result<Value> {
         let req = write_op(json!({"op":"create","group_name":"同名群"}));
         let (first, repeat) =
@@ -333,12 +365,12 @@ mod governance {
         let gid = &group["group_id"];
         let bid = identity(port, &b).await?;
         let request=run(port,&a,json!({"op":"connect_request","group_id":gid,"target_muse_id":bid,"owner_authorized":true,"official_link":"https://pair.example.invalid/demo"})).await?;
-        run(
-            port,
-            &a,
-            json!({"op":"remove","group_id":gid,"version":3,"target_muse_id":bid,"ban":true}),
-        )
-        .await?;
+        let first = roster_epoch(port, &a, gid, &bid).await?;
+        let remove = write_op(
+            json!({"op":"remove","group_id":gid,"version":3,"target_muse_id":bid,"target_epoch":first,"ban":true}),
+        );
+        let removed = command(port, &a, remove.clone()).await?;
+        assert_eq!(removed["op"], "remove");
         forbidden(port,&b,json!({"op":"connect_decide","group_id":gid,"request_id":request["request_id"],"version":1,"approve":true,"owner_authorized":true})).await?;
         forbidden(
             port,
@@ -358,10 +390,22 @@ mod governance {
             json!({"op":"join","group_id":gid,"confirmed":true}),
         )
         .await?;
+        // The group version is unchanged, but the target is a new membership.
+        // Retrying the old receipt is harmless. A late new decision is denied.
+        assert_eq!(command(port, &a, remove).await?, removed);
+        let second = roster_epoch(port, &a, gid, &bid).await?;
+        assert_ne!(first, second);
+        for op in ["remove", "transfer"] {
+            for epoch in [json!(first), Value::Null] {
+                let stale = write_op(json!({"op":op,"group_id":gid,"version":3,
+                    "target_muse_id":bid,"target_epoch":epoch}));
+                assert_eq!(command(port, &a, stale).await?["code"], "conflict");
+            }
+        }
         let t = run(
             port,
             &a,
-            json!({"op":"transfer","group_id":gid,"version":3,"target_muse_id":bid}),
+            json!({"op":"transfer","group_id":gid,"version":3,"target_muse_id":bid,"target_epoch":second}),
         )
         .await?;
         let confirmation = run(
