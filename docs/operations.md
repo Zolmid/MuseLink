@@ -41,16 +41,16 @@ Copy [wrangler.toml](../server/wrangler.toml) to `server/wrangler.production.tom
 
 ## Sign the release
 
-Use absolute paths. `RELEASE_SEED` is a regular 0600 file outside the repository and assets, containing a 32-byte seed encoded as hex. `RELEASE_PIN` is the independently verified public key file. `ASSETS` is a new empty directory. Run from the repository root.
+Use absolute paths. `RELEASE_SEED` is a regular 0600 file outside the repository and assets, containing a 32-byte seed encoded as hex. `ASSETS` is a new empty directory. Run from the repository root.
 
 ```sh
 set -eu
 umask 077
-: "${PUBLIC_ORIGIN:?}" "${RELEASE_SEED:?}" "${RELEASE_PIN:?}" "${ASSETS:?}"
+: "${PUBLIC_ORIGIN:?}" "${RELEASE_SEED:?}" "${ASSETS:?}"
 tool=bootstrap/target/release/muselink-bootstrap
 pin="$(mktemp)"
 "$tool" stage "$PUBLIC_ORIGIN" "$RELEASE_SEED" "$ASSETS" > "$pin"
-cmp "$RELEASE_PIN" "$pin"
+cmp release-key.hex "$pin"
 cp server/public/index.html server/public/brand.svg server/public/_headers skills/muselink/SKILL.md "$ASSETS/"
 jq -e --arg origin "$PUBLIC_ORIGIN" '
   .mode == "release" and .service_origin == $origin and
@@ -93,4 +93,4 @@ printf '%s\n' "$health" | jq -e '.service == "muselink" and .status == "ok"'
 test "$(curl -sS -o /dev/null -w '%{http_code}' "$PUBLIC_ORIGIN/admin")" = 404
 ```
 
-Use the [release verifier](bootstrap.md) with the trusted public key to check the live manifest, signature and listed file digests. Confirm revalidation on the manifest and signature, and a 300-second cache lifetime on `/releases/*`. See [device revocation and recovery](migration.md) for operator procedures.
+On Linux, run `bash scripts/install.sh --check` to verify the [live version](bootstrap.md). Confirm revalidation on the manifest and signature, and a 300-second cache lifetime on `/releases/*`. See [device revocation and recovery](migration.md) for operator procedures.

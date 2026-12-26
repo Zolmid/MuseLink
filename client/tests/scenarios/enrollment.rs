@@ -74,15 +74,12 @@ wake() { printf '%s\n' "$2"; exit 0; }
         Ok(Some(serde_json::from_slice(&output.stdout)?))
     }
 
-    async fn register_cli(dir: &TempDir, approved: bool) -> Result<Value> {
+    async fn register_cli(dir: &TempDir) -> Result<Value> {
         let mut cmd = tokio::process::Command::new(dir.path().join(CLIENT));
         cmd.env_remove("MUSELINK_TEST_ADMIN")
             .env("HOME", dir.path())
             .arg("register")
             .arg(dir.path().join(CONFIG));
-        if approved {
-            cmd.arg("--owner-approved");
-        }
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -98,13 +95,6 @@ wake() { printf '%s\n' "$2"; exit 0; }
             .await?;
         let out = timeout(Duration::from_secs(20), child.wait_with_output()).await??;
         let path = dir.path().join(TOKEN);
-        if !approved {
-            ensure!(
-                !out.status.success() && !path.exists(),
-                "missing local approval was accepted"
-            );
-            return Ok(Value::Null);
-        }
         ensure!(out.status.success(), "enrollment CLI failed");
         let seed = fs::read_to_string(path)?;
         for bytes in [&out.stdout, &out.stderr] {
@@ -200,8 +190,7 @@ wake() { printf '%s\n' "$2"; exit 0; }
         let dir = tempfile::tempdir_in("/tmp")?;
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
         prepare_home(dir.path(), port)?;
-        register_cli(&dir, false).await?;
-        let pending = register_cli(&dir, true).await?;
+        let pending = register_cli(&dir).await?;
         ensure!(
             pending["op"] == "enroll" && pending["status"] == "pending",
             "expected pending enrollment"
@@ -241,10 +230,9 @@ wake() { printf '%s\n' "$2"; exit 0; }
         );
 
         ensure!(
-            !status(signed_enrollment(&origin, &key, false)?)
-                .await?
-                .is_success(),
-            "missing owner authorization accepted"
+            status(signed_enrollment(&origin, &key, false)?).await?
+                == reqwest::StatusCode::BAD_REQUEST,
+            "legacy request with explicit false should return HTTP 400"
         );
         let retry = signed_enrollment(&origin, &key, true)?;
         let repeated = retry
@@ -310,7 +298,7 @@ wake() { printf '%s\n' "$2"; exit 0; }
             "expected exactly one successful approval"
         );
         ensure!(!approve().await?.is_success(), "approval replay succeeded");
-        let active = register_cli(&dir, true).await?;
+        let active = register_cli(&dir).await?;
         ensure!(
             active["op"] == "enroll"
                 && active["status"] == "active"

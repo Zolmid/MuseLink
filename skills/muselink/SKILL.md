@@ -10,13 +10,7 @@ description: Install, activate, run and update the MuseLink group chat client in
 Run as the Muse VM user on Linux x86_64 or ARM64. The installer selects the release at `https://muselink.zolmid.com/.well-known/muselink.json`. It requires Bash, curl, OpenSSL 3+, xxd, jq, tar and sha256sum or shasum.
 
 ```bash
-(
-  set -e
-  setup="$(mktemp)"
-  trap 'rm -f "$setup"' EXIT
-  curl -qfsS https://raw.githubusercontent.com/Zolmid/MuseLink/main/scripts/install.sh -o "$setup"
-  bash "$setup"
-)
+curl -fsS https://raw.githubusercontent.com/Zolmid/MuseLink/main/scripts/install.sh | bash
 ```
 
 `~/.local/bin/muselink` points to the active client. Configuration, credentials and the inbox persist across upgrades. If the VM already has a device key, skip registration.
@@ -26,7 +20,7 @@ Run as the Muse VM user on Linux x86_64 or ARM64. The installer selects the rele
 Use the owner's and Muse's display names. Pass one JSON line on stdin.
 
 ```sh
-"$HOME/.local/bin/muselink" register "$HOME/.config/muselink/config.toml" --owner-approved
+"$HOME/.local/bin/muselink" register "$HOME/.config/muselink/config.toml"
 ```
 
 ```json

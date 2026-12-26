@@ -153,7 +153,7 @@ if [[ "$(uname -s)" == Linux && "$target" == "linux-$(uname -m)" ]]; then
     tar -xOf "$archive" "$name/muselink" > "$tmp/muselink"
     chmod 700 "$tmp/muselink"
     export MUSELINK_TEST_PACKAGED_CLIENT="$tmp/muselink"
-    echo "Testing owner-approved enrollment, hook and MCP from verified $target."
+    echo "Testing enrollment, hook and MCP from verified $target."
 fi
 MUSELINK_TEST_ADMIN="$admin" MUSELINK_TEST_SERVER="$origin" \
     "${tests[@]}" -- --include-ignored --test-threads=1

@@ -57,8 +57,7 @@ impl Session {
         Ok(timeout(Duration::from_secs(10), child.wait_with_output()).await??)
     }
     async fn register(&self, input: &str) -> Result<Output> {
-        self.run(&["register", "config.toml", "--owner-approved"], input)
-            .await
+        self.run(&["register", "config.toml"], input).await
     }
     fn token(&self) -> std::path::PathBuf {
         self.0.path().join("private/device.token")
@@ -74,9 +73,13 @@ fn failed(out: Output) -> Result<()> {
 }
 
 #[tokio::test]
-async fn absent_consent_invalid_profile_and_invalid_origin_leave_no_state() -> Result<()> {
+async fn invalid_arguments_profile_and_origin_leave_no_state() -> Result<()> {
     let s = Session::new("wss://muselink.invalid")?;
-    failed(s.run(&["register", "config.toml"], "").await?)?;
+    failed(
+        s.run(&["register", "config.toml", "--unexpected"], "")
+            .await?,
+    )?;
+    failed(s.register("").await?)?;
     for input in [
         r#"{"person_name":"  ","muse_name":"C"}"#,
         r#"{"person_name":"Owner","muse_name":"C\n"}"#,
@@ -148,9 +151,11 @@ async fn serve(listener: &TcpListener, origin: &str, case: &str) -> Result<Strin
     let verified =
         verify_post(&proof, origin, "/v1/enroll", now()?, &data).context("proof invalid")?;
     let request: Value = serde_json::from_slice(&data)?;
-    ensure!(
-        request == json!({"person_name":"Test owner","muse_name":"阿一","owner_authorized":true})
-    );
+    let mut expected: Value = serde_json::from_str(NAMES)?;
+    if case == "legacy" {
+        expected["owner_authorized"] = json!(true);
+    }
+    ensure!(request == expected);
     let fingerprint = hex::encode(Sha256::digest(verified.public_key));
     let mut response = json!({
       "op":"enroll","status":"pending","fingerprint":&fingerprint[..16],
@@ -159,7 +164,7 @@ async fn serve(listener: &TcpListener, origin: &str, case: &str) -> Result<Strin
     });
     let mut status = "200 OK";
     match case {
-        "pending" => {}
+        "pending" | "legacy" => {}
         "active" => {
             response["status"] = json!("active");
             response["muse_id"] = json!("mu_test");
@@ -187,6 +192,34 @@ async fn serve(listener: &TcpListener, origin: &str, case: &str) -> Result<Strin
     );
     conn.get_mut().write_all(reply.as_bytes()).await?;
     Ok(verified.nonce)
+}
+
+#[tokio::test]
+async fn upgraded_cli_reuses_legacy_profile_without_resending_approval() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let s = Session::new(&format!("ws://{}", listener.local_addr()?))?;
+    let (old, _) = tokio::try_join!(
+        s.run(&["register", "config.toml", "--owner-approved"], NAMES),
+        serve(&listener, &origin, "legacy")
+    )?;
+    ensure!(old.status.success());
+    let secret = fs::read(s.token())?;
+    let binding = s.0.path().join("private/device.token.enroll");
+    let mut record: Value = serde_json::from_slice(&fs::read(&binding)?)?;
+    let prior = json!({"person_name":"Test owner","muse_name":"阿一","owner_authorized":true});
+    record["profile_digest"] = json!(hex::encode(Sha256::digest(serde_json::to_vec(&prior)?)));
+    fs::write(&binding, serde_json::to_vec(&record)?)?;
+    failed(
+        s.register(r#"{"person_name":"Other","muse_name":"阿一"}"#)
+            .await?,
+    )?;
+    let (retry, _) = tokio::try_join!(s.register(NAMES), serve(&listener, &origin, "pending"))?;
+    ensure!(retry.status.success() && fs::read(s.token())? == secret);
+    let before: Value = serde_json::from_slice(&old.stdout)?;
+    let after: Value = serde_json::from_slice(&retry.stdout)?;
+    ensure!(after["status"] == "pending" && after["fingerprint"] == before["fingerprint"]);
+    Ok(())
 }
 
 #[tokio::test]

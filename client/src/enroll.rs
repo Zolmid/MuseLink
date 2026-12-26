@@ -1,5 +1,4 @@
-//! Explicit, separate CLI operation. No socket or MCP operation creates keys.
-//! The private seed never leaves this host, even while approval is pending.
+//! Device registration and local bindings for repeat requests.
 use crate::daemon::{read_config, read_token};
 use anyhow::{Context, Result, bail, ensure};
 use muselink_auth::DeviceKey;
@@ -50,7 +49,7 @@ struct Profile {
     muse_name: String,
 }
 
-fn body(input: impl BufRead) -> Result<Vec<u8>> {
+fn profile(input: impl BufRead) -> Result<Value> {
     let mut line = Vec::new();
     input.take(4097).read_until(b'\n', &mut line)?;
     ensure!(line.len() <= 4096, "registration input too long");
@@ -64,11 +63,16 @@ fn body(input: impl BufRead) -> Result<Vec<u8>> {
             "each display name must contain 1 to 64 non-control characters"
         );
     }
-    Ok(serde_json::to_vec(&json!({
+    Ok(json!({
         "person_name":profile.person_name.trim(),
-        "muse_name":profile.muse_name.trim(),
-        "owner_authorized":true
-    }))?)
+        "muse_name":profile.muse_name.trim()
+    }))
+}
+
+fn legacy_body(profile: &Value) -> Result<Vec<u8>> {
+    let mut body = profile.clone();
+    body["owner_authorized"] = json!(true);
+    Ok(serde_json::to_vec(&body)?)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -131,7 +135,7 @@ fn write_new(dir: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn device(token: &Path, origin: &str, body: &[u8]) -> Result<DeviceKey> {
+fn device(token: &Path, origin: &str, profile: &Value) -> Result<DeviceKey> {
     ensure!(
         token.is_absolute(),
         "token_file must be absolute or start with ~/"
@@ -147,10 +151,12 @@ fn device(token: &Path, origin: &str, body: &[u8]) -> Result<DeviceKey> {
         "device key directory must be private (0700)"
     );
     let path = binding_path(token);
-    let profile_digest = digest(body);
+    let profile_digest = digest(serde_json::to_vec(profile)?);
     if let Some(record) = binding(&path)? {
+        // 0.2.0 hashed the whole legacy request, including its extra field.
         ensure!(
-            record.profile_digest == profile_digest,
+            record.profile_digest == profile_digest
+                || record.profile_digest == digest(legacy_body(profile)?),
             "retry with the original names or choose a separate device directory"
         );
         let seed = Zeroizing::new(read_token(token).context(
@@ -226,11 +232,16 @@ fn validate(reply: Value, origin: &str, key: &DeviceKey) -> Result<Value> {
     }
 }
 
-pub async fn run(path: &str) -> Result<()> {
+pub async fn run(path: &str, legacy_approval: bool) -> Result<()> {
     let cfg = read_config(path)?;
     let origin = origin(&cfg.server)?;
-    let request = body(io::stdin().lock())?;
-    let key = device(&cfg.token_file, &origin, &request)?;
+    let profile = profile(io::stdin().lock())?;
+    let key = device(&cfg.token_file, &origin, &profile)?;
+    let request = if legacy_approval {
+        legacy_body(&profile)?
+    } else {
+        serde_json::to_vec(&profile)?
+    };
     let proof = key.post_proof(
         &origin,
         ENDPOINT,

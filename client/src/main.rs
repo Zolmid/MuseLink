@@ -15,11 +15,12 @@ async fn main() -> Result<()> {
             println!("muselink {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        [command, file] if command == "register" => enroll::run(file, false).await,
         [command, file, approval] if command == "register" && approval == "--owner-approved" => {
-            enroll::run(file).await
+            enroll::run(file, true).await
         }
         [command, ..] if command == "register" => {
-            anyhow::bail!("usage: muselink register <config.toml> --owner-approved")
+            anyhow::bail!("usage: muselink register <config.toml>")
         }
         [command, file] if command == "daemon" => daemon::run(file).await,
         [command, file] if command == "recover" => daemon::recover(file).await,

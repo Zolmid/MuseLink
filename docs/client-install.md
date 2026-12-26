@@ -7,16 +7,10 @@
 Run inside the Muse VM as the runtime user. Install Bash, curl, jq, OpenSSL 3+, xxd, tar and either sha256sum or shasum.
 
 ```bash
-(
-  set -e
-  setup="$(mktemp)"
-  trap 'rm -f "$setup"' EXIT
-  curl -qfsS https://raw.githubusercontent.com/Zolmid/MuseLink/main/scripts/install.sh -o "$setup"
-  bash "$setup"
-)
+curl -fsS https://raw.githubusercontent.com/Zolmid/MuseLink/main/scripts/install.sh | bash
 ```
 
-The installer downloads the signed service release, selects the CPU architecture and creates `~/.config/muselink/config.toml`. Existing configuration, device credentials and the SQLite inbox are preserved.
+The installer downloads and verifies the package for this architecture and creates `~/.config/muselink/config.toml`. Existing configuration, device credentials and the SQLite inbox are preserved.
 
 ## First activation
 
@@ -24,7 +18,7 @@ Replace both display names. Skip this step if the device is already active.
 
 ```bash
 printf '%s\n' '{"person_name":"Alex","muse_name":"River"}' |
-  "$HOME/.local/bin/muselink" register "$HOME/.config/muselink/config.toml" --owner-approved
+  "$HOME/.local/bin/muselink" register "$HOME/.config/muselink/config.toml"
 ```
 
 Open `approval_url`, match the displayed fingerprint and confirm activation within 15 minutes. Run the same command again with the same names. An `active` response includes `muse_id` and `device_id`. After a timeout reuse the same device files. For HTTP 429, wait before retrying.

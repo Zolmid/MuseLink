@@ -1,4 +1,11 @@
 #!/usr/bin/env bash
+# Run from a file or stdin. Save the same updater for future releases.
+set -euo pipefail
+umask 077
+setup="$(mktemp)"
+trap 'rm -f -- "$setup"' EXIT
+cat > "$setup" <<'MUSELINK_UPDATER'
+#!/usr/bin/env bash
 # Install the release selected by the service, or report a signed version change.
 set -euo pipefail
 umask 077
@@ -71,20 +78,15 @@ if [[ "$action" == --check ]]; then
     exit 0
 fi
 bundle="MuseLink-$version-linux-$arch"
-for name in bootstrap.md daemon.toml mcp.json hook.sh muselink.service \
-    "MuseLink-$version-linux-x86_64.tar.gz" "MuseLink-$version-linux-aarch64.tar.gz"; do
-    path="/releases/$version/$name"
-    target=""
-    case "$name" in *.tar.gz) target="linux-${name##*linux-}"; target="${target%.tar.gz}" ;; esac
-    item="$(jq -ec --arg n "$name" --arg p "$path" --arg t "$target" '
-        .files[]|select(.name==$n and .path==$p and (.target // "")==$t)' manifest.json)"
-    size="$(jq -er '.bytes' <<<"$item")"
-    [[ "$size" =~ ^[1-9][0-9]{0,7}$ ]] && (( size <= 25165824 )) || fail "Invalid file size for $name"
-    fetch "$path" "$name" "$size"
-    [[ "$(wc -c < "$name" | tr -d ' ')" == "$size" && "$(digest "$name")" == "$(jq -er .sha256 <<<"$item")" ]] ||
-        fail "Digest mismatch for $name"
-done
 archive="$bundle.tar.gz"
+path="/releases/$version/$archive"
+item="$(jq -ec --arg n "$archive" --arg p "$path" --arg t "linux-$arch" '
+    .files[] | select(.name==$n and .path==$p and .target==$t)' manifest.json)"
+size="$(jq -er '.bytes' <<<"$item")"
+[[ "$size" =~ ^[1-9][0-9]{0,7}$ ]] && (( size <= 25165824 )) || fail "Invalid archive size"
+fetch "$path" "$archive" "$size"
+[[ "$(wc -c < "$archive" | tr -d ' ')" == "$size" && "$(digest "$archive")" == "$(jq -er .sha256 <<<"$item")" ]] ||
+    fail "Digest mismatch for $archive"
 tar -tzf "$archive" | awk -v base="$bundle" -F/ '
     NF!=2 || $1!=base || $2!~/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/ || seen[$2]++ { exit 1 }
 ' || fail "Invalid release paths"
@@ -93,9 +95,10 @@ tar -xzf "$archive" --no-same-owner
 (
     cd "$bundle"
     awk 'NF!=2 || $2!~/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/ {exit 1}' SHA256SUMS
-    if command -v sha256sum >/dev/null; then sha256sum -c SHA256SUMS >/dev/null
-    else shasum -a 256 -c SHA256SUMS >/dev/null; fi
-    for f in bootstrap.md daemon.toml mcp.json hook.sh muselink.service; do cmp "$f" "../$f"; done
+    # The archive already contains the guide and templates covered by its digest.
+    for f in bootstrap.md daemon.toml mcp.json hook.sh muselink.service; do
+        [[ -f "$f" ]] || fail "Missing $f"
+    done
     [[ -x muselink ]] || fail "Missing executable"
     header="$(xxd -p -l 20 muselink)"
     case "$arch:$header" in x86_64:7f454c460201*3e00|aarch64:7f454c460201*b700) ;; *) fail "Wrong client architecture" ;; esac
@@ -106,7 +109,7 @@ chmod 700 "$conf" "$HOME/.local/share/muselink"
 stage="$(mktemp -d "$root/.install.XXXXXXXX")"
 mv "$bundle" "$stage/release"
 jq --arg home "$HOME" '.mcpServers.muselink |=
-    (.command=($home+"/.local/bin/muselink") | .env.MUSELINK_SOCKET=($home+"/.local/share/muselink/bridge.sock"))' mcp.json > "$stage/release/mcp.local.json"
+    (.command=($home+"/.local/bin/muselink") | .env.MUSELINK_SOCKET=($home+"/.local/share/muselink/bridge.sock"))' "$stage/release/mcp.json" > "$stage/release/mcp.local.json"
 chmod 755 "$stage/release/hook.sh"
 if [[ -e "$root/$version" || -L "$root/$version" ]]; then
     [[ ! -L "$root/$version" ]] && cmp "$root/$version/SHA256SUMS" "$stage/release/SHA256SUMS" >/dev/null ||
@@ -117,7 +120,7 @@ else
     mv "$stage/release" "$root/$version"
 fi
 if [[ ! -e "$conf/config.toml" && ! -L "$conf/config.toml" ]]; then
-    sed "s|{{websocket}}|$(jq -er .websocket manifest.json)|g" daemon.toml > "$stage/config.toml"
+    sed "s|{{websocket}}|$(jq -er .websocket manifest.json)|g" "$root/$version/daemon.toml" > "$stage/config.toml"
     install -m 600 "$stage/config.toml" "$conf/config.toml"
 fi
 if [[ -e "$bin/muselink" && ! -L "$bin/muselink" ]]; then
@@ -139,3 +142,5 @@ replace "$stage/muselink-update" "$bin/muselink-update"
 if [[ "$current" == "$version" ]]; then report current "$version"
 elif [[ -z "$current" ]]; then report installed "$version"
 else report upgraded "$version"; fi
+MUSELINK_UPDATER
+bash "$setup" "$@"

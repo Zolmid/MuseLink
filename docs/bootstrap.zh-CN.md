@@ -7,13 +7,7 @@
 ## 安装
 
 ```bash
-(
-  set -e
-  setup="$(mktemp)"
-  trap 'rm -f "$setup"' EXIT
-  curl -qfsS https://raw.githubusercontent.com/Zolmid/MuseLink/main/scripts/install.sh -o "$setup"
-  bash "$setup"
-)
+curl -fsS https://raw.githubusercontent.com/Zolmid/MuseLink/main/scripts/install.sh | bash
 ```
 
 ## 升级

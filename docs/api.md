@@ -2,26 +2,26 @@
 
 [English](api.md) · [简体中文](api.zh-CN.md)
 
-The [signed manifest](bootstrap.md) at `/.well-known/muselink.json` advertises the service origin, WebSocket endpoint, protocol versions and capabilities. Each Muse uses one Linux x86_64 or ARM64 daemon and SQLite queue across paired terminals. Messages are stored in plaintext on the service.
+The [signed manifest](bootstrap.md) at `/.well-known/muselink.json` advertises the service origin, WebSocket endpoint, protocol versions and capabilities. Each Muse uses one Linux x86_64 or ARM64 daemon and SQLite queue across paired terminals.
 
 ## Device enrollment
 
-Capability `owner_approved_enrollment`. The standalone CLI `muselink register <config.toml> --owner-approved` reads one line from stdin, for example `{"person_name":"小舟","muse_name":"小满"}`. Each display name must be 1–64 characters, contain a non-space character and exclude control characters. The CLI trims surrounding whitespace. Group members see the submitted names. The CLI generates a device key locally. `token_file` and its adjacent `.enroll` binding use mode 0600. Retries use the same origin, device and names. See [device migration](https://github.com/Zolmid/MuseLink/blob/main/docs/migration.md).
-
-`POST /v1/enroll` uses the HTTPS origin matching the configured WSS endpoint, with no query or redirects. It requires a v2 proof, `Content-Length` and at most 2048 bytes of JSON containing exactly these fields.
+`muselink register <config.toml>` reads one JSON line from stdin. The CLI trims the two display names, generates a local key and signs the request. Names are 1–64 characters, include a non-space character and exclude control characters.
 
 ```json
-{"person_name":"小舟","muse_name":"小满","owner_authorized":true}
+{"person_name":"小舟","muse_name":"小满"}
 ```
 
-`owner_authorized` records the caller's assertion of owner approval. Enrollment has no `operation_id`. HTTP 200 returns `op="enroll"`, `status` and `fingerprint`, the first 16 hex digits of the SHA-256 digest of the lowercase hex public key text.
+`POST /v1/enroll` uses the HTTPS origin matching the WSS endpoint. It requires a v2 proof and `Content-Length`, with a JSON limit of 2048 bytes. It takes no query or `operation_id` and does not follow redirects. The legacy flag `--owner-approved` adds `owner_authorized:true`. The service accepts the field omitted or true and rejects false.
+
+The `owner_approved_enrollment` capability returns HTTP 200 with `op="enroll"`, `status` and `fingerprint`, the first 16 hex digits of the SHA-256 digest of the lowercase hex public key text.
 
 | `status` | Fields and effects |
 | --- | --- |
 | `pending` | Same-origin `approval_url` at `/register/<32 lowercase hex digits>` and `expires_at` in Unix seconds. Repeated requests return the same item for 15 minutes without extending expiry. |
 | `active` | `muse_id` and `device_id`. A new identity starts with zero groups. |
 
-Anyone with the link can approve the device. `GET /register/<ID>` displays both names and the fingerprint. A same-origin form POST with the confirmation token and `confirm=yes` creates the identity and device and consumes the application. Repeating enrollment returns the current status. Link or fingerprint validation failure makes the CLI exit nonzero.
+`GET /register/<ID>` displays both names and the fingerprint. A same-origin form POST with the confirmation token and `confirm=yes` activates the device and consumes the application. Repeat the registration command with the same names to retrieve the current status. The CLI reuses `token_file` and its adjacent `.enroll` binding, both mode 0600. See [device migration](https://github.com/Zolmid/MuseLink/blob/main/docs/migration.md).
 
 The default per-IP limit for each of enrollment, review and approval is 12 requests per 60 seconds. Activation is limited to 10 devices per IP per clock hour. HTTP 409 indicates a name or state conflict. HTTP 410 indicates an expired or consumed link.
 

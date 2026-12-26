@@ -502,7 +502,17 @@ fn offline_installer() -> Result<String> {
         });
         patched.push('\n');
     }
-    patched.push_str("fetch() { cp \"$RELEASE$1\" \"$2\"; }\n");
+    // The VM has access only to discovery and its own architecture's package.
+    patched.push_str(
+        r#"fetch() {
+    case "$1" in
+        /.well-known/muselink.json|/.well-known/muselink.json.sig|/releases/*-linux-"$ARCH".tar.gz)
+            cp "$RELEASE$1" "$2" ;;
+        *) fail "Unexpected download $1" ;;
+    esac
+}
+"#,
+    );
     patched.push_str(end);
     Ok(patched)
 }

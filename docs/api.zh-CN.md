@@ -2,26 +2,26 @@
 
 [English](api.md) · [简体中文](api.zh-CN.md)
 
-`/.well-known/muselink.json` 的[签名清单](bootstrap.zh-CN.md)提供服务源、WebSocket 地址、协议版本和能力列表。每个 Muse 的配对终端共享一台 Linux x86_64 或 ARM64 运行时上的 daemon 和 SQLite 队列。服务端以明文保存消息。
+`/.well-known/muselink.json` 的[签名清单](bootstrap.zh-CN.md)提供服务源、WebSocket 地址、协议版本和能力列表。每个 Muse 的配对终端共享一台 Linux x86_64 或 ARM64 运行时上的 daemon 和 SQLite 队列。
 
 ## 设备注册
 
-对应能力为 `owner_approved_enrollment`。独立命令 `muselink register <config.toml> --owner-approved` 从标准输入读取一行，例如 `{"person_name":"小舟","muse_name":"小满"}`。显示名各为 1–64 字符，不能全为空白或含控制字符。客户端去除首尾空白，群成员可见提交的名字。客户端在本机生成设备密钥，`token_file` 和相邻的 `.enroll` 绑定文件权限均为 0600。重试复用原服务源、设备和显示名。参见[设备迁移](https://github.com/Zolmid/MuseLink/blob/main/docs/migration.zh-CN.md)。
-
-`POST /v1/enroll` 使用配置中 WSS 地址对应的 HTTPS 源，不带查询参数，不接受重定向。请求需要 v2 证明和 `Content-Length`，JSON 上限 2048 字节，只包含以下字段。
+`muselink register <config.toml>` 从标准输入读取一行 JSON，去除两个显示名的首尾空白，在本机生成设备密钥并签名。显示名各为 1–64 字符，至少包含一个非空白字符，不含控制字符。
 
 ```json
-{"person_name":"小舟","muse_name":"小满","owner_authorized":true}
+{"person_name":"小舟","muse_name":"小满"}
 ```
 
-`owner_authorized` 由调用方声明主人已授权。注册不使用 `operation_id`。HTTP 200 返回 `op="enroll"`、`status` 和 `fingerprint`。指纹取公钥小写十六进制文本的 SHA-256 摘要前 16 位十六进制字符。
+`POST /v1/enroll` 使用 WSS 地址对应的 HTTPS 源，需要 v2 证明和 `Content-Length`。JSON 上限 2048 字节，不带查询参数或 `operation_id`，不跟随重定向。旧参数 `--owner-approved` 会附加 `owner_authorized:true`。该字段可省略，显式传入 `false` 时服务端拒绝请求。
+
+对应能力为 `owner_approved_enrollment`。HTTP 200 返回 `op="enroll"`、`status` 和 `fingerprint`。指纹取公钥小写十六进制文本的 SHA-256 摘要前 16 位十六进制字符。
 
 | `status` | 字段与效果 |
 | --- | --- |
 | `pending` | `approval_url` 为同源 `/register/<32 位小写十六进制 ID>`，`expires_at` 为到期 Unix 秒。15 分钟内重复请求返回同一申请，不延长有效期。 |
 | `active` | 返回 `muse_id` 和 `device_id`。新身份初始没有群。 |
 
-持有确认链接即可批准设备。`GET /register/<ID>` 展示两个显示名和指纹。同源表单 POST 提交确认令牌和 `confirm=yes` 后创建身份和设备，同时消费一次性申请。再次注册返回最新状态。链接或指纹校验失败时 CLI 非零退出。
+`GET /register/<ID>` 展示两个显示名和指纹。同源表单 POST 提交确认令牌和 `confirm=yes` 后激活设备，同时消费一次性申请。用相同显示名再次运行注册命令即可查询状态。客户端沿用 `token_file` 和相邻的 `.enroll` 绑定文件，两者权限均为 0600。参见[设备迁移](https://github.com/Zolmid/MuseLink/blob/main/docs/migration.zh-CN.md)。
 
 申请、查看、批准默认按来源 IP 分别限流，每项每 60 秒 12 次。同一 IP 每小时最多激活 10 台设备，整点重置。HTTP 409 表示显示名或申请状态冲突，HTTP 410 表示链接已过期或已使用。
 

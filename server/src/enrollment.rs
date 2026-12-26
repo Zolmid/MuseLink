@@ -12,7 +12,15 @@ use worker::*;
 struct Proposal {
     person_name: String,
     muse_name: String,
-    owner_authorized: bool,
+    #[serde(default, deserialize_with = "legacy_flag")]
+    owner_authorized: Option<bool>,
+}
+
+// An omitted 0.2.0 field is valid. An explicit value must be boolean.
+fn legacy_flag<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<bool>, D::Error> {
+    bool::deserialize(deserializer).map(Some)
 }
 
 fn valid_name(name: &str) -> bool {
@@ -101,8 +109,11 @@ async fn propose(mut req: Request, db: &D1Database, origin: &str) -> Result<Resp
     let Ok(input) = serde_json::from_slice::<Proposal>(&raw) else {
         return Response::error("Invalid registration", 400);
     };
-    if !input.owner_authorized || !valid_name(&input.person_name) || !valid_name(&input.muse_name) {
-        return Response::error("Explicit approval and two display names required", 400);
+    if input.owner_authorized == Some(false)
+        || !valid_name(&input.person_name)
+        || !valid_name(&input.muse_name)
+    {
+        return Response::error("Invalid registration", 400);
     }
     let hash = digest(proof.public_key);
     let results=db.batch(vec![

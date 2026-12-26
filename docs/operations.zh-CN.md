@@ -41,16 +41,16 @@ cargo build --locked --release --manifest-path bootstrap/Cargo.toml
 
 ## 签发版本
 
-使用绝对路径。`RELEASE_SEED` 指向仓库和静态目录之外的普通文件，权限 0600，内容为 32 字节签名种子的十六进制文本。`RELEASE_PIN` 指向独立核验过的公钥文件。`ASSETS` 指向新建的空目录。在仓库根目录执行。
+使用绝对路径。`RELEASE_SEED` 指向仓库和静态目录之外的普通文件，权限 0600，内容为 32 字节签名种子的十六进制文本。`ASSETS` 指向新建的空目录。在仓库根目录执行。
 
 ```sh
 set -eu
 umask 077
-: "${PUBLIC_ORIGIN:?}" "${RELEASE_SEED:?}" "${RELEASE_PIN:?}" "${ASSETS:?}"
+: "${PUBLIC_ORIGIN:?}" "${RELEASE_SEED:?}" "${ASSETS:?}"
 tool=bootstrap/target/release/muselink-bootstrap
 pin="$(mktemp)"
 "$tool" stage "$PUBLIC_ORIGIN" "$RELEASE_SEED" "$ASSETS" > "$pin"
-cmp "$RELEASE_PIN" "$pin"
+cmp release-key.hex "$pin"
 cp server/public/index.html server/public/brand.svg server/public/_headers skills/muselink/SKILL.md "$ASSETS/"
 jq -e --arg origin "$PUBLIC_ORIGIN" '
   .mode == "release" and .service_origin == $origin and
@@ -93,4 +93,4 @@ printf '%s\n' "$health" | jq -e '.service == "muselink" and .status == "ok"'
 test "$(curl -sS -o /dev/null -w '%{http_code}' "$PUBLIC_ORIGIN/admin")" = 404
 ```
 
-使用[发行核验工具](bootstrap.zh-CN.md)和可信公钥校验线上清单、签名及清单内各文件摘要。确认清单与签名每次重新验证，`/releases/*` 缓存 300 秒。设备操作见[撤销与恢复](migration.zh-CN.md)。
+在 Linux 上执行 `bash scripts/install.sh --check` 核对[线上版本](bootstrap.zh-CN.md)。确认清单与签名每次重新验证，`/releases/*` 缓存 300 秒。设备操作见[撤销与恢复](migration.zh-CN.md)。

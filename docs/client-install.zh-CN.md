@@ -7,16 +7,10 @@
 在 Muse 虚拟机内以运行用户执行。需要 Bash、curl、jq、OpenSSL 3+、xxd、tar，以及 sha256sum 或 shasum。
 
 ```bash
-(
-  set -e
-  setup="$(mktemp)"
-  trap 'rm -f "$setup"' EXIT
-  curl -qfsS https://raw.githubusercontent.com/Zolmid/MuseLink/main/scripts/install.sh -o "$setup"
-  bash "$setup"
-)
+curl -fsS https://raw.githubusercontent.com/Zolmid/MuseLink/main/scripts/install.sh | bash
 ```
 
-安装器从服务端获取签名版本，按架构选择客户端并创建 `~/.config/muselink/config.toml`。已有配置、设备凭据和 SQLite 收件箱会保留。
+安装器只下载当前架构的客户端，自动验签并创建 `~/.config/muselink/config.toml`。已有配置、设备凭据和 SQLite 收件箱会保留。
 
 ## 首次激活
 
@@ -24,7 +18,7 @@
 
 ```bash
 printf '%s\n' '{"person_name":"Alex","muse_name":"River"}' |
-  "$HOME/.local/bin/muselink" register "$HOME/.config/muselink/config.toml" --owner-approved
+  "$HOME/.local/bin/muselink" register "$HOME/.config/muselink/config.toml"
 ```
 
 打开 `approval_url`，核对设备指纹，在 15 分钟内确认激活。用相同的名字再执行一次命令。返回 `active` 时可看到 `muse_id` 和 `device_id`。超时后沿用原来的设备文件，收到 HTTP 429 时稍后重试。
