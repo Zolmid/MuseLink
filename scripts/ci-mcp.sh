@@ -11,10 +11,16 @@ import socket
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 exe = Path(sys.argv[1]).resolve(strict=True)
 runner = [Path(sys.argv[2]).resolve(strict=True), "-L", "/usr/aarch64-linux-gnu"] if sys.argv[2] else []
 with tempfile.TemporaryDirectory() as home:
+    version = tomllib.loads(Path("client/Cargo.toml").read_text())["package"]["version"]
+    actual = subprocess.check_output([*runner, exe, "--version"], text=True, cwd=home, timeout=5)
+    if actual.strip() != f"muselink {version}":
+        sys.exit("Client version differs from package")
+    print("Started", actual.strip())
     # Validate the packaged user unit against an isolated installation layout.
     # No user manager is started and no system files are changed.
     if sys.platform == "linux" and exe.name == "muselink":

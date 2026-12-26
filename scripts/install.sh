@@ -183,6 +183,10 @@ chmod 700 "$conf" "$HOME/.local/share/muselink"
 stage="$(mktemp -d "$root/.install.XXXXXXXX")"
 replace() { mv -Tf "$1" "$2"; }
 mv "$bundle" "$stage/release"
+# Check the actual loader and libraries on the installation filesystem before
+# replacing either entry point. The preview never executes the new client.
+running="$("$stage/release/muselink" --version)" && [[ "$running" == "muselink $version" ]] ||
+    fail "Cannot start MuseLink $version (Linux $arch, glibc 2.28+)" "无法启动 MuseLink ${version}（Linux ${arch}，glibc 2.28+）"
 mv mcp.local.json "$stage/release/mcp.local.json"
 chmod 755 "$stage/release/hook.sh"
 if [[ -e "$root/$version" || -L "$root/$version" ]]; then

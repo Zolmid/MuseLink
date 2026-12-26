@@ -62,7 +62,7 @@ class_name = "Plaza"
 tag = "v3"
 new_sqlite_classes = ["Plaza"]
 
-# Enrollment has a separate pre-authentication budget per originating IP.
+# Enrollment is metered per device and operation. Owner actions use the request ID.
 [[ratelimits]]
 name = "ENROLL_LIMITER"
 namespace_id = "271907"

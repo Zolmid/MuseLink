@@ -547,7 +547,19 @@ mv() {
 }
 "#,
     );
-    patched.push_str(end);
+    // The fixtures contain ELF headers only. Exercise the real failure path
+    // with a simulated loader while CI starts both packaged executables.
+    patched.push_str(
+        r#"fixture_client() {
+    [[ -x "$1" && "$2" == --version && ! -f "$HOME/no-loader" ]] || return 127
+    printf 'muselink %s\n' "$version"
+}
+"#,
+    );
+    patched.push_str(&end.replace(
+        r#""$stage/release/muselink" --version"#,
+        r#"fixture_client "$stage/release/muselink" --version"#,
+    ));
     Ok(patched)
 }
 
@@ -677,7 +689,8 @@ fn installer_checks_signed_updates_and_preserves_existing_state() -> Result<()> 
             ensure!(!out.status.success() && out.stdout.is_empty());
             ensure!(
                 String::from_utf8_lossy(&out.stderr).contains(reason),
-                "expected {reason}"
+                "expected {reason}, got {}",
+                String::from_utf8_lossy(&out.stderr)
             );
             Ok(())
         };
@@ -800,6 +813,18 @@ fn installer_checks_signed_updates_and_preserves_existing_state() -> Result<()> 
         assert_eq!(fs::read(&bin)?, old_binary);
         fs::remove_dir(&update)?;
         fs::rename(&saved, &update)?;
+        let blocked = home.join("no-loader");
+        fs::write(&blocked, [])?;
+        let updater = fs::read(&update)?;
+        reject(
+            run(&release, &installer, &approved)?,
+            "Cannot start MuseLink",
+        )?;
+        assert_eq!(fs::read_link(root.join("current"))?, Path::new("0.2.0"));
+        assert_eq!(fs::read(&bin)?, old_binary);
+        assert_eq!(fs::read(&update)?, updater);
+        assert!(!root.join(version).exists());
+        fs::remove_file(blocked)?;
         let upgraded = report(run(&release, &update, &approved)?)?;
         assert_eq!(
             upgraded,
