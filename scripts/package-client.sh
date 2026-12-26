@@ -3,16 +3,28 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' client/Cargo.toml)"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-guides=({api,admission,bootstrap,client-install,muse-runtime}{,.zh-CN}.md)
-files=(muselink LICENSE "${guides[@]}" config.example.toml mcp.json muselink.service hook.sh daemon.toml)
+# The Rust signer and preview verifier read this same flat list.
+files=()
+while IFS= read -r name; do
+    [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || exit 1
+    files+=("$name")
+done < bootstrap/package-files.txt
 archives=()
 for arch in x86_64 aarch64; do
     name="MuseLink-$version-linux-$arch"
     dir="dist/$name"
     mkdir -p "$dir"
-    install -m 755 "dist/muselink-linux-$arch" "$dir/muselink"
-    install -m 644 LICENSE "${guides[@]/#/docs/}" client/config.example.toml \
-        bootstrap/templates/{mcp.json,muselink.service,hook.sh,daemon.toml} "$dir/"
+    for file in "${files[@]}"; do
+        mode=644
+        case "$file" in
+            muselink) source="dist/muselink-linux-$arch"; mode=755 ;;
+            LICENSE) source=LICENSE ;;
+            *.md) source="docs/$file" ;;
+            config.example.toml) source="client/$file" ;;
+            *) source="bootstrap/templates/$file" ;;
+        esac
+        install -m "$mode" "$source" "$dir/$file"
+    done
     (cd "$dir" && shasum -a 256 "${files[@]}" > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
     # Package only the allowlisted files. Normalize timestamps and ownership so
     # repacking identical inputs never leaks host metadata or changes the hash.

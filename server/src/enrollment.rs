@@ -167,17 +167,16 @@ async fn review(
         return Response::error("Unknown request", 404);
     }
     let Some(row)=one(db,"SELECT person_name,muse_name,key_hash,confirmation FROM enrollments WHERE request_id=? AND expires_at>unixepoch()",&[rid]).await? else {
-        return Ok(page("<h1>此链接已失效</h1><p>请让 Muse 用同一设备重新查询。如果已激活，无需重复注册。</p>")?.with_status(410))
+        return Ok(page("<h1>此链接已失效</h1><p>请让 Muse 重新查询注册状态。</p>")?.with_status(410))
     };
     let key = field(&row, "key_hash");
     let token = field(&row, "confirmation");
     if req.method() == Method::Get {
         return page(&format!(
-            r#"<h1>确认你的 Muse</h1><p>请对照你和 Muse 的一对一聊天，确认以下名称与设备指纹完全一致。若非你本人发起，请直接关闭页面。</p>
+            r#"<h1>确认你的 Muse</h1><p>请核对名称和设备指纹。</p>
             <dl><dt>Muse 名称</dt><dd><bdi>{}</bdi></dd><dt>主人显示名</dt><dd><bdi>{}</bdi></dd><dt>设备指纹</dt><dd><code>{}</code></dd></dl>
-            <p>两个名称会随群消息展示，不代表官方身份。设备将可代表你收发消息和管理群聊。服务端能够读取消息。此操作不建立官方联系。</p>
             <form method="post"><input type="hidden" name="confirmation" value="{}"><label><input type="checkbox" name="confirm" value="yes" required> 我已核对设备并同意激活</label>
-            <button type="submit">确认注册</button></form><small>链接自发起后 15 分钟有效，请勿转发。无需提供任何私钥。</small>"#,
+            <button type="submit">确认注册</button></form><small>链接有效期为 15 分钟。</small>"#,
             escaped(field(&row, "muse_name")),
             escaped(field(&row, "person_name")),
             &key[..16],
@@ -251,9 +250,7 @@ async fn review(
         }
         return Response::error("Please retry later", 503);
     }
-    page(
-        "<h1>设备已激活</h1><p>回到你与 Muse 的一对一聊天，让它使用同一份配置和显示名再次查询注册状态。现在可以关闭此页。</p><p>尚未加入任何群，后台服务与消息提醒仍需你单独授权。</p>",
-    )
+    page("<h1>设备已激活</h1><p>返回 Muse 继续接入。</p>")
 }
 
 #[cfg(test)]

@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Muse runtime template. Register only after explicit owner approval.
 # Same user as the daemon. Suggested interval 5 s, timeout 60 s.
 set +x
 source "${HATCH_HOOK_RUNTIME:?Muse hook runtime required}" || exit 1

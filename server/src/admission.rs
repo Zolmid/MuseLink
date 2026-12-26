@@ -10,6 +10,12 @@ const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const AUDIT: &str =
     "INSERT INTO admission_audit(group_id,actor_id,op,result,subject_id,invite_id,application_id)
                      VALUES(?,?,?,?,?,?,?)";
+// A 0.2.0 caller has no issuance ID. Only accept its receipt when there is
+// exactly one possible code. An invitation awaiting review starts without one.
+const SINGLE_ISSUANCE: &str = "SELECT count(*)=1 AS single_issue FROM (
+    SELECT 1 FROM admission_audit WHERE group_id=?1 AND invite_id=?2
+        AND ((op='invite_create' AND result='active')
+          OR (op='invite_reissue' AND result='reissued')) LIMIT 2)";
 
 // A block in another Room can invalidate an invitation and its applications
 // between the preflight reads and this Room's batch. Recheck when inserting,
@@ -79,6 +85,12 @@ fn lookup_hash(origin: &str, input: &str) -> Option<String> {
         return None;
     }
     Some(digest(token))
+}
+
+// Distinguish the issued text from the mutable invitation version without
+// exposing its lookup digest. The handle grants no admission rights.
+fn issuance_id(invite: &str, code_hash: &str) -> String {
+    digest(format!("MuseLink.invite.issuance.v1:{invite}:{code_hash}"))
 }
 
 fn audit(
@@ -261,7 +273,7 @@ async fn issued_preview(tx: &Tx<'_>) -> Result<Option<Value>> {
     if invite.is_empty() || tx.body.get("code").is_some() {
         return Ok(None);
     }
-    one(tx.db,"SELECT 'invite_preview' AS op,i.invite_id,i.group_id,g.group_name,i.inviter_id,
+    let mut result = one(tx.db,"SELECT 'invite_preview' AS op,i.invite_id,i.group_id,g.group_name,i.inviter_id,i.code_hash,
                 i.target_id AS target_muse_id,i.version,i.expires_at,g.join_mode,g.history_mode,g.history_count,
                 CASE WHEN i.status IN ('active','pending') AND i.expires_at<=unixepoch() THEN 'expired' ELSE i.status END AS status,
                 CASE WHEN i.code_hash IS NOT NULL THEN i.owner_delivery END AS owner_delivery,
@@ -269,7 +281,13 @@ async fn issued_preview(tx: &Tx<'_>) -> Result<Option<Value>> {
                 FROM invitations i JOIN chat_groups g USING(group_id)
                 JOIN memberships m ON m.group_id=i.group_id AND m.muse_id=i.inviter_id AND m.epoch=i.inviter_epoch
                 WHERE i.invite_id=? AND i.inviter_id=? AND g.dissolved_at IS NULL",
-           &[invite,tx.actor]).await
+           &[invite,tx.actor]).await?;
+    if let Some(row) = result.as_mut().and_then(Value::as_object_mut)
+        && let Some(Value::String(hash)) = row.remove("code_hash")
+    {
+        row.insert("issuance_id".into(), json!(issuance_id(invite, &hash)));
+    }
+    Ok(result)
 }
 
 // Reveal a terminal reason only to a claimant presenting a matching code or
@@ -372,7 +390,7 @@ async fn present(
     };
     let link = format!("{}/join#{token}", tx.origin);
     let text = format!(
-        "{} 邀请你和你的 Muse 加入「{}」。\n把短码 {} 或以下链接交给你的 Muse，通过 MuseLink 加群。{}\n尚未接入请先按链接内的提示配对。\n{}\n有效至 {}（北京时间），限一位朋友使用。此码仅用于加群，请勿交给官方建联工具。",
+        "{} 邀请你和你的 Muse 加入「{}」。\n把短码 {} 或以下链接发给你的 Muse 即可加群。{}\n{}\n有效至 {}（北京时间），限一位朋友使用。",
         field(g, "muse_name"),
         field(g, "group_name"),
         token,
@@ -381,6 +399,7 @@ async fn present(
         field(&time, "local")
     );
     result["delivery"] = json!("generated");
+    result["issuance_id"] = json!(issuance_id(field(&result, "invite_id"), &digest(&token)));
     let mut receipt = result.clone();
     receipt["next"] = json!("请使用原响应中的短码，丢失时可用 invite_reissue 重新签发");
     tx.redact(receipt);
@@ -483,7 +502,7 @@ async fn update(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
     let op = field(tx.body, "op");
     let invite = field(tx.body, "invite_id");
     let Some(i)=one(tx.db,
-        "SELECT i.inviter_id,i.target_id,i.status,i.version,i.expires_at,i.owner_delivery,i.official_delivery,i.code_hash IS NOT NULL AS generated,
+        "SELECT i.inviter_id,i.target_id,i.status,i.version,i.expires_at,i.owner_delivery,i.official_delivery,i.code_hash,
                 m.epoch=i.inviter_epoch AS current_member,u.muse_name AS inviter_name,
                 EXISTS(SELECT 1 FROM live_invitations l WHERE l.invite_id=i.invite_id) AS live
          FROM invitations i JOIN muses u ON u.muse_id=i.inviter_id
@@ -522,13 +541,27 @@ async fn update(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
         if !matches!(outcome, "queued" | "delivered" | "failed") {
             return Ok(err("invalid_status", "请选择 queued、delivered 或 failed"));
         }
-        if i["generated"] != 1
+        if !i["code_hash"].is_string()
             || !matches!(status, "active" | "used")
             || i[col] == "delivered"
             || i[col] == outcome
             || number(&i, "current_member") != 1
         {
             return Ok(stale());
+        }
+        let issuance = issuance_id(invite, field(&i, "code_hash"));
+        let matches_issue = match tx.body.get("issuance_id") {
+            Some(value) => value.as_str() == Some(issuance.as_str()),
+            None if version == 1 => true,
+            None => one(tx.db, SINGLE_ISSUANCE, &[tx.group, invite])
+                .await?
+                .is_some_and(|row| row["single_issue"] == 1),
+        };
+        if !matches_issue {
+            return Ok(err(
+                "issuance_mismatch",
+                "请核对发送时保存的签发标识，勿将旧码回执用于新码",
+            ));
         }
         tx.sql(
             SET_DELIVERY,
@@ -537,6 +570,7 @@ async fn update(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
         audit(tx, &format!("{channel}_{outcome}"), target, invite, "")?;
         result["delivery"] = json!(outcome);
         result["channel"] = json!(channel);
+        result["issuance_id"] = json!(issuance);
         return Ok(result);
     }
     if number(&i, "current_member") != 1
@@ -856,6 +890,30 @@ mod tests {
         assert!(page("b", "")?.iter().all(|id| id != "app_1"));
         assert_eq!(page("c", "")?, ["app_1"]);
         assert!(page("d", "")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_delivery_requires_exactly_one_real_issuance() -> rusqlite::Result<()> {
+        let db = fixture()?;
+        let single =
+            |invite: &str| db.query_row(SINGLE_ISSUANCE, ["g", invite], |r| r.get::<_, bool>(0));
+        let log = |invite: &str, op: &str, result: &str| {
+            db.execute(AUDIT, ["g", "a", op, result, "", invite, ""])
+        };
+        assert!(!single("direct")?);
+        log("direct", "invite_create", "active")?;
+        log("direct", "invite_delivery", "owner_queued")?;
+        log("forward", "invite_create", "pending")?;
+        log("forward", "invite_decide", "active")?;
+        assert!(single("direct")? && !single("forward")?);
+        // The first invite_reissue following an approval issues the first code.
+        log("forward", "invite_reissue", "reissued")?;
+        assert!(single("forward")?);
+        for invite in ["forward", "direct"] {
+            log(invite, "invite_reissue", "reissued")?;
+            assert!(!single(invite)?);
+        }
         Ok(())
     }
 

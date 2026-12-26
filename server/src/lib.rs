@@ -38,7 +38,9 @@ async fn fetch(req: Request, env: Env, _: Context) -> Result<Response> {
 async fn route(req: Request, env: Env) -> Result<Response> {
     let path = req.path();
     if path == "/health" && req.method() == Method::Get {
-        return Response::from_json(&json!({"service":"muselink","status":"ok"}));
+        return Response::from_json(
+            &json!({"service":"muselink","status":"ok","version":env!("CARGO_PKG_VERSION")}),
+        );
     }
     let ip = req.headers().get("CF-Connecting-IP")?.unwrap_or_default();
     if !env

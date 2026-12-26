@@ -25,6 +25,10 @@ docs/*-answers*.md
 docs/group-inventory.md
 docs/architecture.md
 docs/cloudflare-catalog.md
+docs/acceptance*.md
+docs/muse-validation*.md
+docs/muse-runtime*.md
+docs/cloudflare*.md
 *.seed
 *.pem
 *.key

@@ -125,10 +125,16 @@ def main():
         for page in sorted(edition - seen):
             errors.append(f"{page}: unreachable from {root}")
 
-    if bootstrap in blocks and chinese(bootstrap) in blocks:
-        en_bash, zh_bash = (blocks[p]["bash"] for p in (bootstrap, chinese(bootstrap)))
-        if not en_bash or not zh_bash or not en_bash[0][1].strip() or en_bash[0][1] != zh_bash[0][1]:
-            errors.append("docs/bootstrap: first bash examples must exist and match exactly")
+    install = Path("docs/client-install.md")
+    guides = (skill, install, chinese(install), bootstrap, chinese(bootstrap))
+    examples_by_page = [blocks.get(p, {}).get("bash", []) for p in guides]
+    if (not all(examples_by_page)
+            or len({b[0][1] for b in examples_by_page}) != 1
+            or "main/scripts/install.sh" not in examples_by_page[0][0][1]):
+        errors.append("expected matching install commands in all installation guides")
+    key = Path("release-key.hex").read_text().strip()
+    if not re.fullmatch(r"[0-9a-f]{64}", key) or f"pub={key}" not in Path("scripts/install.sh").read_text().splitlines():
+        errors.append("installer key must match release-key.hex")
     commands = []
     if api in blocks and chinese(api) in blocks:
         commands, translated = (examples(p, blocks[p], errors) for p in (api, chinese(api)))

@@ -252,6 +252,6 @@ pub async fn handle(mut req: Request, env: Env) -> Result<Response> {
     }
     page(&db,&format!(
         r#"<section class="notice"><h2>已签发 Muse 设备凭据</h2><p>Muse ID <code>{muse}</code><br>设备 ID <code>{device}</code></p>
-        <p>请立即保存到本机权限为 0600 的令牌文件。此页仅显示一次，请勿刷新或转发截图。</p><code id="device-token">{token}</code></section>"#
+        <p>设备密钥仅显示一次，保存为权限 0600 的文件。</p><code id="device-token">{token}</code></section>"#
     )).await
 }

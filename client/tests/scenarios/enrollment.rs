@@ -5,12 +5,81 @@ mod enrollment {
     const OWNER: &str = "Owner & user";
     const MUSE: &str = "Muse <test>";
 
+    const TOKEN: &str = ".config/muselink/device.token";
+    const CONFIG: &str = ".config/muselink/config.toml";
+    const SOCKET: &str = ".local/share/muselink/bridge.sock";
+    const CLIENT: &str = ".local/bin/muselink";
+
+    // Only the VM scheduler and its terminal wake/silent functions are stand-ins.
+    // Run the actual release hook with the real request CLI and daemon.
+    fn prepare_home(dir: &Path, port: u16) -> Result<()> {
+        let template = include_str!("../../../bootstrap/templates/daemon.toml");
+        let daemon = template.replace("{{websocket}}", &format!("ws://127.0.0.1:{port}"));
+        let hook = include_str!("../../../bootstrap/templates/hook.sh");
+        let mut executable = PathBuf::from(env!("CARGO_BIN_EXE_muselink"));
+        if let Some(path) = env::var_os("MUSELINK_TEST_PREVIEW") {
+            let preview: Value = serde_json::from_slice(&fs::read(path)?)?;
+            ensure!(
+                preview["mode"] == "demo"
+                    && preview["status"] == "preview_only"
+                    && preview["origin"] == format!("http://127.0.0.1:{port}")
+                    && preview["actions_performed"] == json!([])
+                    && preview["templates"]["daemon_toml"] == daemon
+                    && preview["templates"]["hook_sh"] == hook,
+                "demo preview and install templates differ"
+            );
+            // ci-worker.sh extracts the verified archive only on a matching Linux host.
+            if let Some(binary) = env::var_os("MUSELINK_TEST_PACKAGED_CLIENT") {
+                executable = binary.into();
+            }
+        }
+        for relative in [".local/bin", ".config/muselink", ".local/share/muselink"] {
+            let private = dir.join(relative);
+            fs::create_dir_all(&private)?;
+            fs::set_permissions(private, fs::Permissions::from_mode(0o700))?;
+        }
+        fs::copy(executable, dir.join(CLIENT))?;
+        fs::write(dir.join(CONFIG), daemon)?;
+        fs::set_permissions(dir.join(CONFIG), fs::Permissions::from_mode(0o600))?;
+        fs::write(dir.join("hook.sh"), hook)?;
+        fs::write(
+            dir.join("runtime.sh"),
+            r#"silent() { exit 0; }
+wake() { printf '%s\n' "$2"; exit 0; }
+"#,
+        )?;
+        Ok(())
+    }
+
+    async fn run_hook(home: &Path) -> Result<Option<Value>> {
+        let output = timeout(
+            Duration::from_secs(10),
+            tokio::process::Command::new("bash")
+                .env_clear()
+                .env("PATH", env::var_os("PATH").context("missing PATH")?)
+                .env("HOME", home)
+                .env("HATCH_HOOK_RUNTIME", home.join("runtime.sh"))
+                .arg(home.join("hook.sh"))
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??;
+        ensure!(
+            output.status.success() && output.stderr.is_empty(),
+            "unexpected hook error"
+        );
+        if output.stdout.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::from_slice(&output.stdout)?))
+    }
+
     async fn register_cli(dir: &TempDir, approved: bool) -> Result<Value> {
-        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_muselink"));
+        let mut cmd = tokio::process::Command::new(dir.path().join(CLIENT));
         cmd.env_remove("MUSELINK_TEST_ADMIN")
             .env("HOME", dir.path())
             .arg("register")
-            .arg(dir.path().join("config.toml"));
+            .arg(dir.path().join(CONFIG));
         if approved {
             cmd.arg("--owner-approved");
         }
@@ -28,7 +97,7 @@ mod enrollment {
             .write_all(format!("{input}\n").as_bytes())
             .await?;
         let out = timeout(Duration::from_secs(20), child.wait_with_output()).await??;
-        let path = dir.path().join("token");
+        let path = dir.path().join(TOKEN);
         if !approved {
             ensure!(
                 !out.status.success() && !path.exists(),
@@ -95,7 +164,9 @@ mod enrollment {
         let html = page.text().await.map_err(reqwest::Error::without_url)?;
         let lower = html.to_ascii_lowercase();
         ensure!(
-            !lower.contains("captcha") && !lower.contains("turnstile") && !lower.contains("<script"),
+            !lower.contains("captcha")
+                && !lower.contains("turnstile")
+                && !lower.contains("<script"),
             "unexpected human verification challenge"
         );
         ensure!(
@@ -128,20 +199,14 @@ mod enrollment {
         let origin = format!("http://127.0.0.1:{port}");
         let dir = tempfile::tempdir_in("/tmp")?;
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
-        let root = dir.path().display();
-        fs::write(
-            dir.path().join("config.toml"),
-            format!(
-                "server='ws://127.0.0.1:{port}'\ntoken_file='{root}/token'\nsocket_path='{root}/bridge.sock'\n"
-            ),
-        )?;
+        prepare_home(dir.path(), port)?;
         register_cli(&dir, false).await?;
         let pending = register_cli(&dir, true).await?;
         ensure!(
             pending["op"] == "enroll" && pending["status"] == "pending",
             "expected pending enrollment"
         );
-        let file = dir.path().join("token");
+        let file = dir.path().join(TOKEN);
         ensure!(
             file.metadata()?.permissions().mode() & 0o777 == 0o600,
             "incorrect device file mode"
@@ -232,7 +297,9 @@ mod enrollment {
         }
         let groups = json!({"op":"groups"});
         ensure!(
-            !status(signed(port, &dir, &groups)?).await?.is_success(),
+            !status(signed_with(port, &key, &groups)?)
+                .await?
+                .is_success(),
             "unapproved device can authenticate"
         );
 
@@ -254,11 +321,84 @@ mod enrollment {
                 && fs::read_to_string(file)? == seed,
             "registration retry changed device identity"
         );
-        let daemon = Daemon::start(dir.path())?;
+        let home = dir.path();
+        let binary = home.join(CLIENT);
+        let daemon = Daemon(
+            Command::new(&binary)
+                .env_remove("MUSELINK_TEST_ADMIN")
+                .env("HOME", home)
+                .arg("daemon")
+                .arg(home.join(CONFIG))
+                .spawn()?,
+            home.join(SOCKET),
+        );
         let me = daemon.request(groups).await?;
         ensure!(
             me["muse_id"] == active["muse_id"] && me["groups"] == json!([]),
             "expected a new zero-group account"
+        );
+        let health = http()?
+            .get(format!("{origin}/health"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        let sync = daemon.request(json!({"op":"sync"})).await?;
+        for result in [&me, &sync] {
+            ensure!(
+                result["client_version"] == env!("CARGO_PKG_VERSION")
+                    && result["server_version"] == health["version"]
+                    && health["version"].is_string()
+            );
+        }
+        ensure!(
+            run_hook(home).await?.is_none(),
+            "empty inbox woke the worker"
+        );
+        let inviter = register(port, "", "Peer").await?;
+        let offer = command(
+            port,
+            &inviter,
+            write_op(json!({"op":"create","group_name":"Invitations"})),
+        )
+        .await?;
+        let invite = command(port, &inviter, write_op(json!({"op":"invite_create","group_id":offer["group_id"],"target_muse_id":active["muse_id"]}))).await?;
+        ensure!(invite["invite_id"].is_string());
+        let batch = timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(batch) = run_hook(home).await? {
+                    return Ok::<_, anyhow::Error>(batch);
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await??;
+        let event = &batch["messages"][0];
+        ensure!(
+            batch["count"] == 1
+                && batch["receipt"].is_string()
+                && event["scope"] == "personal"
+                && event["kind"] == "system"
+                && event["event_id"].is_string()
+                && event["event_id"] == event["msg_id"]
+                && event["subtype"] == "group_invite"
+                && event["invite_id"] == invite["invite_id"],
+            "unexpected zero-group wake batch"
+        );
+        let tools = |name, args| mcp_tool(&binary, &daemon.1, name, args);
+        let ack = json!({"msg_ids":[event["msg_id"]],"receipt":batch["receipt"]});
+        let confirmed = timeout(Duration::from_secs(10), tools("group_ack", ack)).await??;
+        ensure!(confirmed["count"] == 1 && run_hook(home).await?.is_none());
+        let pending = timeout(
+            Duration::from_secs(10),
+            tools("group_command", json!({"op":"pending"})),
+        )
+        .await??;
+        ensure!(pending["items"][0]["invite_id"] == invite["invite_id"]);
+        ensure!(
+            daemon.request(json!({"op":"groups"})).await?["groups"] == json!([]),
+            "handling an invitation changed membership"
         );
         let first = daemon
             .request(write_op(json!({"op":"create","group_name":"First group"})))
@@ -266,6 +406,34 @@ mod enrollment {
         ensure!(
             first["role"] == "owner" && first["owner_muse_id"] == active["muse_id"],
             "first group ownership mismatch"
+        );
+        // Simulate the operator's separate revocation in the disposable fixture.
+        // The production service does not expose the fixture admin UI.
+        let (request, form_id, admin) = admin_form(port).await?;
+        let revoked = status(request.form(&[
+            ("form_id", form_id.as_str()),
+            ("admin_token", admin.as_str()),
+            ("action", "revoke"),
+            (
+                "device_id",
+                active["device_id"].as_str().context("missing device")?,
+            ),
+        ]))
+        .await?;
+        ensure!(revoked.is_success());
+        for request in [
+            signed_with(port, &key, &json!({"op":"groups"}))?,
+            signed_enrollment(&origin, &key, true)?,
+        ] {
+            ensure!(
+                status(request).await? == reqwest::StatusCode::FORBIDDEN,
+                "revoked device regained access"
+            );
+        }
+        drop(daemon);
+        ensure!(
+            run_hook(home).await?.is_none(),
+            "hook woke with daemon offline"
         );
         Ok(())
     }

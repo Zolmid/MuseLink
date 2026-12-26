@@ -18,6 +18,8 @@ const SIGNATURE: &str = "/.well-known/muselink.json.sig";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DOMAIN: &str = "MuseLink.release.v1";
 const DAY: u64 = 86_400;
+// The packaging script uses this same list, in checksum order.
+const PACKAGE_FILES: &str = include_str!("../package-files.txt");
 pub const TARGETS: [&str; 2] = ["linux-x86_64", "linux-aarch64"];
 pub fn runtime_target(os: &str, arch: &str) -> Option<&'static str> {
     match (os, arch) {
@@ -114,40 +116,80 @@ fn package(target: &str) -> String {
 
 // Inspect in memory only. Never extract or execute a release while verifying.
 // A filename and a signature alone cannot catch a packaging mix-up.
-fn verify_package(data: &[u8], target: &str) -> Result<()> {
+fn verify_package(data: &[u8], target: &str, assets: &[FileRecord]) -> Result<()> {
     let machine: u16 = match target {
         "linux-x86_64" => 62,
         "linux-aarch64" => 183,
         _ => bail!("Unsupported Linux target"),
     };
-    let prefix = format!("MuseLink-{VERSION}-{target}");
+    let prefix = format!("MuseLink-{VERSION}-{target}/");
     let decoder = flate2::read::GzDecoder::new(data);
     let mut archive = tar::Archive::new(decoder.take(80 * 1024 * 1024));
-    let mut paths = std::collections::BTreeSet::new();
-    let mut found = false;
-    for entry in archive.entries()? {
+    let mut hashes: BTreeMap<_, Option<String>> =
+        PACKAGE_FILES.lines().map(|name| (name, None)).collect();
+    let mut sums = None;
+    // Fixed, short paths never need extension records. Stream the executable
+    // directly into the hash and keep only a bounded checksum table in memory.
+    for entry in archive.entries()?.raw(true) {
         let mut entry = entry?;
-        let path = entry.path()?.into_owned();
-        let file = path.file_name().context("Missing package filename")?;
+        let path = entry.path_bytes();
+        let name = std::str::from_utf8(&path)?
+            .strip_prefix(&prefix)
+            .context("Unexpected package directory")?;
+        let executable = name == "muselink";
         ensure!(
-            path == Path::new(&prefix).join(file)
-                && entry.header().entry_type().is_file()
-                && paths.insert(path.clone()),
-            "Expected unique regular files under {prefix}"
+            entry.header().entry_type().is_file()
+                && entry.size() > 0
+                && entry.header().mode()? == if executable { 0o755 } else { 0o644 },
+            "Unexpected package file type, size or mode for {target}"
         );
-        if file == "muselink" {
+        if name == "SHA256SUMS" {
+            ensure!(sums.is_none(), "Duplicate package checksums");
+            sums = Some(bounded(entry, 16 * 1024)?);
+            continue;
+        }
+        let hash = hashes.get_mut(name).context("Unexpected package file")?;
+        ensure!(hash.is_none(), "Duplicate package file");
+        let mut hasher = Sha256::new();
+        let mut remaining = entry.size();
+        if executable {
             let mut ident = [0u8; 20];
             entry.read_exact(&mut ident)?;
             ensure!(
                 &ident[..6] == b"\x7fELF\x02\x01"
-                    && u16::from_le_bytes([ident[18], ident[19]]) == machine
-                    && entry.header().mode()? & 0o111 != 0,
-                "Client architecture or executable mode does not match {target}"
+                    && u16::from_le_bytes([ident[18], ident[19]]) == machine,
+                "Client architecture does not match {target}"
             );
-            found = true;
+            hasher.update(ident);
+            remaining -= ident.len() as u64;
         }
+        ensure!(
+            std::io::copy(&mut entry, &mut hasher)? == remaining,
+            "Incomplete package file"
+        );
+        *hash = Some(hex::encode(hasher.finalize()));
     }
-    ensure!(found, "Missing muselink executable for {target}");
+    let mut expected = String::new();
+    for name in PACKAGE_FILES.lines() {
+        let hash = hashes[name]
+            .as_deref()
+            .with_context(|| format!("Missing {name} in {target}"))?;
+        expected.push_str(&format!("{hash}  {name}\n"));
+    }
+    ensure!(
+        sums.as_deref() == Some(expected.as_bytes()),
+        "Incorrect package checksums for {target}"
+    );
+    for (name, _) in DOCUMENTS {
+        let asset = assets
+            .iter()
+            .find(|asset| asset.name == name)
+            .context("Missing standalone release document")?;
+        ensure!(
+            hashes.get(name).and_then(Option::as_ref) == Some(&asset.sha256),
+            "Package {target} disagrees with standalone {name}"
+        );
+    }
     Ok(())
 }
 fn path(name: &str) -> String {
@@ -262,7 +304,7 @@ pub fn stage(
         );
         let data = bounded(fs::File::open(input)?, max_size(target.is_some()))?;
         if let Some(arch) = &target {
-            verify_package(&data, arch)?;
+            verify_package(&data, arch, &files)?;
         }
         let path = path(&name);
         files.push(FileRecord {
@@ -391,7 +433,7 @@ pub fn preview(
             item.name
         );
         if let Some(arch) = &item.target {
-            verify_package(&data, arch)?;
+            verify_package(&data, arch, &manifest.files)?;
         } else {
             docs.insert(item.name.as_str(), String::from_utf8(data)?);
         }
@@ -420,23 +462,6 @@ pub fn preview(
         "origin":origin,"expires_at":manifest.expires_at,"public_key_sha256":manifest.public_key_sha256,
         "verified_files":manifest.files,"package":path(&package(target)),"guide":docs["bootstrap.md"],
         "templates":{"daemon_toml":daemon,"mcp":mcp,"hook_sh":docs["hook.sh"],"systemd_user":docs["muselink.service"]},
-        "actions_performed":[],"owner_approval_required":[
-            format!("Install the client on the Muse {target} VM and create private config and queue directories"),
-            "Save the device key and enrollment binding on the VM with mode 0600",
-            "Enroll online with two display names. The owner confirms activation personally",
-            "Connect to the service and receive group and personal events",
-            "Enable the persistent user service. Request separate approval for lingering",
-            "Register MCP tools for normal turns and the wake worker",
-            "Schedule a hook that passes eligible messages to Muse wake"
-        ],
-        "owner_approval_required_zh_cn":[
-            format!("在 Muse {target} 运行时安装客户端并创建配置和私有队列目录"),
-            "在 VM 内保存权限为 0600 的设备密钥和绑定记录",
-            "联网发送两个显示名申请注册，主人本人核对并确认激活",
-            "开始连接服务和接收群消息、个人事件",
-            "启用常驻或开机服务（如适用）",
-            "登记一对一回合与 worker 的 MCP，允许调用群管理工具",
-            "登记定时 hook 并将可提醒的消息交给 Muse 的 wake"
-        ]
+        "actions_performed":[]
     }))
 }

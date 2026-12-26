@@ -48,7 +48,7 @@ async fn register(port: u16, group: &str, name: &str) -> Result<TempDir> {
     provision(port, group, name, "").await
 }
 
-async fn provision(port: u16, group: &str, name: &str, existing: &str) -> Result<TempDir> {
+async fn admin_form(port: u16) -> Result<(reqwest::RequestBuilder, String, String)> {
     let origin = format!("http://127.0.0.1:{port}");
     let admin = env::var("MUSELINK_TEST_ADMIN")
         .ok()
@@ -68,8 +68,17 @@ async fn provision(port: u16, group: &str, name: &str, existing: &str) -> Result
         .and_then(|(_, s)| s.split_once('"'))
         .filter(|(v, _)| !v.is_empty())
         .context("registration form missing form_id")?;
-    let submit = client.post(&url).header("Origin", origin).form(&[
-        ("form_id", form_id),
+    Ok((
+        client.post(&url).header("Origin", origin),
+        form_id.to_owned(),
+        admin,
+    ))
+}
+
+async fn provision(port: u16, group: &str, name: &str, existing: &str) -> Result<TempDir> {
+    let (request, form_id, admin) = admin_form(port).await?;
+    let submit = request.form(&[
+        ("form_id", form_id.as_str()),
         ("admin_token", admin.as_str()),
         (
             "action",
@@ -191,6 +200,10 @@ impl Daemon {
     }
 
     async fn hook_pull(&self) -> Result<Value> {
+        self.cli_pull(json!({"op":"pull","limit":50})).await
+    }
+
+    async fn cli_pull(&self, request: Value) -> Result<Value> {
         use tokio::io::AsyncWriteExt;
         let mut cli = tokio::process::Command::new(env!("CARGO_BIN_EXE_muselink"))
             .arg("request")
@@ -203,7 +216,7 @@ impl Daemon {
         cli.stdin
             .take()
             .unwrap()
-            .write_all(br#"{"op":"pull","limit":50}"#)
+            .write_all(request.to_string().as_bytes())
             .await?;
         let out = cli.wait_with_output().await?;
         ensure!(out.status.success(), "hook pull failed");
@@ -238,7 +251,17 @@ impl Daemon {
 
 // Simulate a worker acknowledging the envelope delivered by a separate hook.
 async fn mcp_ack(socket: &Path, id: &Value, receipt: &Value) -> Result<Value> {
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_muselink"))
+    mcp_tool(
+        Path::new(env!("CARGO_BIN_EXE_muselink")),
+        socket,
+        "group_ack",
+        json!({"msg_ids":[id],"receipt":receipt}),
+    )
+    .await
+}
+
+async fn mcp_tool(executable: &Path, socket: &Path, name: &str, args: Value) -> Result<Value> {
+    let mut child = tokio::process::Command::new(executable)
         .arg("mcp")
         .env_remove("MUSELINK_TEST_ADMIN")
         .env("MUSELINK_SOCKET", socket)
@@ -257,7 +280,7 @@ async fn mcp_ack(socket: &Path, id: &Value, receipt: &Value) -> Result<Value> {
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
-            "name":"group_ack","arguments":{"msg_ids":[id],"receipt":receipt}
+            "name":name,"arguments":args
         }}),
     ] {
         rpc.send(req.to_string()).await?;
@@ -282,6 +305,8 @@ async fn mcp_ack(socket: &Path, id: &Value, receipt: &Value) -> Result<Value> {
                 "group_post",
                 "group_unread_count",
                 "group_members",
+                "group_command",
+                "group_history",
             ] {
                 assert!(tools.iter().any(|tool| tool["name"] == name));
             }
@@ -289,7 +314,7 @@ async fn mcp_ack(socket: &Path, id: &Value, receipt: &Value) -> Result<Value> {
     }
     drop(rpc);
     ensure!(child.wait().await?.success(), "MCP exited unsuccessfully");
-    ensure!(result["isError"] != true, "group_ack failed");
+    ensure!(result["isError"] != true, "{name} failed");
     Ok(serde_json::from_str(
         result["content"][0]["text"]
             .as_str()
@@ -517,12 +542,8 @@ async fn interrupted_worker_redelivery() -> Result<()> {
     // Only the second message may be claimed while the first is inflight.
     let newer = daemon.request(json!({"op":"pull","limit":50})).await?;
     assert_eq!(newer["data"]["msg_id"], second["msg_id"]);
-    assert_eq!(
-        daemon
-            .request(json!({"op":"ack","msg_ids":[second["msg_id"]]}))
-            .await?["count"],
-        1
-    );
+    // Let this legacy, receipt-free claim expire in the same wait as the
+    // first worker's ticketed claim. Neither late ACK may settle a new lease.
     // One owner needs longer than a wake lease to decide. Their notification
     // has been presented and ACKed, but the invitation must remain actionable.
     let wait_a = register(port, "", "A").await?;
@@ -551,9 +572,24 @@ async fn interrupted_worker_redelivery() -> Result<()> {
     );
     let joined=waiting.request(write_op(json!({"op":"invite_accept","group_id":group["group_id"],"invite_id":invite["invite_id"]}))).await?;
     assert_eq!(joined["status"], "joined");
-    let redelivered = daemon.hook_pull().await?;
+    let redelivered = daemon.cli_pull(json!({"op":"pull","limit":1})).await?;
     assert_eq!(redelivered["messages"], pending["messages"]);
     assert_ne!(redelivered["receipt"], pending["receipt"]);
+    let legacy = daemon
+        .cli_pull(json!({"op":"pull","limit":1,"with_receipt":false}))
+        .await?;
+    assert_eq!(legacy["messages"][0]["msg_id"], second["msg_id"]);
+    assert_ne!(redelivered["receipt"], legacy["receipt"]);
+    for receipt in [&Value::Null, &redelivered["receipt"]] {
+        assert_eq!(
+            mcp_ack(&daemon.1, &second["msg_id"], receipt).await?["count"],
+            0
+        );
+    }
+    assert_eq!(
+        mcp_ack(&daemon.1, &second["msg_id"], &legacy["receipt"]).await?["count"],
+        1
+    );
     let ack =
         |batch: &Value| json!({"op":"ack","msg_ids":[first["msg_id"]],"receipt":batch["receipt"]});
     assert_eq!(daemon.request(ack(&pending)).await?["count"], 0);
@@ -587,6 +623,10 @@ fn write_op(mut req: Value) -> Value {
 fn signed(port: u16, dir: &TempDir, body: &Value) -> Result<reqwest::RequestBuilder> {
     let key = DeviceKey::from_hex(&fs::read_to_string(dir.path().join("token"))?)
         .context("invalid fixture")?;
+    signed_with(port, &key, body)
+}
+
+fn signed_with(port: u16, key: &DeviceKey, body: &Value) -> Result<reqwest::RequestBuilder> {
     let origin = format!("http://127.0.0.1:{port}");
     let path = "/v1/command";
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;

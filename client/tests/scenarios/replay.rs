@@ -142,7 +142,8 @@ async fn v2_all_writes() -> Result<()> {
         .verify(
             &a,
             json!({"op":"invite_delivery","group_id":g,"invite_id":forward["invite_id"],
-        "version":forward["version"],"channel":"owner","status":"delivered"}),
+        "version":forward["version"],"issuance_id":forward["issuance_id"],
+        "channel":"owner","status":"delivered"}),
         )
         .await?;
     let apply = || json!({"op":"apply","group_id":g,"code":forward["code"]});

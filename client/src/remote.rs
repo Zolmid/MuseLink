@@ -379,6 +379,7 @@ impl Remote {
         // hands out an unclaimed copy or a pairing URL.
         result.as_object_mut().unwrap().remove("events");
         result["after"] = json!(self.db.personal_cursor().await?);
+        result["client_version"] = json!(env!("CARGO_PKG_VERSION"));
         self.db.group_counts(result).await
     }
 
@@ -422,7 +423,7 @@ impl Remote {
                 return error("offline", "Cannot reconcile directory");
             };
             return if op == Op::Groups {
-                json!({"op":"groups","muse_id":result["muse_id"],"groups":result["groups"]})
+                json!({"op":"groups","muse_id":result["muse_id"],"groups":result["groups"],"client_version":result["client_version"],"server_version":result["server_version"]})
             } else {
                 result
             };

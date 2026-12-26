@@ -43,6 +43,7 @@ async fn v2_invite_target_offline_replay_and_member_permissions() -> Result<()> 
     assert_eq!(first.send().await?.status(), reqwest::StatusCode::FORBIDDEN);
     let cached = command(port, &a, request).await?;
     assert_eq!(cached["invite_id"], invite["invite_id"]);
+    assert!(invite["issuance_id"].is_string() && cached["issuance_id"] == invite["issuance_id"]);
     assert!(
         ["code", "text", "link"]
             .iter()
@@ -54,6 +55,7 @@ async fn v2_invite_target_offline_replay_and_member_permissions() -> Result<()> 
     assert_eq!(events.len(), 1);
     let event = &events[0];
     assert!(event["kind"] == "system" && event["subtype"] == "group_invite");
+    assert!(event.get("issuance_id").is_none());
     assert!(event["scope"] == "personal" && event["event_id"] == event["msg_id"]);
     assert!(event["invite_id"] == invite["invite_id"] && event.get("code").is_none());
     admission_write(
@@ -273,6 +275,7 @@ async fn v2_invite_forward_preview_decisions_and_one_place() -> Result<()> {
         command(port, &b, json!({"op":"pending"})).await?["items"],
         json!([])
     );
+    // 0.2.0 reports omit the issuance ID. All three refer to the only code.
     let mark = |status: &str, version: i64| json!({"op":"invite_delivery","group_id":gid,"invite_id":i["invite_id"],"channel":"owner","status":status,"version":version});
     for (version, status) in [(1, "failed"), (2, "queued"), (3, "delivered")] {
         let receipt = admission_write(port, &a, mark(status, version)).await?;
@@ -466,7 +469,10 @@ async fn v2_invite_public_approval_and_late_delivery() -> Result<()> {
     )
     .await?;
     let iid = &invitation["invite_id"];
-    let reporting = |status: &str, version: &Value| json!({"op":"invite_delivery","group_id":gid,"invite_id":iid,"channel":"official","status":status,"version":version});
+    let reporting = |status: &str, version: &Value| {
+        json!({"op":"invite_delivery","group_id":gid,"invite_id":iid,
+        "issuance_id":invitation["issuance_id"],"channel":"official","status":status,"version":version})
+    };
     let queued = admission_write(port, &a, reporting("queued", &invitation["version"])).await?;
     assert_eq!(queued["delivery"], "queued");
     let targeted = admission_write(
@@ -499,6 +505,7 @@ async fn v2_invite_public_approval_and_late_delivery() -> Result<()> {
     assert!(
         current["status"] == "used"
             && current["official_delivery"] == "queued"
+            && current["issuance_id"] == invitation["issuance_id"]
             && current.get("code").is_none()
     );
     let late = admission_write(port, &a, reporting("delivered", &current["version"])).await?;
@@ -512,5 +519,97 @@ async fn v2_invite_public_approval_and_late_delivery() -> Result<()> {
         command(port, &c, reconcile()).await?["code"],
         "invalid_invite"
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable local Wrangler D1 and Room"]
+async fn v2_invite_delivery_tracks_the_text_sent_before_refresh() -> Result<()> {
+    let port = local_port()?;
+    let a = register(port, "", "Sender").await?;
+    let b = register(port, "", "Recipient").await?;
+    let group = admission_write(port, &a, json!({"op":"create","group_name":"Delivery"})).await?;
+    let g = &group["group_id"];
+    let first = admission_write(port, &a, json!({"op":"invite_create","group_id":g})).await?;
+    let invite = &first["invite_id"];
+    let inspect = || json!({"op":"invite_preview","invite_id":invite});
+    let report = |issue: &Value, version: &Value, channel: &str, status: &str| {
+        json!({"op":"invite_delivery","group_id":g,"invite_id":invite,"issuance_id":issue,
+            "version":version,"channel":channel,"status":status})
+    };
+    let original = &first["issuance_id"];
+    let queued = admission_write(
+        port,
+        &a,
+        report(original, &first["version"], "official", "queued"),
+    )
+    .await?;
+    let second = admission_write(
+        port,
+        &a,
+        json!({"op":"invite_reissue","group_id":g,
+        "invite_id":invite,"version":queued["version"]}),
+    )
+    .await?;
+    let replacement = &second["issuance_id"];
+    assert!(original.is_string() && replacement.is_string() && original != replacement);
+    let current = command(port, &a, inspect()).await?;
+    assert!(
+        current["issuance_id"] == *replacement
+            && current.get("code_hash").is_none()
+            && current["owner_delivery"] == "generated"
+            && current["official_delivery"] == "generated"
+    );
+    let other = command(
+        port,
+        &b,
+        json!({"op":"invite_preview","code":second["code"]}),
+    )
+    .await?;
+    assert!(
+        other["op"] == "invite_preview"
+            && other.get("issuance_id").is_none()
+            && other.get("code_hash").is_none()
+    );
+
+    // A delayed receipt must not become valid by refreshing just the version.
+    let late = report(original, &current["version"], "official", "delivered");
+    let mut legacy = late.clone();
+    legacy.as_object_mut().unwrap().remove("issuance_id");
+    let empty = report(&Value::Null, &current["version"], "official", "delivered");
+    for invalid in [late, legacy, empty] {
+        assert_eq!(
+            command(port, &a, write_op(invalid)).await?["code"],
+            "issuance_mismatch"
+        );
+    }
+    assert!(command(port, &a, inspect()).await? == current);
+
+    // Activity on the other channel only advances the shared version.
+    let enqueued = admission_write(
+        port,
+        &a,
+        report(replacement, &current["version"], "official", "queued"),
+    )
+    .await?;
+    admission_write(
+        port,
+        &a,
+        report(replacement, &enqueued["version"], "owner", "delivered"),
+    )
+    .await?;
+    let refreshed = command(port, &a, inspect()).await?;
+    assert!(
+        refreshed["issuance_id"] == *replacement
+            && refreshed["owner_delivery"] == "delivered"
+            && refreshed["official_delivery"] == "queued"
+    );
+    let delivered = admission_write(
+        port,
+        &a,
+        report(replacement, &refreshed["version"], "official", "delivered"),
+    )
+    .await?;
+    assert!(delivered["delivery"] == "delivered" && delivered["issuance_id"] == *replacement);
     Ok(())
 }

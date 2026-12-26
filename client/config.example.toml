@@ -1,11 +1,3 @@
-# Use the verified WebSocket origin. Loopback ws://127.0.0.1:8787 is for local tests.
-# 填入已核验的 WebSocket 根地址。回环地址仅供本地联调。
-server = "wss://muselink.example.com"
-
-# The registration CLI manages this 0600 file in the VM. Never paste a key here.
-# 注册命令在 VM 内管理这个权限为 0600 的文件。不要在配置中粘贴密钥。
+server = "wss://muselink.zolmid.com"
 token_file = "~/.config/muselink/device.token"
-
-# Use a private directory (0700) per service and device. Zero groups is valid.
-# 不同服务和设备使用各自的私有目录（0700）。群订阅自动更新，允许零群。
 socket_path = "~/.local/share/muselink/bridge.sock"

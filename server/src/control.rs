@@ -53,12 +53,21 @@ impl Tx<'_> {
         self.deadline = Some(until)
     }
     pub fn event(&mut self, recipient: &str, subtype: &str, detail: Value) -> Result<()> {
+        self.event_with_id(&id("evt"), recipient, subtype, detail)
+    }
+    pub fn event_with_id(
+        &mut self,
+        event_id: &str,
+        recipient: &str,
+        subtype: &str,
+        detail: Value,
+    ) -> Result<()> {
         self.sql(
             "INSERT INTO personal(recipient,seq,event_id,group_id,subtype,detail)
          SELECT ?1,coalesce(max(seq),0)+1,?2,nullif(?3,''),?4,?5 FROM personal WHERE recipient=?1 RETURNING recipient",
             &[
                 recipient,
-                &id("evt"),
+                event_id,
                 self.group,
                 subtype,
                 &detail.to_string(),
@@ -396,5 +405,7 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
         event["scope"] = json!("personal");
         events.push(event);
     }
-    Ok(json!({"op":op,"muse_id":actor,"groups":groups,"events":events,"more":records.len()>50}))
+    Ok(
+        json!({"op":op,"muse_id":actor,"groups":groups,"events":events,"more":records.len()>50,"server_version":env!("CARGO_PKG_VERSION")}),
+    )
 }

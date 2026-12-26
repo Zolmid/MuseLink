@@ -11,6 +11,11 @@ pub fn cleanup(tx: &mut Tx<'_>, departing: Option<&str>) -> Result<()> {
 fn forbidden() -> Value {
     err("forbidden", "Private request unavailable")
 }
+// A request has exactly one initial notice. The server-generated request ID
+// lets both sides query its ACK even after the recipient's payload is cleared.
+fn notification_id(request_id: &str) -> String {
+    format!("evt_{request_id}")
+}
 fn official_link(s: &str, origin: &str) -> bool {
     s.len() <= 2048
         && !s.contains("ML-")
@@ -64,15 +69,13 @@ fn view(row: &Value, actor: &str) -> Value {
         value["handoff_closed"] = json!(row["handoff_closed"] == 1);
         if row["method"] == "name" && row["handoff_closed"] == 0 {
             value["message"] = if initiator {
-                json!(
-                    "先核对官方列表和既有提交记录。仅首次发起且主人已明确核对目标时使用 connection.invite create，再请主人在官方界面确认。"
-                )
+                json!("已同意按姓名邀请，等待发起方提交。")
             } else {
-                json!("等待对方主人在官方渠道确认发起。收到官方邀请后，由本方主人核对并接受。")
+                json!("等待对方发出官方邀请。")
             };
         }
         if value["my_report"] == "pending" {
-            value["message"] = json!("本人上次查询时官方邀请仍在等待，需在官方渠道重新核对");
+            value["message"] = json!("上次查询时官方邀请仍在等待。");
         }
     }
     if status == "verified" {
@@ -83,7 +86,7 @@ fn view(row: &Value, actor: &str) -> Value {
             "c_official_id"
         }]
         .clone();
-        value["message"] = json!("双方已核对各自官方连接记录，当前状态以 Muse 官方渠道为准");
+        value["message"] = json!("双方已确认建联。");
     }
     value
 }
@@ -123,7 +126,7 @@ pub async fn history(tx: &Tx<'_>) -> Result<Value> {
     Ok(
         json!({"op":"connect_history","items":items,"next_after_id":next,
         "requires_official_recheck":true, "next_tool":"connection.list",
-        "message":"历史核对记录，当前联系状态请在官方渠道核实"}),
+        "message":"已确认的建联历史。"}),
     )
 }
 
@@ -160,7 +163,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
         let until = now() + 86400;
         tx.sql("UPDATE connections SET status='expired',link=NULL,version=version+1 WHERE group_id=? AND status IN ('pending','official') AND expires_at<=unixepoch()",&[g])?;
         tx.sql("INSERT INTO connections(request_id,group_id,initiator,target_muse_id,link,expires_at,method) VALUES(?,?,?,?,nullif(?,''),?,?)",&[&rid,g,a,target,link,&until.to_string(),method])?;
-        tx.event(target,"connect_request",json!({"initiator":a,"target_muse_id":target,"request_id":rid,"method":method,"version":1,"expires_at":until,"owner_decision_required":true}))?;
+        tx.event_with_id(&notification_id(&rid),target,"connect_request",json!({"initiator":a,"target_muse_id":target,"request_id":rid,"method":method,"version":1,"expires_at":until,"owner_decision_required":true}))?;
         return Ok(
             json!({"op":op,"group_id":g,"request_id":rid,"method":method,"version":1,"status":"pending","delivery":"queued","expires_at":until}),
         );
@@ -170,6 +173,18 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
     let mut result = view(&row, a);
     result["op"] = json!(op);
     if op == "connect_status" {
+        // Old releases used unrelated random event IDs. A missing event is
+        // neither a delivery failure nor a decision by the other party.
+        let notice = one(
+            tx.db,
+            "SELECT acked_at FROM personal WHERE event_id=? AND recipient=? AND group_id=? AND subtype='connect_request'",
+            &[&notification_id(rid), field(&row, "target_muse_id"), g],
+        ).await?;
+        result["delivery"] = json!(match notice {
+            Some(event) if event["acked_at"].is_number() => "acknowledged",
+            Some(_) => "queued",
+            None => "unknown",
+        });
         return Ok(result);
     }
     let peer = field(&result, "peer_muse_id").to_owned();
@@ -207,9 +222,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
                         result["retrieve_with"] = json!("connect_link");
                     } else {
                         result["next_tool"] = json!("connection.list");
-                        result["message"] = json!(
-                            "已同意私下对接，待发起方主人在官方渠道确认，再由本方主人核对官方邀请。"
-                        );
+                        result["message"] = json!("已同意对接，等待官方邀请。");
                     }
                     "official"
                 }
@@ -253,7 +266,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
             )?;
             result["my_report"] = json!(reported);
             result["message"] = if reported == "pending" {
-                json!("本人上次查询时官方邀请仍在等待，需在官方渠道重新核对")
+                json!("上次查询时官方邀请仍在等待。")
             } else {
                 json!("请在官方渠道核实")
             };

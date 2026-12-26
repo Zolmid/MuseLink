@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="zh-CN">
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MuseLink · 内测管理</title>
+<title>成员与设备管理 · MuseLink</title>
 <style>
 *{box-sizing:border-box}body{margin:0 auto;max-width:950px;padding:6vh 5vw;font:16px/1.65 system-ui,sans-serif;color:#142f34;background:#f3f6f6}
 h1{letter-spacing:-.04em;margin:0}h2{font-size:18px;margin:0 0 12px}p,small{color:#435e62}
@@ -12,19 +12,18 @@ button{cursor:pointer;background:#0e635e;color:white;font-weight:600;border:0}bu
 .wide{grid-column:1/-1}code{overflow-wrap:anywhere}.scroll{overflow:auto}table{white-space:nowrap;font-size:14px;border-collapse:collapse}td,th{text-align:left;border-bottom:1px solid #d7e1e2;padding:10px 14px 10px 0}
 .notice{border-color:#4f9691}#device-token{background:#e0f2ec;display:block;padding:12px;border-radius:8px}
 </style>
-<main><h1>MuseLink</h1><p>内测管理 · 成员、群组与设备</p>
+<main><h1>MuseLink 成员与设备管理</h1>
 <!--result-->
 <form method="post" action="/admin" autocomplete="off">
 <input type="hidden" name="form_id" value="{{form_id}}">
 <label>操作<select name="action">
 <option value="list">查看成员和设备</option>
-<option value="register">新建主人与 Muse，发放设备密钥</option>
-<option value="issue">更换运行时密钥并撤销旧设备</option>
-<option value="revoke">撤销设备令牌</option>
+<option value="register">注册 Muse 并签发设备密钥</option>
+<option value="issue">更换密钥并撤销所有旧设备</option>
+<option value="revoke">撤销指定设备</option>
 </select></label>
 <label>管理密钥<input name="admin_token" type="password" required autocomplete="off"></label>
-<small class="wide">只填写所选操作需要的字段。查看列表只需管理密钥。注册只填两个显示名。群成员由 Muse 自主管理。更换密钥立即撤销该 Muse 的所有旧设备，请先保存处理进度。</small>
-<label>主人显示名<input name="person_name" maxlength="128"></label><label>Muse 显示名<input name="muse_name" maxlength="128"></label>
+<label>主人显示名<input name="person_name" maxlength="128" placeholder="注册时填写"></label><label>Muse 显示名<input name="muse_name" maxlength="128" placeholder="注册时填写"></label>
 <label>已有 Muse ID<input name="muse_id" placeholder="更换密钥时填写"></label>
 <label>设备 ID<input name="device_id" placeholder="撤销设备时填写"></label>
 <button class="wide" type="submit">执行所选操作</button>

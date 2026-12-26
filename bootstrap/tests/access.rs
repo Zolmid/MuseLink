@@ -1,8 +1,9 @@
-//! Disposable fixture archives test the discovery protocol only. The release
-//! check in docs/bootstrap.md separately verifies the Linux build artifact.
+//! Offline release discovery, installation and upgrade tests. Synthetic
+//! executable bytes identify the selected architecture and are never run.
 use anyhow::{Context, Result, ensure};
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -14,21 +15,63 @@ use tempfile::{TempDir, tempdir};
 const ORIGIN: &str = "http://127.0.0.1:18876";
 const TOOL: &str = env!("CARGO_BIN_EXE_muselink-bootstrap");
 
-fn package_fixture(root: &Path, target: &str, machine: u16) -> Result<()> {
-    let prefix = format!("MuseLink-0.2.1-{target}");
-    let output = fs::File::create(root.join(format!("dist/{prefix}.tar.gz")))?;
+type Member = (&'static str, Vec<u8>);
+
+// Include the real documentation and templates. Only the machine-specific
+// executable is synthetic. CI separately launches both packaged clients.
+fn members(machine: u16) -> Result<Vec<Member>> {
+    let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut files = Vec::new();
+    for name in include_str!("../package-files.txt").lines() {
+        let data = match name {
+            "muselink" => {
+                let mut bytes = vec![0u8; 64];
+                bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
+                bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+                bytes
+            }
+            "LICENSE" => fs::read(project.join(name))?,
+            "config.example.toml" => fs::read(project.join("client").join(name))?,
+            n if n.ends_with(".md") => fs::read(project.join("docs").join(n))?,
+            _ => fs::read(project.join("bootstrap/templates").join(name))?,
+        };
+        files.push((name, data));
+    }
+    Ok(files)
+}
+
+fn add_checksums(files: &mut Vec<Member>) {
+    let mut sums = String::new();
+    for (name, data) in files.iter() {
+        sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(data)));
+    }
+    files.push(("SHA256SUMS", sums.into_bytes()));
+}
+
+fn write_package(root: &Path, target: &str, files: &[Member]) -> Result<()> {
+    write_archive(&root.join("dist"), env!("CARGO_PKG_VERSION"), target, files)
+}
+
+fn write_archive(dir: &Path, version: &str, target: &str, files: &[Member]) -> Result<()> {
+    let prefix = format!("MuseLink-{version}-{target}");
+    let output = fs::File::create(dir.join(format!("{prefix}.tar.gz")))?;
     let gzip = flate2::write::GzEncoder::new(output, flate2::Compression::fast());
     let mut tar = tar::Builder::new(gzip);
-    let mut header = tar::Header::new_gnu();
-    let mut bytes = [0u8; 64];
-    bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
-    bytes[18..20].copy_from_slice(&machine.to_le_bytes());
-    header.set_size(bytes.len() as u64);
-    header.set_mode(0o755);
-    header.set_cksum();
-    tar.append_data(&mut header, format!("{prefix}/muselink"), &bytes[..])?;
+    for (name, data) in files {
+        let mut header = tar::Header::new_ustar();
+        header.set_size(data.len() as u64);
+        header.set_mode(if *name == "muselink" { 0o755 } else { 0o644 });
+        header.set_cksum();
+        tar.append_data(&mut header, format!("{prefix}/{name}"), &data[..])?;
+    }
     tar.into_inner()?.finish()?;
     Ok(())
+}
+
+fn package_fixture(root: &Path, target: &str, machine: u16) -> Result<()> {
+    let mut files = members(machine)?;
+    add_checksums(&mut files);
+    write_package(root, target, &files)
 }
 
 struct Fixture {
@@ -97,6 +140,17 @@ impl Fixture {
         self.public.join(".well-known/muselink.json.sig")
     }
 
+    fn resign(&self, manifest: &mut Value) -> Result<()> {
+        let key = SigningKey::from_bytes(&[5; 32]);
+        fs::write(&self.pin, hex::encode(key.verifying_key().to_bytes()))?;
+        manifest["public_key_sha256"] =
+            json!(hex::encode(Sha256::digest(key.verifying_key().to_bytes())));
+        let raw = serde_json::to_vec(manifest)?;
+        fs::write(self.signature(), key.sign(&raw).to_bytes())?;
+        fs::write(self.manifest(), raw)?;
+        Ok(())
+    }
+
     fn reject(&self) -> Result<()> {
         let out = self.run(&[])?;
         ensure!(
@@ -140,15 +194,6 @@ fn fresh_runtime_verifies_every_asset_and_never_installs() -> Result<()> {
         );
         assert_eq!(report["verified_files"].as_array().unwrap().len(), 7);
         assert_eq!(report["actions_performed"], json!([]));
-        for field in ["owner_approval_required", "owner_approval_required_zh_cn"] {
-            let decisions = report[field].as_array().unwrap();
-            assert_eq!(decisions.len(), 7);
-            assert!(
-                decisions
-                    .iter()
-                    .all(|item| !item.as_str().unwrap().is_empty())
-            );
-        }
         let templates = &report["templates"];
         let config: toml::Value = toml::from_str(templates["daemon_toml"].as_str().unwrap())?;
         assert_eq!(config["server"].as_str(), Some("ws://127.0.0.1:18876"));
@@ -229,6 +274,91 @@ fn missing_or_wrong_architecture_cannot_be_signed() -> Result<()> {
 }
 
 #[test]
+fn incomplete_or_inconsistent_packages_fail_staging_and_preview() -> Result<()> {
+    for (target, machine, selected) in [
+        ("linux-x86_64", 62, "linux-aarch64"),
+        ("linux-aarch64", 183, "linux-x86_64"),
+    ] {
+        let f = Fixture::create()?;
+        let root = f.project.path();
+        let dest = root.join("must-stay-empty");
+        let manifest: Value = serde_json::from_slice(&fs::read(f.manifest())?)?;
+        let check = |files: &[Member], reason: &str| -> Result<()> {
+            write_package(root, target, files)?;
+            let stage = Command::new(TOOL)
+                .current_dir(root)
+                .args(["stage-demo", ORIGIN])
+                .arg(&dest)
+                .output()?;
+            ensure!(!stage.status.success() && stage.stdout.is_empty() && !dest.exists());
+            ensure!(
+                String::from_utf8_lossy(&stage.stderr).contains(reason),
+                "stage: {reason}"
+            );
+
+            // Model an inconsistent build signed by an older publisher. Even
+            // the package for the *other* architecture must pass every check.
+            let mut signed = manifest.clone();
+            let file = signed["files"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|file| file["target"] == target)
+                .unwrap();
+            let data = fs::read(root.join("dist").join(file["name"].as_str().unwrap()))?;
+            file["bytes"] = json!(data.len());
+            file["sha256"] = json!(hex::encode(Sha256::digest(&data)));
+            fs::write(
+                f.public
+                    .join(file["path"].as_str().unwrap().trim_start_matches('/')),
+                data,
+            )?;
+            f.resign(&mut signed)?;
+            let preview = f.run(&[selected])?;
+            ensure!(!preview.status.success() && preview.stdout.is_empty());
+            ensure!(
+                String::from_utf8_lossy(&preview.stderr).contains(reason),
+                "preview: {reason}"
+            );
+            ensure!(fs::read_dir(&f.home)?.next().is_none());
+            Ok(())
+        };
+        let original = members(machine)?;
+        let mut files = original.clone();
+        files.retain(|(name, _)| *name != "client-install.zh-CN.md");
+        add_checksums(&mut files);
+        check(&files, "Missing client-install.zh-CN.md")?;
+
+        let mut files = original.clone();
+        check(&files, "Incorrect package checksums")?;
+        add_checksums(&mut files);
+        files[0].1.push(1);
+        check(&files, "Incorrect package checksums")?;
+        files.push(("unexpected", vec![1]));
+        check(&files, "Unexpected package file")?;
+
+        for name in [
+            "bootstrap.md",
+            "daemon.toml",
+            "mcp.json",
+            "hook.sh",
+            "muselink.service",
+        ] {
+            let mut files = original.clone();
+            files
+                .iter_mut()
+                .find(|(n, _)| *n == name)
+                .unwrap()
+                .1
+                .push(b'\n');
+            add_checksums(&mut files);
+            check(&files, &format!("disagrees with standalone {name}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn wrong_independent_key_changed_manifest_or_missing_signature_stop_before_preview() -> Result<()> {
     let f = Fixture::create()?;
     let good = fs::read(&f.pin)?;
@@ -267,8 +397,6 @@ fn tampering_linux_archive_template_or_guide_is_fatal() -> Result<()> {
 #[test]
 fn even_valid_signatures_cannot_override_origin_lifetime_or_compatibility() -> Result<()> {
     let f = Fixture::create()?;
-    let key = SigningKey::from_bytes(&[5; 32]);
-    fs::write(&f.pin, hex::encode(key.verifying_key().to_bytes()))?;
     let original: Value = serde_json::from_slice(&fs::read(f.manifest())?)?;
     for (pointer, substitution) in [
         ("/expires_at", json!(1)),
@@ -292,16 +420,11 @@ fn even_valid_signatures_cannot_override_origin_lifetime_or_compatibility() -> R
         ("/mode", json!("release")),
     ] {
         let mut changed = original.clone();
-        changed["public_key_sha256"] = json!(hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
-            key.verifying_key().to_bytes()
-        )));
         *changed.pointer_mut(pointer).context("missing pointer")? = substitution;
         if pointer == "/version" {
             changed["guide"] = json!("/releases/0.2.0/bootstrap.md");
         }
-        let raw = serde_json::to_vec(&changed)?;
-        fs::write(f.signature(), key.sign(&raw).to_bytes())?;
-        fs::write(f.manifest(), raw)?;
+        f.resign(&mut changed)?;
         f.reject()?;
         if pointer == "/version" {
             let out = f.run(&[])?;
@@ -311,11 +434,82 @@ fn even_valid_signatures_cannot_override_origin_lifetime_or_compatibility() -> R
     Ok(())
 }
 
+// Serve a prior release with distinct binary bytes and versioned paths, signed
+// by the same local key as the release produced by the staging command.
+fn previous_release(current: &Path, prior: &Path, key: &SigningKey) -> Result<()> {
+    let mut manifest: Value =
+        serde_json::from_slice(&fs::read(current.join(".well-known/muselink.json"))?)?;
+    let version = "0.2.0";
+    let dir = prior.join("releases").join(version);
+    fs::create_dir_all(&dir)?;
+    manifest["version"] = json!(version);
+    manifest["client_min"] = json!(version);
+    manifest["guide"] = json!(format!("/releases/{version}/bootstrap.md"));
+    for file in manifest["files"].as_array_mut().unwrap() {
+        let name = if let Some(target) = file["target"].as_str() {
+            let mut files = members(match target {
+                "linux-x86_64" => 62,
+                "linux-aarch64" => 183,
+                _ => anyhow::bail!("unexpected target"),
+            })?;
+            files
+                .iter_mut()
+                .find(|(n, _)| *n == "muselink")
+                .unwrap()
+                .1
+                .push(1);
+            add_checksums(&mut files);
+            write_archive(&dir, version, target, &files)?;
+            format!("MuseLink-{version}-{target}.tar.gz")
+        } else {
+            let name = file["name"].as_str().unwrap();
+            let source = current.join(file["path"].as_str().unwrap().trim_start_matches('/'));
+            fs::copy(source, dir.join(name))?;
+            name.to_owned()
+        };
+        let data = fs::read(dir.join(&name))?;
+        file["name"] = json!(name);
+        file["path"] = json!(format!("/releases/{version}/{name}"));
+        file["bytes"] = json!(data.len());
+        file["sha256"] = json!(hex::encode(Sha256::digest(data)));
+    }
+    fs::create_dir(prior.join(".well-known"))?;
+    let raw = serde_json::to_vec(&manifest)?;
+    fs::write(
+        prior.join(".well-known/muselink.json.sig"),
+        key.sign(&raw).to_bytes(),
+    )?;
+    fs::write(prior.join(".well-known/muselink.json"), raw)?;
+    Ok(())
+}
+
+// Only the transport, trust pin and reported Linux platform are fixtures.
+// Keep the host-specific atomic rename logic and the installed updater intact.
+fn offline_installer() -> Result<String> {
+    let script = include_str!("../../scripts/install.sh");
+    let (start, rest) = script
+        .split_once("\nfetch() {\n")
+        .context("installer fetch")?;
+    let (_, end) = rest.split_once("\n}\n").context("end of installer fetch")?;
+    let mut patched = String::new();
+    for line in start.lines() {
+        patched.push_str(match line {
+            "service=https://muselink.zolmid.com" => "service=https://chat.example.org",
+            s if s.starts_with("pub=") => "pub=$PIN",
+            s if s.starts_with(r#"[[ "$(uname -s)" == Linux ]]"#) => ":",
+            r#"arch="$(uname -m)""# => "arch=$ARCH",
+            _ => line,
+        });
+        patched.push('\n');
+    }
+    patched.push_str("fetch() { cp \"$RELEASE$1\" \"$2\"; }\n");
+    patched.push_str(end);
+    Ok(patched)
+}
+
 #[test]
-#[ignore = "requires independently installed OpenSSL 3+, Bash, jq and xxd"]
-fn guide_verifies_a_disposable_release_without_running_downloads() -> Result<()> {
-    // Exercise the printed guide verbatim, replacing only its two download
-    // inputs and the transfer function. This test has no network dependency.
+#[ignore = "requires OpenSSL 3+, Bash, jq, xxd and tar"]
+fn installer_checks_signed_updates_and_preserves_existing_state() -> Result<()> {
     let f = Fixture::create()?;
     let private = tempdir()?;
     let seed = private.path().join("test-seed");
@@ -336,38 +530,123 @@ fn guide_verifies_a_disposable_release_without_running_downloads() -> Result<()>
         "{}",
         String::from_utf8_lossy(&stage.stderr)
     );
-    fs::write(&f.pin, stage.stdout)?;
-    let guide = fs::read_to_string(f.project.path().join("docs/bootstrap.md"))?;
-    let body = guide
-        .split_once("```bash\n")
-        .context("missing Bash section")?
-        .1
-        .split_once("\n```")
-        .unwrap()
-        .0;
-    let (start, rest) = body.split_once("fetch() {").unwrap();
-    let (_, end) = rest.split_once("\n}\n").unwrap();
-    let script = format!(
-        "{}fetch() {{ cp \"$RELEASE$1\" \"$2\"; }}\n{}",
-        start
-            .replace("pin=/trusted/release.pub", "pin=$PIN")
-            .replace(
-                "service=https://muselink.zolmid.com",
-                "service=https://chat.example.org"
+    let pin = String::from_utf8(stage.stdout)?;
+    let prior = f.project.path().join("prior");
+    previous_release(&release, &prior, &SigningKey::from_bytes(&bytes))?;
+    let installer = f.project.path().join("install.sh");
+    fs::write(&installer, offline_installer()?)?;
+    let version = env!("CARGO_PKG_VERSION");
+
+    for (arch, machine) in [("x86_64", 62u16), ("aarch64", 183)] {
+        let home = f.home.join(arch);
+        fs::create_dir(&home)?;
+        let root = home.join(".local/lib/muselink");
+        let bin = home.join(".local/bin/muselink");
+        let update = home.join(".local/bin/muselink-update");
+        let config = home.join(".config/muselink/config.toml");
+        let run = |source: &Path, script: &Path, args: &[&str]| -> Result<Output> {
+            Ok(Command::new("bash")
+                .arg(script)
+                .args(args)
+                .env("HOME", &home)
+                .env("TMPDIR", f.project.path())
+                .env("RELEASE", source)
+                .env("PIN", pin.trim())
+                .env("ARCH", arch)
+                .output()?)
+        };
+        let report = |out: Output| -> Result<Value> {
+            ensure!(
+                out.status.success(),
+                "installer: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok(serde_json::from_slice(&out.stdout)?)
+        };
+        let reject = |out: Output, reason: &str| -> Result<()> {
+            ensure!(!out.status.success() && out.stdout.is_empty());
+            ensure!(
+                String::from_utf8_lossy(&out.stderr).contains(reason),
+                "expected {reason}"
+            );
+            Ok(())
+        };
+        let check = ["--check"];
+        let initial = report(run(&prior, &installer, &check)?)?;
+        assert_eq!(
+            initial,
+            json!({"status":"untracked","installed":null,"available":"0.2.0"})
+        );
+        assert!(fs::read_dir(&home)?.next().is_none());
+        let first = report(run(&prior, &installer, &[])?)?;
+        assert_eq!(
+            first,
+            json!({"status":"installed","installed":"0.2.0","available":"0.2.0"})
+        );
+        assert_eq!(fs::read_link(root.join("current"))?, Path::new("0.2.0"));
+        let old_binary = fs::read(&bin)?;
+        assert_eq!(old_binary[18..20], machine.to_le_bytes());
+        let toml: toml::Value = toml::from_str(&fs::read_to_string(&config)?)?;
+        assert_eq!(toml["server"].as_str(), Some("wss://chat.example.org"));
+        assert_eq!(config.metadata()?.permissions().mode() & 0o777, 0o600);
+        assert!(!home.join(".config/muselink/device.token").exists());
+        let mcp: Value = serde_json::from_slice(&fs::read(root.join("current/mcp.local.json"))?)?;
+        assert_eq!(
+            mcp["mcpServers"]["muselink"]["command"],
+            bin.to_str().unwrap()
+        );
+
+        let state = [
+            (
+                config,
+                "server = 'wss://chat.example.org'\n# local settings\n",
             ),
-        end
-    );
-    let output = Command::new("bash")
-        .args(["-c", &script])
-        .env("RELEASE", &release)
-        .env("PIN", &f.pin)
-        .env("TMPDIR", f.project.path())
-        .output()?;
-    ensure!(
-        output.status.success(),
-        "OpenSSL guide failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+            (home.join(".config/muselink/device.token"), "device"),
+            (home.join(".config/muselink/device.token.enroll"), "binding"),
+            (home.join(".local/share/muselink/inbox.sqlite3"), "queue"),
+        ];
+        for (path, data) in &state {
+            fs::write(path, data)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
+        assert_eq!(report(run(&prior, &installer, &[])?)?["status"], "current");
+        assert_eq!(report(run(&prior, &update, &check)?)?["status"], "current");
+        let sig = release.join(".well-known/muselink.json.sig");
+        let valid = fs::read(&sig)?;
+        fs::write(&sig, [0u8; 64])?;
+        for args in [&check[..], &[]] {
+            reject(run(&release, &update, args)?, "Invalid release signature")?;
+        }
+        fs::write(&sig, valid)?;
+        let next = report(run(&release, &update, &check)?)?;
+        assert_eq!(
+            next,
+            json!({"status":"update_available","installed":"0.2.0","available":version})
+        );
+        assert_eq!(fs::read(&bin)?, old_binary);
+        assert!(!root.join(version).exists());
+
+        let upgraded = report(run(&release, &update, &[])?)?;
+        assert_eq!(
+            upgraded,
+            json!({"status":"upgraded","installed":version,"available":version})
+        );
+        assert_eq!(
+            report(run(&release, &update, &check)?)?["status"],
+            "current"
+        );
+        for args in [&check[..], &[]] {
+            reject(run(&prior, &update, args)?, "Older release 0.2.0")?;
+        }
+        assert_eq!(fs::read_link(root.join("current"))?, Path::new(version));
+        assert_eq!(fs::read(root.join("0.2.0/muselink"))?, old_binary);
+        let new_binary = fs::read(&bin)?;
+        assert_eq!(new_binary, old_binary[..old_binary.len() - 1]);
+        for (path, data) in &state {
+            assert_eq!(fs::read_to_string(path)?, *data);
+            assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
+        }
+    }
     Ok(())
 }
 

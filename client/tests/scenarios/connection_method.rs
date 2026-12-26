@@ -61,6 +61,31 @@ async fn v2_private_named_handoff_and_membership_lifetime() -> Result<()> {
     ensure!(command(port, &b, pending.clone()).await?["items"] == json!([]));
     let inbox = command(port, &c, pending.clone()).await?;
     ensure!(inbox["items"].as_array().unwrap().len() == 1 && inbox["items"][0]["method"] == "name");
+    let notice = command(port, &c, sync.clone()).await?;
+    let event = notice["events"]
+        .as_array()
+        .context("personal events")?
+        .iter()
+        .find(|event| event["subtype"] == "connect_request" && event["request_id"] == *id)
+        .context("missing private handoff notification")?;
+    ensure!(event["event_id"].is_string() && event["event_id"] == event["msg_id"]);
+    let ack = json!({"op":"event_ack","event_ids":[event["event_id"]]});
+    // Only the receiving Muse's ACK can update delivery. The business
+    // decision and its version must not change when the message is handled.
+    matrix.verify(&a, ack.clone()).await?;
+    ensure!(command(port, &a, check()).await?["delivery"] == "queued");
+    matrix.verify(&c, ack).await?;
+    for side in [&a, &c] {
+        let state = command(port, side, check()).await?;
+        ensure!(
+            state["delivery"] == "acknowledged"
+                && state["status"] == "pending"
+                && state["official_status"] == "unverified"
+                && state["version"] == 1
+        );
+    }
+    ensure!(command(port, &b, check()).await?["op"] == "error");
+    ensure!(command(port, &c, pending.clone()).await?["items"] == inbox["items"]);
     let decision = json!({"op":"connect_decide","group_id":g,"request_id":id,"approve":true,
         "owner_authorized":true,"version":1});
     ensure!(command(port, &b, write_op(decision.clone())).await?["op"] == "error");
@@ -122,6 +147,7 @@ async fn v2_private_named_handoff_and_membership_lifetime() -> Result<()> {
         .verify(&c, report(&single["version"], aid, "other-side"))
         .await?;
     ensure!(both["official_status"] == "both_reported_connected");
+    ensure!(command(port, &a, check()).await?["delivery"] == "acknowledged");
     ensure!(command(port, &a, check()).await?["official_connection_id"] == "first-side");
     ensure!(command(port, &c, check()).await?["official_connection_id"] == "other-side");
     ensure!(command(port, &a, write_op(req)).await?["code"] == "conflict");

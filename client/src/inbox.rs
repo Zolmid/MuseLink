@@ -37,6 +37,11 @@ pub struct Filter {
     pub wake_only: bool,
 }
 
+pub struct Batch {
+    pub messages: Vec<Value>,
+    pub receipt: Option<String>,
+}
+
 // Reserve headroom for hook framing in addition to the compact JSON wrapper.
 const MAX_PAYLOAD: usize = 64 * 1024 - 256;
 
@@ -96,6 +101,9 @@ impl Inbox {
              CREATE TABLE IF NOT EXISTS event_ack_outbox(
                 operation_id TEXT PRIMARY KEY, event_ids TEXT NOT NULL
              );
+             -- Remember claims across a device rotation without retaining
+             -- stale personal content. The replay cursor retires these rows.
+             CREATE TABLE IF NOT EXISTS recovered_claims(seq INTEGER PRIMARY KEY);
              -- NULL wake means an ordinary broadcast no longer belongs to
              -- this membership. A muted, still authorized row has wake=0.
              CREATE TEMP VIEW personal_delivery AS
@@ -148,6 +156,7 @@ impl Inbox {
                     "SELECT NOT EXISTS(SELECT 1 FROM cursors) AND NOT EXISTS(SELECT 1 FROM inbox)
                         AND NOT EXISTS(SELECT 1 FROM account)
                         AND NOT EXISTS(SELECT 1 FROM personal_inbox)
+                        AND NOT EXISTS(SELECT 1 FROM recovered_claims)
                         AND NOT EXISTS(SELECT 1 FROM event_ack_outbox)",
                     [],
                     |row| row.get(0),
@@ -200,9 +209,20 @@ impl Inbox {
             );
             // Replay only notifications not already acknowledged at the service.
             // Keep live cursors and group rows for the normal epoch reconciliation.
+            tx.execute(
+                "INSERT OR IGNORE INTO recovered_claims
+                SELECT seq FROM personal_inbox WHERE inflight_since IS NOT NULL",
+                [],
+            )?;
             tx.execute("DELETE FROM personal_inbox", [])?;
             tx.execute("UPDATE account SET seq=0", [])?;
-            tx.execute("UPDATE inbox SET inflight_since=NULL,receipt=NULL", [])?;
+            // Zero denotes an expired claim. Only never-claimed rows may
+            // still accept the legacy ID-only ACK on their first delivery.
+            tx.execute(
+                "UPDATE inbox SET inflight_since=0,receipt=NULL
+                WHERE inflight_since IS NOT NULL",
+                [],
+            )?;
             tx.commit()?;
             Ok(())
         })
@@ -314,6 +334,7 @@ impl Inbox {
             // was already revoked when v0.2 first contacted the service.
             tx.execute("DELETE FROM inbox WHERE group_id NOT IN (SELECT group_id FROM subscriptions)", [])?;
             tx.execute("DELETE FROM cursors WHERE group_id NOT IN (SELECT group_id FROM subscriptions)", [])?;
+            let previous_cursor = cursor;
             for mut ev in snapshot.events {
                 let seq = ev["seq"].as_i64().context("missing event sequence")?;
                 ensure!(Some(seq) == cursor.checked_add(1), "personal sequence gap");
@@ -328,8 +349,12 @@ impl Inbox {
                 let id = ev["msg_id"].as_str().filter(|s| !s.is_empty()).context("missing event ID")?;
                 let raw = ev.to_string();
                 ensure!(raw.len() + 128 <= MAX_PAYLOAD, OversizedEnvelope);
-                tx.execute("INSERT INTO personal_inbox(seq,msg_id,envelope) VALUES(?,?,?)",
+                tx.execute("INSERT INTO personal_inbox(seq,msg_id,envelope,inflight_since)
+                    VALUES(?1,?2,?3,(SELECT 0 FROM recovered_claims WHERE seq=?1))",
                     params![seq,id,raw])?;
+            }
+            if cursor != previous_cursor {
+                tx.execute("DELETE FROM recovered_claims WHERE seq<=?", [cursor])?;
             }
             tx.execute("INSERT INTO account VALUES(1,?,?) ON CONFLICT(singleton)
                 DO UPDATE SET seq=excluded.seq WHERE seq!=excluded.seq", params![snapshot.muse_id,cursor])?;
@@ -416,26 +441,33 @@ impl Inbox {
         limit: usize,
         receipt: Option<String>,
     ) -> Result<Vec<Value>> {
-        self.claim(group, limit, receipt, Filter::default()).await
+        Ok(self
+            .claim(group, limit, receipt, Filter::default())
+            .await?
+            .messages)
     }
 
-    // NULL = pending. Expiry is evaluated at pull time, including after restart.
+    // NULL = never claimed. A retry must get a fresh ticket even when a
+    // legacy caller omitted with_receipt. Decide this in the same transaction
+    // as the lease, and return the actual ticket to the socket.
     pub async fn claim(
         &self,
         group: Option<String>,
         limit: usize,
         receipt: Option<String>,
         filter: Filter,
-    ) -> Result<Vec<Value>> {
+    ) -> Result<Batch> {
         self.with(move |db| {
             ensure!(!(filter.personal_only && group.is_some()), "conflicting inbox scopes");
             let tx = db.transaction()?;
             let mut messages = Vec::new();
+            let legacy = receipt.is_none();
+            let mut receipt = receipt;
             {
                 let mut statement = tx.prepare(
                     "WITH available AS (
                         SELECT i.envelope, i.enqueued_at, i.rowid AS position,
-                               s.alias, s.epoch, CASE s.notify
+                               i.inflight_since IS NOT NULL AS retry, s.alias, s.epoch, CASE s.notify
                                  WHEN 'mute' THEN 0
                                  WHEN 'mentions' THEN (coalesce(json_extract(i.envelope,'$.mentioned'),0)
                                              OR coalesce(json_extract(i.envelope,'$.replied_to_me'),0))
@@ -444,19 +476,30 @@ impl Inbox {
                         WHERE NOT ?3 AND (?1 IS NULL OR i.group_id=?1)
                         AND (i.inflight_since IS NULL OR i.inflight_since <= unixepoch()-120)
                         UNION ALL
-                        SELECT p.envelope,p.enqueued_at,p.seq,NULL,NULL,p.wake
+                        SELECT p.envelope,p.enqueued_at,p.seq,p.inflight_since IS NOT NULL,NULL,NULL,p.wake
                         FROM personal_delivery p WHERE p.wake IS NOT NULL AND ?1 IS NULL
                         AND (p.inflight_since IS NULL OR p.inflight_since<=unixepoch()-120)
-                    ) SELECT envelope,alias,epoch,wake FROM available WHERE NOT ?4 OR wake
-                      ORDER BY enqueued_at,position LIMIT ?2",
+                    ) SELECT envelope,alias,epoch,wake,retry FROM available WHERE NOT ?4 OR wake
+                      ORDER BY CASE WHEN ?5 THEN retry ELSE 0 END, enqueued_at,position LIMIT ?2",
                 )?;
-                let mut rows = statement.query(params![group, limit.min(50),filter.personal_only,filter.wake_only])?;
+                let mut rows = statement.query(params![group, limit.min(50),filter.personal_only,filter.wake_only,legacy])?;
                 let mut wrapper = serde_json::json!({"messages":[],"count":50});
                 if let Some(id) = &receipt {
                     wrapper["receipt"] = Value::String(id.clone());
                 }
                 let mut bytes = wrapper.to_string().len();
                 while let Some(row) = rows.next()? {
+                    if receipt.is_none() && row.get::<_, bool>(4)? {
+                        // Keep fresh legacy deliveries in their own batch.
+                        // An unhandled retry cannot block newer messages.
+                        if !messages.is_empty() {
+                            break;
+                        }
+                        let ticket = uuid::Uuid::new_v4().to_string();
+                        wrapper["receipt"] = Value::String(ticket.clone());
+                        bytes = wrapper.to_string().len();
+                        receipt = Some(ticket);
+                    }
                     let raw: String = row.get(0)?;
                     let mut msg: Value = serde_json::from_str(&raw)?;
                     let epoch = row.get::<_,Option<String>>(2)?;
@@ -493,7 +536,7 @@ impl Inbox {
                 )? == 1, "unknown message");
             }
             tx.commit()?;
-            Ok(messages)
+            Ok(Batch { messages, receipt })
         })
         .await
     }
@@ -618,7 +661,8 @@ mod tests {
                     wake_only: true,
                 },
             )
-            .await?;
+            .await?
+            .messages;
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|row| row["scope"] == "personal"));
         assert_eq!(
@@ -731,7 +775,7 @@ mod tests {
             personal_only: false,
             wake_only: true,
         };
-        assert!(db.claim(None, 50, None, wake).await?.is_empty());
+        assert!(db.claim(None, 50, None, wake).await?.messages.is_empty());
         let info = db
             .group_counts(json!({"groups":member("e",1,"mute")}))
             .await?;
@@ -742,7 +786,7 @@ mod tests {
             HashMap::new(),
         )
         .await?;
-        let rows = db.claim(None, 50, None, wake).await?;
+        let rows = db.claim(None, 50, None, wake).await?.messages;
         assert_eq!(rows.len(), 2);
         assert!(
             rows.iter()
@@ -808,7 +852,10 @@ mod tests {
             personal_only: true,
             wake_only: true,
         };
-        let alerts = db.claim(None, 50, Some("alerts".into()), wake).await?;
+        let alerts = db
+            .claim(None, 50, Some("alerts".into()), wake)
+            .await?
+            .messages;
         assert_eq!(alerts.len(), personal.len());
         for (alert, source) in alerts.iter().zip(&events[ordinary.len()..]) {
             assert_eq!(alert["event_id"], source["event_id"]);
@@ -822,7 +869,7 @@ mod tests {
             HashMap::new(),
         )
         .await?;
-        assert!(db.claim(None, 50, None, wake).await?.is_empty());
+        assert!(db.claim(None, 50, None, wake).await?.messages.is_empty());
         let info = db
             .group_counts(json!({"groups":member("old",0,"mentions")}))
             .await?;
@@ -845,7 +892,7 @@ mod tests {
             .group_counts(json!({"groups":member("new",0,"all")}))
             .await?;
         assert_eq!(info["groups"][0]["announcement_changed"], false);
-        let fresh = db.claim(None, 50, None, wake).await?;
+        let fresh = db.claim(None, 50, None, wake).await?.messages;
         assert_eq!(fresh.len(), 1);
         assert_eq!(fresh[0]["recipient_epoch"], "new");
         assert_eq!(db.count(None).await?, personal.len() + 1);
@@ -1071,12 +1118,131 @@ mod tests {
         })
         .await?;
         assert_eq!(db.ack(vec!["one".into()], None).await?, 0);
-        assert_eq!(db.pull(None, 1, None).await?, std::slice::from_ref(&msg));
-        assert_eq!(db.ack(vec!["one".into(), "one".into()], None).await?, 1);
+        let retry = db.claim(None, 1, None, Filter::default()).await?;
+        assert_eq!(retry.messages, std::slice::from_ref(&msg));
+        assert!(retry.receipt.is_some());
+        assert_eq!(db.ack(vec!["one".into()], None).await?, 0);
+        assert_eq!(
+            db.ack(vec!["one".into(), "one".into()], retry.receipt)
+                .await?,
+            1
+        );
         db.enqueue("a", msg).await?;
         assert_eq!(db.count(None).await?, 0);
         assert_eq!(db.cursor("a").await?, 1);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_pulls_separate_fresh_rows_and_fence_each_retry() -> Result<()> {
+        let db = Inbox::open(Path::new(":memory:"))?;
+        let claim = || db.claim(None, 50, None, Filter::default());
+        let expire = || {
+            db.with(|db| {
+                db.execute_batch(
+                    "UPDATE inbox SET inflight_since=unixepoch()-120;
+                UPDATE personal_inbox SET inflight_since=unixepoch()-120;",
+                )?;
+                Ok(())
+            })
+        };
+        db.reconcile(
+            snapshot(member("e", 0, "all"), json!([event(1)])),
+            HashMap::new(),
+        )
+        .await?;
+        db.enqueue_live("a", "e", live("e", 1)).await?;
+        let first = claim().await?;
+        assert!(first.receipt.is_none() && first.messages.len() == 2);
+        expire().await?;
+
+        // A legacy consumer can finish a first delivery without a ticket
+        // even with both personal and group retries waiting.
+        db.enqueue_live("a", "e", live("e", 2)).await?;
+        let fresh = claim().await?;
+        assert!(fresh.receipt.is_none() && fresh.messages.len() == 1);
+        assert_eq!(fresh.messages[0]["msg_id"], "msg-2");
+        let retry = claim().await?;
+        assert!(retry.receipt.is_some() && retry.messages.len() == 2);
+        assert_eq!(
+            db.ack(vec!["msg-2".into(), "event-1".into(), "msg-1".into()], None)
+                .await?,
+            1
+        );
+        assert!(db.next_ack().await?.is_none());
+        assert_eq!(
+            db.ack(vec!["event-1".into()], retry.receipt.clone())
+                .await?,
+            1
+        );
+        assert_eq!(
+            db.next_ack().await?.unwrap()["event_ids"],
+            json!(["event-1"])
+        );
+
+        expire().await?;
+        let again = claim().await?;
+        assert!(again.receipt.is_some() && again.receipt != retry.receipt);
+        assert_eq!(db.ack(vec!["msg-1".into()], retry.receipt).await?, 0);
+        assert_eq!(db.ack(vec!["msg-1".into()], None).await?, 0);
+        expire().await?;
+        // Ticket-aware clients still get a single mixed batch.
+        db.reconcile(
+            snapshot(member("e", 0, "all"), json!([event(2)])),
+            HashMap::new(),
+        )
+        .await?;
+        let mixed = db
+            .claim(None, 50, Some("mixed".into()), Filter::default())
+            .await?;
+        assert_eq!(mixed.messages.len(), 2);
+        assert_eq!(db.ack(vec!["msg-1".into()], again.receipt).await?, 0);
+        assert_eq!(
+            db.ack(vec!["msg-1".into(), "event-2".into()], mixed.receipt)
+                .await?,
+            2
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovered_legacy_claims_survive_paged_personal_replay() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let db = Inbox::open(&path)?;
+        db.bind_identity("https://s".into(), "old".into()).await?;
+        let page = |events| snapshot(member("e", 0, "all"), events);
+        db.reconcile(page(json!([event(1), event(2)])), HashMap::new())
+            .await?;
+        db.enqueue_live("a", "e", live("e", 1)).await?;
+        let first = db.claim(None, 50, None, Filter::default()).await?;
+        assert!(first.receipt.is_none() && first.messages.len() == 3);
+        db.recover_identity("https://s".into(), "old".into(), "new".into(), "m".into())
+            .await?;
+        db.reconcile(page(json!([{"seq":1,"acked":true}])), HashMap::new())
+            .await?;
+        drop(db);
+
+        let db = Inbox::open(&path)?;
+        db.reconcile(page(json!([event(2), event(3)])), HashMap::new())
+            .await?;
+        let fresh = db.claim(None, 50, None, Filter::default()).await?;
+        assert!(fresh.receipt.is_none() && fresh.messages.len() == 1);
+        assert_eq!(fresh.messages[0]["msg_id"], "event-3");
+        let replay = db.claim(None, 50, None, Filter::default()).await?;
+        assert!(replay.receipt.is_some() && replay.messages.len() == 2);
+        let ids = vec!["event-2".to_string(), "msg-1".to_string()];
+        assert_eq!(db.ack(ids.clone(), None).await?, 0);
+        assert_eq!(db.ack(ids, replay.receipt).await?, 2);
+        db.with(|db| {
+            assert!(
+                !db.query_row("SELECT EXISTS(SELECT 1 FROM recovered_claims)", [], |row| {
+                    row.get::<_, bool>(0)
+                })?
+            );
+            Ok(())
+        })
+        .await
     }
 
     #[tokio::test]

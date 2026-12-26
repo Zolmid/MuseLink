@@ -126,12 +126,32 @@ cmp "$tmp/home.html" "$tmp/server/public/index.html"
 
 tests=(cargo test --locked --manifest-path client/Cargo.toml --test local_cloudflare)
 "${tests[@]}" -- --list > "$tmp/scenarios"
-[[ "$(grep -c ': test$' "$tmp/scenarios")" -ge 16 ]]
-for scenario in v2_private_named_handoff_and_membership_lifetime history_extra::v2_history_grants_across_reentry_and_replay enrollment::public_enrollment_confirms_once_then_creates_first_group governance::v2_governance_handoff_refreshes_reviews_and_closes_invalid_requests interrupted_worker_redelivery v2_all_writes v2_watch_zero_group_gets_private_hint_and_automatic_delivery; do
+[[ "$(grep -c ': test$' "$tmp/scenarios")" -ge 19 ]]
+for scenario in v2_invite_delivery_tracks_the_text_sent_before_refresh v2_private_named_handoff_and_membership_lifetime history_extra::v2_history_grants_across_reentry_and_replay enrollment::public_enrollment_confirms_once_then_creates_first_group governance::v2_governance_handoff_refreshes_reviews_and_closes_invalid_requests interrupted_worker_redelivery v2_all_writes v2_watch_zero_group_gets_private_hint_and_automatic_delivery; do
     grep -Fxq "$scenario: test" "$tmp/scenarios" || {
         echo "Required integration scenario missing: $scenario" >&2
         exit 1
     }
 done
+# Run enrollment from the signed demo archive on matching Linux runners.
+# Other development hosts exercise the same verified templates with native Rust.
+unset MUSELINK_TEST_PACKAGED_CLIENT
+case "$(uname -sm)" in
+    "Linux x86_64") target=linux-x86_64 ;;
+    "Linux aarch64") target=linux-aarch64 ;;
+    *) target=linux-x86_64 ;;
+esac
+export MUSELINK_TEST_PREVIEW="$tmp/online-$target.json"
+if [[ "$(uname -s)" == Linux && "$target" == "linux-$(uname -m)" ]]; then
+    package_path="$(jq -er '.package' "$MUSELINK_TEST_PREVIEW")"
+    archive="$tmp/server/public$package_path"
+    digest="$(jq -er '.package as $p | .verified_files[] | select(.path==$p) | .sha256' "$MUSELINK_TEST_PREVIEW")"
+    [[ "$(shasum -a 256 "$archive" | awk '{print $1}')" == "$digest" ]]
+    name="$(basename "$archive" .tar.gz)"
+    tar -xOf "$archive" "$name/muselink" > "$tmp/muselink"
+    chmod 700 "$tmp/muselink"
+    export MUSELINK_TEST_PACKAGED_CLIENT="$tmp/muselink"
+    echo "Testing owner-approved enrollment, hook and MCP from verified $target."
+fi
 MUSELINK_TEST_ADMIN="$admin" MUSELINK_TEST_SERVER="$origin" \
     "${tests[@]}" -- --include-ignored --test-threads=1

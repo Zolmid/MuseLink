@@ -181,13 +181,12 @@ impl Bridge {
                 if limit == 0 {
                     return Ok(vec![error("invalid_limit", "limit must be positive")]);
                 }
-                let receipt = with_receipt.then(|| uuid::Uuid::new_v4().to_string());
-                let rows = match self
+                let batch = match self
                     .db
                     .claim(
                         group_id,
                         limit,
-                        receipt.clone(),
+                        with_receipt.then(|| uuid::Uuid::new_v4().to_string()),
                         Filter {
                             personal_only,
                             wake_only,
@@ -195,7 +194,7 @@ impl Bridge {
                     )
                     .await
                 {
-                    Ok(rows) => rows,
+                    Ok(batch) => batch,
                     Err(e) if e.is::<OversizedEnvelope>() => {
                         return Ok(vec![error(
                             "envelope_too_large",
@@ -204,13 +203,13 @@ impl Bridge {
                     }
                     Err(e) => return Err(e),
                 };
-                let mut output = Vec::with_capacity(rows.len() + 1);
-                for data in rows {
+                let mut output = Vec::with_capacity(batch.messages.len() + 1);
+                for data in batch.messages {
                     output.push(json!({"op":"msg","data":data}));
                 }
                 let mut end = json!({"op":"end","count":output.len()});
                 if !output.is_empty()
-                    && let Some(id) = receipt
+                    && let Some(id) = batch.receipt
                 {
                     end["receipt"] = Value::String(id);
                 }
