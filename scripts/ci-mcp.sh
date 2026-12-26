@@ -7,12 +7,13 @@ python3 - "${1:-dist/muselink-linux-x86_64}" "${2:-}" <<'PY'
 import json
 from pathlib import Path
 import os
+import socket
 import subprocess
 import sys
 import tempfile
 
 exe = Path(sys.argv[1]).resolve(strict=True)
-runner = [Path(sys.argv[2]).resolve(strict=True)] if sys.argv[2] else []
+runner = [Path(sys.argv[2]).resolve(strict=True), "-L", "/usr/aarch64-linux-gnu"] if sys.argv[2] else []
 with tempfile.TemporaryDirectory() as home:
     # Validate the packaged user unit against an isolated installation layout.
     # No user manager is started and no system files are changed.
@@ -27,7 +28,41 @@ with tempfile.TemporaryDirectory() as home:
             env={"HOME": home, "XDG_RUNTIME_DIR": str(runtime), "PATH": os.defpath},
             check=True, timeout=10,
         )
-        print("Verified packaged systemd user unit.")
+        unit = Path(home) / "muselink@.service"
+        unit.write_bytes(exe.with_name("muselink-system.service").read_bytes())
+        subprocess.run(["systemd-analyze", "--man=no", "verify", unit], check=True, timeout=10)
+        print("Verified packaged user and system service units.")
+    # Exercise the packaged resolver and TLS name on loopback. Close before
+    # the TLS handshake completes. No enrollment leaves the isolated HOME.
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(10)
+        config = Path(home) / "test.toml"
+        config.write_text(f'server="wss://localhost:{listener.getsockname()[1]}"\ntoken_file="{home}/device.token"\n')
+        probe = subprocess.Popen(
+            [*runner, exe, "register", config, "--owner-approved"],
+            cwd=home, env={"HOME": home, "PATH": os.defpath}, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            probe.stdin.write('{"muse_name":"Loopback"}\n')
+            probe.stdin.close()
+            connection, _ = listener.accept()
+            with connection:
+                connection.settimeout(5)
+                stream = connection.makefile("rb")
+                header = stream.read(5)
+                if len(header) != 5 or header[0] != 22 or b"localhost" not in stream.read(int.from_bytes(header[3:], "big")):
+                    sys.exit("Missing TLS server name")
+                stream.close()
+            if probe.wait(timeout=5) == 0:
+                sys.exit("Unexpected approval on a closed TLS connection")
+            print("Packaged client resolved localhost and retained TLS SNI.")
+        finally:
+            if probe.poll() is None:
+                probe.kill()
+                probe.wait()
     child = subprocess.Popen(
         [*runner, exe, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         text=True, cwd=home, env={"HOME": home, "PATH": os.defpath}

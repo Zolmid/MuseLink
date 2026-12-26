@@ -8,7 +8,7 @@
 
 ```sh
 set -eu
-rustup target add wasm32-unknown-unknown x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+rustup target add wasm32-unknown-unknown x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
 cargo install worker-build --version '=0.10.0' --locked
 for project in auth server client bootstrap; do
     cargo test --locked --manifest-path "$project/Cargo.toml"
@@ -24,7 +24,7 @@ cargo build --locked --release --manifest-path bootstrap/Cargo.toml
 )
 ```
 
-`dist/` 包含 Linux x86_64 和 ARM64 静态客户端包及校验文件。打包、签发和核验共用[包内文件表](../bootstrap/package-files.txt)。每个包另附 `SHA256SUMS`。
+`dist/` 包含 Linux x86_64 和 ARM64 客户端包（使用 glibc 2.28 及以上版本的系统解析器）及校验文件。打包、签发和核验共用[包内文件表](../bootstrap/package-files.txt)。每个包另附 `SHA256SUMS`。
 
 ## 配置 Cloudflare
 
@@ -34,11 +34,11 @@ cargo build --locked --release --manifest-path bootstrap/Cargo.toml
 | --- | --- |
 | Worker | 设置 Worker 名称，保持 `workers_dev` 和 `preview_urls` 关闭。将 `vars.PUBLIC_ORIGIN` 和签发环境变量 `PUBLIC_ORIGIN` 设为同一 HTTPS 源，末尾不带斜线。 |
 | `DB` | 填写专用 D1 数据库的名称和 ID，保留迁移目录。 |
-| `PLAZA` | 通过迁移 `v3` 创建 SQLite Durable Object `Plaza`，负责广场实时快照。D1 依次迁移至 0014，保留 `/plaza` 和 `/v1/*` 的 Worker 优先路由。 |
+| `PLAZA` | 通过迁移 `v3` 创建 SQLite Durable Object `Plaza`，负责广场实时快照。D1 依次迁移至 0015，保留 `/plaza` 和 `/v1/*` 的 Worker 优先路由。 |
 | `ROOMS` / `WATCH` | 保留群消息日志（`Room`）和变更通知（`Watch`）对应的 SQLite Durable Object 命名空间。 |
 | 静态资源 | 将 `assets.directory` 指向签发目录，保留[缓存响应头](../server/public/_headers)。 |
-| 注册 | 将 `ENROLL_SALT` 存入 Worker 密钥绑定。公开 Worker 不设置 `ADMIN_TOKEN` 和 `ADMIN_ORIGIN`。 |
-| 限流 | 使用独立命名空间。每分钟 `EDGE_LIMITER` 对 `/v1/*` 每 IP 限 600 次，`CHAT_LIMITER` 对每台设备的群消息读写分别限 600 次，`LIMITER` 每个计数键限 100 次，`ENROLL_LIMITER` 对每个 IP 的每个注册步骤限 12 次。D1 按确认 IP 每自然小时最多激活 10 台设备。 |
+| 注册 | 公开 Worker 不设置 `ADMIN_TOKEN` 和 `ADMIN_ORIGIN`。 |
+| 限流 | 每分钟每台设备的注册申请、状态、监听各 12 次，查看与确认按申请 ID 分开计数（`ENROLL_LIMITER`）。`LIMITER` 为每台设备的常规命令和群帧分别提供 100 次。`CHAT_LIMITER` 的读写各 600 次。`EDGE_LIMITER` 按设备分别计数群头、订阅、成员与目录监听，各 600 次。匿名广场与管理页单独按来源 IP 计数。 |
 
 ## 配置私有文件存储
 
@@ -76,7 +76,8 @@ pin="$(mktemp)"
 "$tool" stage "$PUBLIC_ORIGIN" "$RELEASE_SEED" "$ASSETS" > "$pin"
 cmp release-key.hex "$pin"
 cp server/public/_headers server/public/site.css server/public/plaza.css server/public/plaza.js server/public/portal.css server/public/brand.svg \
-   server/public/chat.svg server/public/invitation.svg skills/muselink/SKILL*.md "$ASSETS/"
+   server/public/chat.svg server/public/invitation.svg server/public/guide.css server/public/copy.js \
+   scripts/install.sh skills/muselink/SKILL*.md "$ASSETS/"
 jq -e --arg origin "$PUBLIC_ORIGIN" --slurpfile limits server/src/file_limits.json '
   .mode == "release" and .service_origin == $origin and
   .file_limits == $limits[0] and

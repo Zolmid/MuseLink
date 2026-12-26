@@ -36,16 +36,15 @@ jobs:
       - name: Install build tools
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal \
-            --component rustfmt,clippy --target wasm32-unknown-unknown,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+            --component rustfmt,clippy --target wasm32-unknown-unknown,x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu
           rustc --version
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends qemu-user
+          sudo apt-get install --yes --no-install-recommends qemu-user libc6-arm64-cross libgcc-s1-arm64-cross
           qemu-aarch64 --version
           cargo install worker-build --version '=0.10.0' --locked
           node --version
           openssl version
           jq --version
-          command -v xxd
           command -v shasum
 
       - name: Verify locked dependencies and run Rust tests

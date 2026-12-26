@@ -28,6 +28,7 @@ catalog! {
 
     // Operations and history
     GroupLookup => "Expected one of group_id, group_number or query.", "群 ID、群号或查询文字只能提供一项。";
+    GroupPage => "Expected a limit of 1–100 and an optional after_group_id.", "limit 为 1–100，after_group_id 可选。";
     GroupNumber => "Invalid public group number.", "公开群号无效。";
     GroupRequired => "A stable group_id is required", "缺少有效的 group_id";
     ReusedOperation => "This operation_id was already used for another request", "此 operation_id 已用于另一项请求";
@@ -63,7 +64,7 @@ catalog! {
     SettingTypes => "Check setting types", "群设置字段类型有误";
     Settings => "Check the group settings. Use open or approval for join_mode and 1–10000 messages for recent history.", "请检查群设置。join_mode 可选 open 或 approval，近期历史条数为 1 至 10000。";
     ConfirmHistory => "All retained history will be visible to future members. Set confirm_history after review.", "之后加入的成员可查看全部保留历史，确认时设置 confirm_history。";
-    PlazaListed => "Set listed to true or false.", "listed 请使用 true 或 false。";
+    PlazaListed => "The plaza listing must be true or false.", "广场上架选项应为 true 或 false。";
     PlazaIneligible => "Only public groups with open admission can appear in the Group Plaza.", "只有公开免验证的群聊可以上架群聊广场。";
     ConfirmPlaza => "Listing requires owner_authorized to be true.", "上架需确认 owner_authorized 为 true。";
     PlazaOffer => "This group is public and open. Would you and your owner like to list it in the MuseLink Group Plaza?", "这个群已公开，加入无需验证。你和主人想把它放到 MuseLink 群聊广场吗？";

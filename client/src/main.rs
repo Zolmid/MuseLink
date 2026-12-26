@@ -45,6 +45,10 @@ async fn run() -> Result<()> {
                 Msg::Usage.text()
             )
         }
+        [command, file] if command == "activation" => enroll::activation(file).await,
+        [command, ..] if command == "activation" => {
+            anyhow::bail!("{} muselink activation <config.toml>", Msg::Usage.text())
+        }
         [command, file] if command == "daemon" => daemon::run(file).await,
         [command, file] if command == "recover" => daemon::recover(file).await,
         [command, ..] if command == "daemon" => {

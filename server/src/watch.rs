@@ -101,13 +101,20 @@ pub async fn subscribe(req: Request, env: &Env, locale: Locale) -> Result<Respon
         return Msg::ProofRequired.http(locale, 401);
     };
     let hash = digest(proof.public_key);
+    if !crate::device_read_allowed(env, "watch", &hash).await? {
+        return Msg::CommandLimit.http(locale, 429);
+    }
     let db = env.d1("DB")?;
     if !crate::directory::claim_proof(&db, None, &hash, &proof.nonce, proof.expires_at).await? {
         return Msg::Inactive.http(locale, 403);
     }
+    open(env, locale, &hash).await
+}
+
+pub(crate) async fn open(env: &Env, locale: Locale, tag: &str) -> Result<Response> {
     let mut upgrade = Request::new("https://watch.internal/", Method::Get)?;
     upgrade.headers_mut()?.set("Upgrade", "websocket")?;
-    upgrade.headers_mut()?.set("X-Device-Hash", &hash)?;
+    upgrade.headers_mut()?.set("X-Device-Hash", tag)?;
     upgrade
         .headers_mut()?
         .set("Accept-Language", locale.tag())?;

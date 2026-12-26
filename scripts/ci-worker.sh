@@ -37,7 +37,7 @@ tool="$root/bootstrap/target/release/muselink-bootstrap"
 mkdir -p "$tmp/auth" "$tmp/server/public"
 cp LICENSE "$tmp/"
 assets=(brand.svg chat.svg invitation.svg site.css guide.css plaza.css portal.css copy.js plaza.js)
-cp server/public/_headers skills/muselink/{SKILL.md,SKILL.zh-CN.md} "$tmp/server/public/"
+cp server/public/_headers scripts/install.sh skills/muselink/{SKILL.md,SKILL.zh-CN.md} "$tmp/server/public/"
 for asset in "${assets[@]}"; do cp "server/public/$asset" "$tmp/server/public/"; done
 cp -R auth/{Cargo.toml,Cargo.lock,src} "$tmp/auth/"
 cp -R server/{Cargo.toml,Cargo.lock,src,migrations,package.json,package-lock.json} "$tmp/server/"
@@ -82,8 +82,8 @@ targets=(linux-x86_64 linux-aarch64)
 for target in "${targets[@]}"; do
     "$tool" preview-local "$origin" "$tmp/muse-demo.pub" "$tmp/server/public" "$target" > "$tmp/disk-$target.json"
 done
-# Nine site assets, two machine guides, _headers, discovery and seven signed files.
-[[ "$(find "$tmp/server/public" -type f | wc -l)" -eq 21 ]]
+# Nine site assets, two machine guides, installer, _headers, discovery and seven signed files.
+[[ "$(find "$tmp/server/public" -type f | wc -l)" -eq 22 ]]
 # A matching static file must never shadow a dynamic Worker route.
 for route in health install guide; do printf 'shadow' > "$tmp/server/public/$route"; done
 admin="$(openssl rand -hex 32)"
@@ -127,6 +127,8 @@ for target in "${targets[@]}"; do
         (.capabilities | index("group_plaza") != null) and
         (.capabilities | index("chat_https_fallback") != null) and
         (.capabilities | index("join_questions") != null) and
+        (.capabilities | index("directory_sync") != null) and
+        (.capabilities | index("enrollment_watch") != null) and
         (.verified_files|length)==7 and .file_limits.resumable==true and .file_limits.max_file_size_bytes>0 and
         [.verified_files[] | select(.target!=null) | .target]==["linux-x86_64","linux-aarch64"] and
         .package==("/releases/"+.version+"/MuseLink-"+.version+"-"+$target+".tar.gz")
@@ -156,6 +158,8 @@ for page in / /plaza /install /guide; do
     check_cache "$page" 'private, no-cache, no-transform'
 done
 check_cache /v1/plaza 'no-store, no-transform'
+check_cache /install.sh 'no-cache, no-transform' static
+get_public "$origin/install.sh" | cmp - scripts/install.sh
 for guide in SKILL.md SKILL.zh-CN.md; do
     check_cache "/$guide" 'no-cache, no-transform' static
     get_public "$origin/$guide" | cmp - "skills/muselink/$guide"
@@ -233,6 +237,8 @@ tests=(cargo test --locked --manifest-path client/Cargo.toml --test local_cloudf
 "${tests[@]}" -- --list > "$tmp/scenarios"
 [[ "$(grep -c ': test$' "$tmp/scenarios")" -ge 29 ]]
 required_scenarios=(
+    governance::directory_deltas_and_list_pages_keep_other_subscriptions
+    plaza::create_lists_group_in_the_original_commit
     join_questions::public_multiselect_grading_and_question_revisions
     join_questions::private_invites_manual_answers_and_review_handoff
     transport::signed_chat_fallback_shares_room_delivery_and_receipts

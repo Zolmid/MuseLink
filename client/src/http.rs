@@ -14,6 +14,25 @@ pub(crate) fn client(timeout: Duration) -> ClientBuilder {
         .timeout(timeout)
 }
 
+// reqwest groups lookup and socket errors under is_connect(). Hyper exposes
+// the DNS phase in its source chain. Never forward the URL or source text.
+pub(crate) fn transport_code(error: &reqwest::Error) -> &'static str {
+    use std::error::Error;
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let detail = cause.to_string().to_ascii_lowercase();
+        if detail.starts_with("dns error") || detail.starts_with("failed to lookup address") {
+            return "dns";
+        }
+        source = cause.source();
+    }
+    if error.is_timeout() {
+        "timeout"
+    } else {
+        "connection"
+    }
+}
+
 pub(crate) async fn read_body(
     mut response: Response,
     limit: usize,

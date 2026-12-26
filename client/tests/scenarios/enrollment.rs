@@ -24,9 +24,13 @@ mod enrollment {
                     && preview["status"] == "preview_only"
                     && preview["origin"] == format!("http://127.0.0.1:{port}")
                     && preview["actions_performed"] == json!([])
-                    && preview["templates"]["daemon_toml"] == daemon
-                    && preview["templates"]["hook_sh"] == hook,
-                "demo preview and install templates differ"
+                    && preview["websocket"] == format!("ws://127.0.0.1:{port}")
+                    && preview["verified_files"].as_array().is_some_and(|files| {
+                        ["daemon.toml", "hook.sh"]
+                            .iter()
+                            .all(|name| files.iter().any(|entry| entry["name"] == *name))
+                    }),
+                "missing verified demo templates or WebSocket endpoint"
             );
             // ci-worker.sh extracts the verified archive only on a matching Linux host.
             if let Some(binary) = env::var_os("MUSELINK_TEST_PACKAGED_CLIENT") {
@@ -252,6 +256,41 @@ wake() { printf '%s\n' "$2"; exit 0; }
             "invalid enrollment expiry"
         );
 
+        let card = &pending["activation_card"];
+        ensure!(
+            card["label"] == "激活 MuseLink"
+                && card["url"] == url
+                && card["fingerprint"] == fp
+                && card["expires_at"] == pending["expires_at"],
+            "activation card differs from the verified proposal"
+        );
+
+        // The status route consumes a proof, never the pending proposal.
+        let status_path = "/v1/enroll/status";
+        let check = signed_post(port, &key, status_path, &json!({"request_id":id}))?;
+        let snapshot: Value = check
+            .try_clone()
+            .context("status proof")?
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        ensure!(snapshot["status"] == "pending" && snapshot["approval_url"] == url);
+        ensure!(status(check).await? == reqwest::StatusCode::FORBIDDEN);
+        let other: Value = signed_post(
+            port,
+            &key,
+            status_path,
+            &json!({"request_id":Uuid::new_v4().simple().to_string()}),
+        )?
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+        ensure!(other["status"] == "expired" && other.get("approval_url").is_none());
+
         for approval in [None, Some(false)] {
             ensure!(
                 status(signed_enrollment(&origin, &key, approval)?).await?
@@ -316,6 +355,35 @@ wake() { printf '%s\n' "$2"; exit 0; }
             "unapproved device can authenticate"
         );
 
+        let mut waiter = tokio::process::Command::new(dir.path().join(CLIENT))
+            .env_remove("MUSELINK_TEST_ADMIN")
+            .env("MUSELINK_LANG", "zh-CN")
+            .env("HOME", dir.path())
+            .arg("activation")
+            .arg(dir.path().join(CONFIG))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        // A second observer verifies the actual push separately from the
+        // command's HTTPS fallback. Neither hint contains enrollment data.
+        let path = "/v1/enroll/watch";
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+        let proof = key.http_proof(&origin, path, now, &Uuid::new_v4().to_string());
+        let mut request = format!("ws://127.0.0.1:{port}{path}").into_client_request()?;
+        let mut auth = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!(
+            "MuseLink {proof}"
+        ))?;
+        auth.set_sensitive(true);
+        request.headers_mut().insert("Authorization", auth);
+        let (mut hints, _) = timeout(Duration::from_secs(8), connect_async(request)).await??;
+        let changed = json!({"type":"changed"});
+        ensure!(timeout(Duration::from_secs(5), next_json(&mut hints)).await?? == changed);
+        ensure!(
+            waiter.try_wait()?.is_none(),
+            "waiter exited before owner approval"
+        );
         let approve = || status(submit(&origin, "yes", &confirmation));
         let (a, b) = tokio::try_join!(approve(), approve())?;
         ensure!(
@@ -323,7 +391,29 @@ wake() { printf '%s\n' "$2"; exit 0; }
             "expected exactly one successful approval"
         );
         ensure!(!approve().await?.is_success(), "approval replay succeeded");
-        let active = register_cli(&dir, true).await?;
+        ensure!(timeout(Duration::from_secs(5), next_json(&mut hints)).await?? == changed);
+        hints.close(None).await?;
+        let output = timeout(Duration::from_secs(12), waiter.wait_with_output()).await??;
+        ensure!(
+            output.status.success() && output.stderr.is_empty(),
+            "activation waiter failed"
+        );
+        let active: Value = serde_json::from_slice(&output.stdout)?;
+        // Recovery after a lost hint needs only the device signature and D1 status.
+        let resumed: Value = signed_post(port, &key, status_path, &json!({}))?
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        ensure!(
+            resumed["status"] == "active"
+                && resumed["muse_id"] == active["muse_id"]
+                && resumed["device_id"] == active["device_id"]
+                && resumed.get("approval_url").is_none()
+        );
+        ensure!(register_cli(&dir, true).await? == active);
+
         ensure!(
             active["op"] == "enroll"
                 && active["status"] == "active"
@@ -480,6 +570,7 @@ wake() { printf '%s\n' "$2"; exit 0; }
         for request in [
             signed_with(port, &key, &json!({"op":"groups"}))?,
             signed_enrollment(&origin, &key, Some(true))?,
+            signed_post(port, &key, status_path, &json!({}))?,
         ] {
             ensure!(
                 status(request).await? == reqwest::StatusCode::FORBIDDEN,

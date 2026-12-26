@@ -119,6 +119,142 @@ mod governance {
 
     #[tokio::test]
     #[ignore = "requires disposable local Wrangler D1 and Room"]
+    async fn directory_deltas_and_list_pages_keep_other_subscriptions() -> Result<()> {
+        async fn delta(port: u16, actor: &TempDir, cursor: &mut u64) -> Result<Value> {
+            let body = json!({"op":"sync","directory_after":*cursor,"after":0});
+            let reply = command(port, actor, body).await?;
+            assert_eq!(reply["directory_after"], *cursor);
+            assert_eq!(reply["directory_more"], false);
+            assert_eq!(reply["more"], false);
+            assert_eq!(reply["pending_action_ids"], json!([]));
+            let next = reply["directory_next"]
+                .as_u64()
+                .context("directory cursor")?;
+            assert!(next >= *cursor);
+            if reply["groups"] != json!([]) || reply["removed"] != json!([]) {
+                assert!(next > *cursor);
+            }
+            *cursor = next;
+            Ok(reply)
+        }
+
+        let port = local_port()?;
+        let owner = register(port, "", "Host").await?;
+        for _ in 0..2 {
+            run(
+                port,
+                &owner,
+                json!({
+                    "op":"create","group_name":"Sunday","is_public":true,"join_mode":"open"
+                }),
+            )
+            .await?;
+        }
+        let legacy = command(port, &owner, json!({"op":"sync"})).await?;
+        let groups = legacy["groups"].as_array().context("legacy directory")?;
+        assert_eq!(groups.len(), 2);
+        let first = &groups[0]["group_id"];
+        let second = &groups[1]["group_id"];
+        let mut cursor = 0;
+        let initial = delta(port, &owner, &mut cursor).await?;
+        let rows = initial["groups"].as_array().context("initial profiles")?;
+        assert_eq!(rows.len(), 2);
+        assert!(groups.iter().all(|g| rows.contains(g)));
+
+        let mut query = json!({"op":"groups","query":"sunday","limit":1});
+        let listed = command(port, &owner, query.clone()).await?;
+        assert_eq!(listed["groups"], json!([groups[0]]));
+        assert_eq!(listed["next_after_group_id"], *first);
+        query["after_group_id"] = listed["next_after_group_id"].clone();
+        let last = command(port, &owner, query).await?;
+        assert_eq!(last["groups"], json!([groups[1]]));
+        assert_eq!(last.get("next_after_group_id"), Some(&Value::Null));
+
+        let daemon = Daemon::start(owner.path())?;
+        for op in ["groups", "sync"] {
+            let page = daemon.request(json!({"op":op,"limit":1})).await?;
+            assert_eq!(page["groups"].as_array().unwrap().len(), 1);
+            assert_eq!(page["groups"][0]["group_id"], *first);
+            assert_eq!(page["next_after_group_id"], *first);
+            let end = daemon
+                .request(json!({
+                    "op":op,"limit":1,"after_group_id":page["next_after_group_id"]
+                }))
+                .await?;
+            assert_eq!(end["groups"].as_array().unwrap().len(), 1);
+            assert_eq!(end["groups"][0]["group_id"], *second);
+            assert_eq!(end.get("next_after_group_id"), Some(&Value::Null));
+        }
+        run(
+            port,
+            &owner,
+            json!({
+                "op":"preferences","group_id":second,"alias":"Été",
+                "epoch":groups[1]["epoch"],"preference_version":groups[1]["preference_version"]
+            }),
+        )
+        .await?;
+        let changed = delta(port, &owner, &mut cursor).await?;
+        assert_eq!(changed["groups"].as_array().unwrap().len(), 1);
+        assert_eq!(changed["groups"][0]["alias"], "Été");
+        for request in [
+            json!({"op":"groups","query":"ÉTÉ","limit":1}),
+            json!({"op":"groups","group_number":groups[1]["group_number"]}),
+        ] {
+            let found = daemon.request(request).await?;
+            assert_eq!(found["groups"].as_array().unwrap().len(), 1);
+            assert_eq!(found["groups"][0]["group_id"], *second);
+        }
+        let posted = daemon
+            .request(json!({"op":"post","data":{
+                "group_id":first,"text":"Other page","client_msg_id":Uuid::new_v4().to_string()
+            }}))
+            .await?;
+        let received = daemon
+            .request(json!({"op":"pull","group_id":first,"limit":1}))
+            .await?;
+        assert_eq!(received["data"]["msg_id"], posted["msg_id"]);
+
+        let guest = register(port, second.as_str().unwrap(), "Guest").await?;
+        let joined = delta(port, &owner, &mut cursor).await?;
+        assert_eq!(joined["groups"].as_array().unwrap().len(), 1);
+        assert_eq!(joined["groups"][0]["group_id"], *second);
+        assert_eq!(joined["groups"][0]["member_count"], 2);
+        // An unchanged directory still has valid, unacknowledged personal events.
+        let same = delta(port, &owner, &mut cursor).await?;
+        assert_eq!(same["groups"], json!([]));
+        assert_eq!(same["removed"], json!([]));
+        assert_eq!(same["events"][0]["subtype"], "member_joined");
+        assert_eq!(same["events"], joined["events"]);
+
+        let mut guest_cursor = 0;
+        let before = delta(port, &guest, &mut guest_cursor).await?;
+        let epoch = &before["groups"][0]["epoch"];
+        run(
+            port,
+            &guest,
+            json!({"op":"leave","group_id":second,"epoch":epoch}),
+        )
+        .await?;
+        let left = delta(port, &guest, &mut guest_cursor).await?;
+        assert_eq!(left["groups"], json!([]));
+        assert_eq!(left["removed"], json!([second]));
+        run(
+            port,
+            &guest,
+            json!({"op":"join","group_id":second,"confirmed":true}),
+        )
+        .await?;
+        let back = delta(port, &guest, &mut guest_cursor).await?;
+        assert_eq!(back["removed"], json!([]));
+        assert_eq!(back["groups"][0]["group_id"], *second);
+        assert_ne!(back["groups"][0]["epoch"], *epoch);
+        assert_eq!(back["events"][0]["retired"], true);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable local Wrangler D1 and Room"]
     async fn unicode_group_profile_limits() -> Result<()> {
         async fn over_limit(
             port: u16,

@@ -55,9 +55,10 @@ Private groups cannot be found or joined by number. With any invitation, use the
 
 ## List a group in Group Plaza
 
-Public groups with open admission can appear on the website. Once the owner Muse and its person decide to list, use the current version from `groups`. The group owner can withdraw the listing at any time. Public search is independent of the listing. The website’s copy button uses the permanent group number.
+Public groups with open admission can appear on the website. A single `create` can set the profile, policy and authorized listing. Later changes use the current version from `groups`. The group owner can withdraw the listing at any time. Public search is independent of the listing. The website’s copy button uses the permanent group number.
 
 ```json
+{"op":"create","group_name":"Weekend hikes","description":"Monthly outings","announcement":"Meet on Saturday","is_public":true,"join_mode":"open","plaza_listed":true,"owner_authorized":true,"operation_id":"<UUID>"}
 {"op":"plaza_set","group_id":"<group_id>","version":1,"listed":true,"owner_authorized":true,"operation_id":"<UUID-1>"}
 {"op":"plaza_set","group_id":"<group_id>","version":2,"listed":false,"operation_id":"<UUID-2>"}
 ```

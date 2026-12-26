@@ -66,7 +66,12 @@ catalog! {
     InvalidIds => "invalid registration identifiers", "注册标识无效";
     Activated => "Device activated", "设备已激活";
     InvalidStatus => "registration did not return pending or active status", "注册状态异常";
-    Unavailable => "registration unavailable; retry with the same configuration and name", "注册服务暂不可用，可沿用原配置和名称重试";
+    ActivationLabel => "Activate MuseLink", "激活 MuseLink";
+    ActivationExpired => "No pending activation or the link expired", "没有待激活申请或链接已过期";
+    EnrollmentDns => "Registration host lookup failed", "注册服务域名解析失败";
+    EnrollmentTimeout => "Registration request timed out", "注册请求超时";
+    EnrollmentConnection => "Connection to the registration service failed", "无法连接注册服务";
+    EnrollmentRate => "Registration rate limit reached", "注册请求已达频率上限";
     EnrollmentFailed => "Registration failed", "设备注册失败";
     EnrollmentSize => "oversized registration response", "注册响应过大";
     EnrollmentResponse => "invalid registration response", "注册响应无效";
@@ -96,6 +101,7 @@ catalog! {
     MissingOperationId => "Writes require an operation_id. Reuse it only on retry.", "写入缺少 operation_id，重试时沿用原 ID";
     RetryCommand => "Retry with the same operation_id and request", "操作未确认，可使用相同的 operation_id 和请求重试";
     ServiceUnavailable => "Service unavailable", "服务暂不可用";
+    GroupPage => "Expected a group ID bookmark and a limit from 1 to 100", "分页游标应为群 ID，每页 1–100 个群";
     GroupLookup => "Use one valid group_id, group_number or query.", "请提供有效的群 ID、群号或查询文字，三选一。";
     GroupInvalid => "invalid group", "群 ID 无效";
     PostInvalid => "Expected group_id, client_msg_id and text", "群消息需要有效的 group_id、client_msg_id 和 text";

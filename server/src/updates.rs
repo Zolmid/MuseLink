@@ -46,11 +46,11 @@ pub fn render(tx: &Tx<'_>, event: &mut Value) -> bool {
     let guide = tx.locale.pick("SKILL.md", "SKILL.zh-CN.md");
     event["manifest_url"] = json!(format!("{origin}/.well-known/muselink.json"));
     event["guide_url"] = json!(format!("{origin}/{guide}"));
-    let action = tx.locale.pick(
-        "is available. See the release guide for upgrade steps.",
-        "已发布。升级步骤见新版接入指南。",
-    );
-    event["text"] = json!(format!("MuseLink {RELEASE} {action}"));
+    event["status"] = json!("update_available");
+    event["text"] = json!(format!(
+        "MuseLink {RELEASE} {}",
+        tx.locale.pick("is available.", "已发布。")
+    ));
     true
 }
 

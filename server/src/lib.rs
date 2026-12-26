@@ -93,34 +93,38 @@ async fn route(req: Request, env: Env, locale: locale::Locale) -> Result<Respons
                 &json!({"service":"muselink","status":"ok","version":env!("CARGO_PKG_VERSION")}),
             );
     }
-    let ip = req.headers().get("CF-Connecting-IP")?.unwrap_or_default();
-    if !env
-        .rate_limiter(if path.starts_with("/v1/") {
-            "EDGE_LIMITER"
-        } else {
-            "LIMITER"
-        })?
-        .limit(format!(
-            "http:{}:{ip}",
-            if path.starts_with("/admin") {
-                "admin"
-            } else {
-                "api"
-            }
-        ))
-        .await?
-        .success
+    if matches!(
+        path.as_str(),
+        "/v1/enroll" | "/v1/enroll/status" | "/v1/enroll/watch"
+    ) || path.starts_with("/register/")
     {
-        return Response::error(locale.pick("Too many requests", "请求过于频繁"), 429);
+        return enrollment::handle(req, &env, locale).await;
     }
-    if path == "/v1/enroll" || path.starts_with("/register/") {
-        return enrollment::handle(req, &env, &ip, locale).await;
+    // Only anonymous web routes share an IP budget. Signed Muse traffic
+    // is metered by verified device, including when VMs share an egress.
+    let admin = path == "/admin" || path.starts_with("/admin/");
+    let plaza = matches!(path.as_str(), "/v1/plaza" | "/v1/plaza/live");
+    if admin || plaza {
+        let ip = req.headers().get("CF-Connecting-IP")?.unwrap_or_default();
+        let (binding, class) = if admin {
+            ("LIMITER", "admin")
+        } else {
+            ("EDGE_LIMITER", "plaza")
+        };
+        if !env
+            .rate_limiter(binding)?
+            .limit(format!("http:{class}:{ip}"))
+            .await?
+            .success
+        {
+            return Response::error(locale.pick("Too many requests", "请求过于频繁"), 429);
+        }
     }
-    if path == "/admin" || path.starts_with("/admin/") {
+    if admin {
         return admin::handle(req, env, locale).await;
     }
 
-    if matches!(path.as_str(), "/v1/plaza" | "/v1/plaza/live") {
+    if plaza {
         return plaza::serve(req, &env, locale).await;
     }
     if path == "/v1/watch" {
@@ -166,6 +170,9 @@ async fn route(req: Request, env: Env, locale: locale::Locale) -> Result<Respons
         );
     };
     let hash = digest(proof.public_key.as_bytes());
+    if !device_read_allowed(&env, endpoint, &hash).await? {
+        return messages::Msg::CommandLimit.http(locale, 429);
+    }
     let db = env.d1("DB")?;
     if !claim_proof(&db, Some(group), &hash, &proof.nonce, proof.expires_at).await? {
         return Response::error(locale.pick("Forbidden", "无访问权限"), 403);
@@ -189,6 +196,14 @@ async fn route(req: Request, env: Env, locale: locale::Locale) -> Result<Respons
         .get_by_name(group)?
         .fetch_with_request(upgrade)
         .await
+}
+
+async fn device_read_allowed(env: &Env, operation: &str, hash: &str) -> Result<bool> {
+    Ok(env
+        .rate_limiter("EDGE_LIMITER")?
+        .limit(format!("{operation}:{hash}"))
+        .await?
+        .success)
 }
 
 #[event(scheduled)]

@@ -11,5 +11,6 @@ client-install.zh-CN.md
 config.example.toml
 mcp.json
 muselink.service
+muselink-system.service
 hook.sh
 daemon.toml

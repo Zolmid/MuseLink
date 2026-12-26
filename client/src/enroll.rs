@@ -3,7 +3,7 @@ use crate::daemon::{read_config, read_token};
 use crate::messages::Msg;
 use anyhow::{Context, Result, bail, ensure};
 use muselink_auth::DeviceKey;
-use reqwest::Url;
+use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -14,10 +14,15 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::{
+    sync::{Notify, watch},
+    time::sleep,
+};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const ENDPOINT: &str = "/v1/enroll";
+const STATUS: &str = "/v1/enroll/status";
 
 fn now() -> Result<i64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64)
@@ -227,9 +232,14 @@ fn validate(reply: Value, origin: &str, key: &DeviceKey) -> Result<Value> {
                 Msg::InvalidActivationLink.text()
             );
             Ok(
-                json!({"op":"enroll","status":"pending","message":Msg::Pending.text(),"fingerprint":fingerprint,"approval_url":link,"expires_at":expires}),
+                json!({"op":"enroll","status":"pending","message":Msg::Pending.text(),
+                    "fingerprint":fingerprint,"approval_url":link,"expires_at":expires,
+                    "activation_card":{"label":Msg::ActivationLabel.text(),"url":link,
+                        "fingerprint":fingerprint,"expires_at":expires}}),
             )
         }
+        Some("expired") => Ok(json!({"op":"enroll","status":"expired",
+            "code":"expired","message":Msg::ActivationExpired.text()})),
         Some("active") => {
             for k in ["muse_id", "device_id"] {
                 ensure!(
@@ -272,39 +282,189 @@ pub async fn run(path: &str, owner_approved: bool) -> Result<()> {
     }
     let request = authorized_body(&profile)?;
     let key = device(&cfg.token_file, &origin, &profile, &request)?;
-    let proof = key.post_proof(
-        &origin,
-        ENDPOINT,
-        now()?,
-        &Uuid::new_v4().to_string(),
-        &request,
-    );
-    let response = crate::http::client(Duration::from_secs(20))
-        .build()?
-        .post(format!("{origin}{ENDPOINT}"))
+    let reply = exchange(&client()?, &origin, &key, ENDPOINT, request).await?;
+    println!("{reply}");
+    Ok(())
+}
+
+fn failure(code: &str, message: Msg) -> anyhow::Error {
+    anyhow::Error::msg(json!({"op":"error","code":code,"message":message.text()}))
+}
+
+fn transport_error(error: &reqwest::Error) -> anyhow::Error {
+    let code = crate::http::transport_code(error);
+    let message = match code {
+        "dns" => Msg::EnrollmentDns,
+        "timeout" => Msg::EnrollmentTimeout,
+        _ => Msg::EnrollmentConnection,
+    };
+    failure(code, message)
+}
+
+fn client() -> Result<Client> {
+    crate::http::client(Duration::from_secs(20))
+        .build()
+        .map_err(|error| transport_error(&error))
+}
+
+async fn exchange(
+    http: &Client,
+    origin: &str,
+    key: &DeviceKey,
+    endpoint: &str,
+    body: Vec<u8>,
+) -> Result<Value> {
+    let proof = key.post_proof(origin, endpoint, now()?, &Uuid::new_v4().to_string(), &body);
+    let response = http
+        .post(format!("{origin}{endpoint}"))
         .header("Accept-Language", crate::language::tag())
         .header("Authorization", format!("MuseLink {proof}"))
         .header("Content-Type", "application/json")
-        .body(request)
+        .body(body)
         .send()
         .await
-        .map_err(|_| anyhow::anyhow!(Msg::Unavailable.text()))?;
-    ensure!(
-        response.status() == reqwest::StatusCode::OK,
-        "{} (HTTP {})",
-        Msg::EnrollmentFailed.text(),
-        response.status().as_u16()
-    );
-    let bytes = crate::http::read_body(response, 8192, Msg::EnrollmentSize).await?;
-    let reply = serde_json::from_slice(&bytes)
-        .map_err(|_| anyhow::anyhow!(Msg::EnrollmentResponse.text()))?;
-    println!("{}", validate(reply, &origin, &key)?);
-    Ok(())
+        .map_err(|error| transport_error(&error))?;
+    let status = response.status().as_u16();
+    if status != 200 {
+        let (code, message) = if status == 429 {
+            ("rate_limited", Msg::EnrollmentRate)
+        } else {
+            ("http", Msg::EnrollmentFailed)
+        };
+        let mut error =
+            json!({"op":"error","code":code,"message":message.text(),"http_status":status});
+        if let Some(seconds) = crate::http::retry_after(response.headers()) {
+            error["retry_after"] = json!(seconds);
+        }
+        return Err(anyhow::Error::msg(error));
+    }
+    let bytes = crate::http::read_body(response, 8192, Msg::EnrollmentSize)
+        .await
+        .map_err(|error| match error.downcast_ref::<reqwest::Error>() {
+            Some(cause) => transport_error(cause),
+            None => failure("invalid_response", Msg::EnrollmentSize),
+        })?;
+    let invalid = || failure("invalid_response", Msg::EnrollmentResponse);
+    let data = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    let checked = validate(data, origin, key).map_err(|_| invalid())?;
+    if checked["status"] == "expired" {
+        return Err(anyhow::Error::msg(checked));
+    }
+    Ok(checked)
+}
+
+fn retry_delay(error: &anyhow::Error, backoff: u64) -> Option<u64> {
+    let detail = error.downcast_ref::<Value>()?;
+    let retryable = match detail["code"].as_str()? {
+        "dns" | "timeout" | "connection" | "rate_limited" => true,
+        "http" => matches!(detail["http_status"].as_u64()?, 408 | 500..=599),
+        _ => false,
+    };
+    retryable.then(|| {
+        detail["retry_after"]
+            .as_u64()
+            .unwrap_or_default()
+            .max(backoff)
+    })
+}
+
+// Read only the enrolled key. No profile, proposal or owner activation is
+// created by this command. A hint causes a signed status check, never success.
+pub async fn activation(path: &str) -> Result<()> {
+    let cfg = read_config(path)?;
+    let origin = origin(&cfg.server)?;
+    ensure!(cfg.token_file.is_absolute(), Msg::TokenAbsolute.text());
+    let record = binding(&binding_path(&cfg.token_file))?
+        .filter(|record| !record.provisioning)
+        .context(Msg::KeyUnavailable.text())?;
+    let token = Zeroizing::new(read_token(&cfg.token_file).context(Msg::KeyUnavailable.text())?);
+    let key = verify_bound_key(&record, &origin, &token)?;
+    drop(token);
+    let http = client()?;
+    let pending = exchange(&http, &origin, &key, STATUS, b"{}".to_vec()).await?;
+    if pending["status"] == "active" {
+        println!("{pending}");
+        return Ok(());
+    }
+    let id = pending["approval_url"]
+        .as_str()
+        .and_then(|url| url.rsplit('/').next())
+        .context(Msg::MissingActivationLink.text())?;
+    let request = serde_json::to_vec(&json!({"request_id":id}))?;
+    let expires = pending["expires_at"]
+        .as_i64()
+        .context(Msg::MissingExpiry.text())?;
+    let (health, online) = watch::channel(false);
+    let refresh = Notify::new();
+    let watch = crate::remote::enrollment_watch(&cfg.server, &key, &health, &refresh);
+    let wait = async {
+        let mut retry = None;
+        let mut backoff = 6;
+        loop {
+            let remaining = (expires - now()?).max(0) as u64;
+            let interval = if *online.borrow() { 30 } else { 6 };
+            tokio::select! {
+                _ = sleep(Duration::from_secs(remaining.min(retry.unwrap_or(interval)))) => {},
+                _ = refresh.notified(), if retry.is_none() => {},
+            }
+            // One final read at expiry handles an approval just before the deadline.
+            match exchange(&http, &origin, &key, STATUS, request.clone()).await {
+                Ok(state) if state["status"] == "active" => {
+                    println!("{state}");
+                    return Ok(());
+                }
+                Ok(state) => {
+                    ensure!(
+                        state["approval_url"] == pending["approval_url"]
+                            && state["expires_at"] == pending["expires_at"],
+                        failure("invalid_response", Msg::EnrollmentResponse)
+                    );
+                    retry = None;
+                    backoff = 6;
+                }
+                Err(error) => {
+                    retry = retry_delay(&error, backoff);
+                    if retry.is_none() || now()? >= expires {
+                        return Err(error);
+                    }
+                    backoff = (backoff * 2).min(60);
+                }
+            }
+        }
+    };
+    tokio::select! {
+        result = watch => result,
+        result = wait => result,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn resolver_failure_reports_dns_without_the_address_or_internal_reason() -> Result<()> {
+        struct OfflineResolver;
+        impl reqwest::dns::Resolve for OfflineResolver {
+            fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                Box::pin(async { Err(io::Error::other("private resolver details").into()) })
+            }
+        }
+        let http = crate::http::client(Duration::from_secs(2))
+            .dns_resolver(std::sync::Arc::new(OfflineResolver))
+            .build()?;
+        let err = http
+            .get("https://example.invalid/secret")
+            .send()
+            .await
+            .unwrap_err();
+        let report = transport_error(&err);
+        assert_eq!(
+            report.downcast_ref::<Value>(),
+            Some(&json!({"op":"error","code":"dns","message":Msg::EnrollmentDns.text()}))
+        );
+        Ok(())
+    }
 
     #[test]
     fn parallel_registration_selects_one_durable_identity() -> Result<()> {

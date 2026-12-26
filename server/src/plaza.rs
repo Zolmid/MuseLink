@@ -67,13 +67,15 @@ async fn refresh(env: &Env) -> Result<()> {
     Ok(())
 }
 
+pub(crate) async fn signal(env: &Env) {
+    if refresh(env).await.is_err() {
+        console_error!("Plaza refresh deferred to the next snapshot");
+    }
+}
+
 pub fn changed(state: &State, env: &Env) {
     let env = env.clone();
-    state.wait_until(async move {
-        if refresh(&env).await.is_err() {
-            console_error!("Plaza refresh deferred to the next snapshot");
-        }
-    });
+    state.wait_until(async move { signal(&env).await });
 }
 
 // Only committed posts count. Track the latest minute for this membership,
@@ -119,8 +121,8 @@ pub fn posted(state: &State, env: &Env, group: &str, member: &Device) {
                 true
             }
         };
-        if notify && changed && refresh(&env).await.is_err() {
-            console_error!("Plaza refresh deferred to the next snapshot");
+        if notify && changed {
+            signal(&env).await;
         }
     });
 }

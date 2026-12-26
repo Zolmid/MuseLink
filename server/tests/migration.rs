@@ -11,7 +11,7 @@ use rusqlite::{Connection, Result, params};
 use std::{fs, path::PathBuf};
 use uuid::Uuid;
 
-const MIGRATIONS: [(&str, &str); 14] = [
+const MIGRATIONS: [(&str, &str); 15] = [
     (
         "0001_directory.sql",
         include_str!("../migrations/0001_directory.sql"),
@@ -67,6 +67,10 @@ const MIGRATIONS: [(&str, &str); 14] = [
     (
         "0014_join_questions.sql",
         include_str!("../migrations/0014_join_questions.sql"),
+    ),
+    (
+        "0015_directory_sync.sql",
+        include_str!("../migrations/0015_directory_sync.sql"),
     ),
 ];
 const OWNER: &str = include_str!("../rollback/confirm-legacy-owner.sql");
@@ -1622,5 +1626,119 @@ fn questions_0014_auto_requires_current_grade_and_rechecks_eligibility() -> Resu
         tx.rollback()?;
     }
     accept()?;
+    Ok(())
+}
+
+#[test]
+fn directory_0015_changes_are_atomic_private_and_coalesced() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    legacy(&db)?;
+    apply(&db, 3, 15)?;
+    let revision = |muse: &str| {
+        db.query_row(
+            "SELECT revision FROM directory_clocks WHERE muse_id=?",
+            [muse],
+            |row| row.get::<_, i64>(0),
+        )
+    };
+    assert_eq!((revision("ma")?, revision("mb")?), (1, 1));
+    db.execute_batch(
+        "UPDATE memberships SET last_post_minute=10,warned_cycle='done';
+        UPDATE small_group_windows SET warned_at=unixepoch()",
+    )?;
+    assert_eq!((revision("ma")?, revision("mb")?), (1, 1));
+    db.execute_batch("UPDATE memberships SET alias='personal',notify='mute' WHERE muse_id='ma'")?;
+    assert_eq!((revision("ma")?, revision("mb")?), (2, 1));
+    db.execute_batch("BEGIN; DELETE FROM memberships WHERE muse_id='ma'; ROLLBACK;")?;
+    assert_eq!((revision("ma")?, revision("mb")?), (2, 1));
+    db.execute_batch(
+        "INSERT INTO memberships(group_id,muse_id) VALUES('g','mc');
+        UPDATE chat_groups SET owner_muse_id='mb',description='new';
+        DELETE FROM memberships WHERE muse_id='ma'",
+    )?;
+    assert_eq!(
+        (revision("ma")?, revision("mb")?, revision("mc")?),
+        (5, 4, 3)
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM directory_changes WHERE gone=1 AND muse_id='ma'"
+        )?,
+        1
+    );
+    db.execute_batch("INSERT INTO memberships(group_id,muse_id,epoch) VALUES('g','ma','next')")?;
+    assert_eq!(
+        scalar(&db, "SELECT count(*) FROM directory_changes WHERE gone=0")?,
+        3
+    );
+    assert_eq!(revision("ma")?, 6);
+    db.execute_batch(
+        "UPDATE chat_groups SET dissolved_at=unixepoch(),version=version+1;
+        DELETE FROM memberships",
+    )?;
+    assert_eq!(
+        (revision("ma")?, revision("mb")?, revision("mc")?),
+        (7, 6, 5)
+    );
+    assert_eq!(
+        scalar(&db, "SELECT count(*) FROM directory_changes WHERE gone=1")?,
+        3
+    );
+    assert_eq!(
+        scalar(&db, "SELECT count(*) FROM pragma_foreign_key_check")?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn directory_0015_prunes_only_old_removals_and_uses_an_ordered_seek() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    legacy(&db)?;
+    apply(&db, 3, 15)?;
+    db.execute_batch(
+        "WITH RECURSIVE ids(n) AS (
+        SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<2100)
+        INSERT INTO directory_dirty SELECT 'ma','old_'||n,1 FROM ids",
+    )?;
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM directory_changes WHERE muse_id='ma' AND gone=1"
+        )?,
+        2048
+    );
+    assert_eq!(
+        scalar(&db, "SELECT floor FROM directory_clocks WHERE muse_id='ma'")?,
+        53
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM directory_changes WHERE group_id='g' AND gone=0"
+        )?,
+        2
+    );
+    assert_eq!(
+        scalar(&db, "SELECT floor FROM directory_clocks WHERE muse_id='mb'")?,
+        0
+    );
+    let plan = db
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT group_id,revision FROM directory_changes
+        WHERE muse_id='ma' AND revision>53 ORDER BY revision LIMIT 129",
+        )?
+        .query_map([], |row| row.get::<_, String>(3))?
+        .collect::<Result<Vec<_>>>()?;
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("muse_id=? AND revision>?")),
+        "{plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+        "{plan:?}"
+    );
     Ok(())
 }

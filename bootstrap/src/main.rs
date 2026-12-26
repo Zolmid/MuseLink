@@ -101,12 +101,7 @@ fn main() -> Result<()> {
         ),
     };
     let key = public_key(pin)?;
-    let home = if mode == Mode::Demo && native_target().is_none() {
-        "/home/muse".to_owned()
-    } else {
-        env::var("HOME").context("HOME is required for configuration preview")?
-    };
-    let report = preview(mode, origin, &source, &key, now, target, &home)?;
+    let report = preview(mode, origin, &source, &key, now, target)?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }

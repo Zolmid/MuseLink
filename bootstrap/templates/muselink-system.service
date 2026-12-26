@@ -1,0 +1,16 @@
+[Unit]
+Description=MuseLink daemon for %i
+After=network.target
+
+[Service]
+Type=simple
+User=%i
+WorkingDirectory=~
+ExecStart=/usr/bin/env ./.local/bin/muselink daemon ./.config/muselink/config.toml
+UMask=0077
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

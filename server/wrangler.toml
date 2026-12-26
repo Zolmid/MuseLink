@@ -40,7 +40,7 @@ html_handling = "auto-trailing-slash"
 not_found_handling = "none"
 run_worker_first = ["/", "/admin", "/admin/*", "/v1/*", "/groups/*", "/join", "/plaza", "/install", "/guide", "/health", "/register", "/register/*"]
 
-# Guard unverified traffic at the edge, then apply a separate device budget.
+# Separate budgets for public plaza visits and signed device reads.
 [[ratelimits]]
 name = "EDGE_LIMITER"
 namespace_id = "271906"

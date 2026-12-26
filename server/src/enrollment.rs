@@ -74,8 +74,9 @@ fn activation_form(
     )
 }
 
-pub async fn handle(req: Request, env: &Env, ip: &str, locale: Locale) -> Result<Response> {
-    let api = req.path() == "/v1/enroll";
+pub async fn handle(req: Request, env: &Env, locale: Locale) -> Result<Response> {
+    let path = req.path();
+    let api = path.starts_with("/v1/");
     let error = |code, en, zh| {
         let message = locale.pick(en, zh);
         if api {
@@ -95,34 +96,32 @@ pub async fn handle(req: Request, env: &Env, ip: &str, locale: Locale) -> Result
     let public = env.var("PUBLIC_ORIGIN").ok().map(|v| v.to_string());
     if !valid_query(api, url.query())
         || !(local && public.is_none()
-            || url.scheme() == "https"
-                && public.as_deref() == Some(&origin)
-                && env.secret("ENROLL_SALT").is_ok()
-                && !ip.is_empty())
+            || url.scheme() == "https" && public.as_deref() == Some(&origin))
     {
         return error(404, "Registration unavailable", "注册暂不可用");
     }
-    let bucket = if api {
-        "start"
-    } else if req.method() == Method::Post {
-        "approve"
-    } else {
-        "review"
-    };
-    if !env
-        .rate_limiter("ENROLL_LIMITER")?
-        .limit(format!("enroll:{bucket}:{ip}"))
-        .await?
-        .success
-    {
-        return error(429, "Try again later", "请稍后重试");
+    if matches!(path.as_str(), "/v1/enroll/status" | "/v1/enroll/watch") {
+        let response = observe(req, env, &origin, locale).await?;
+        return if response.status_code() == 101 {
+            Ok(response)
+        } else {
+            api_response(locale, response)
+        };
     }
     let db = env.d1("DB")?;
     if api {
-        api_response(locale, propose(req, &db, &origin, locale).await?)
+        api_response(locale, propose(req, env, &db, &origin, locale).await?)
     } else {
-        review(req, env, &db, &url, local, ip, locale).await
+        review(req, env, &db, &url, locale).await
     }
+}
+
+async fn allowed(env: &Env, operation: &str, identity: &str) -> Result<bool> {
+    Ok(env
+        .rate_limiter("ENROLL_LIMITER")?
+        .limit(format!("enroll:{operation}:{identity}"))
+        .await?
+        .success)
 }
 
 fn api_response(locale: Locale, mut out: Response) -> Result<Response> {
@@ -153,8 +152,105 @@ const STATE: &str = "
     LEFT JOIN enrollments e ON e.key_hash=k.key_hash AND e.person_name=?2
         AND e.muse_name=?3 AND e.expires_at>unixepoch()";
 
+// Enrollment proofs cannot authorize group traffic, even after activation.
+async fn claim(db: &D1Database, hash: &str, nonce: String, expires: i64) -> Result<bool> {
+    let results = db.batch(vec![
+        db.prepare("INSERT OR IGNORE INTO enrollment_proofs(key_hash,nonce,expires_at)
+            SELECT ?1,?2,CAST(?3 AS INTEGER) WHERE unixepoch()<=CAST(?3 AS INTEGER)")
+            .bind(&[hash.into(),nonce.into(),expires.to_string().into()])?,
+        db.prepare("DELETE FROM enrollment_proofs WHERE rowid IN (SELECT rowid FROM enrollment_proofs WHERE expires_at<unixepoch() LIMIT 32)"),
+        db.prepare("DELETE FROM enrollments WHERE rowid IN (SELECT rowid FROM enrollments WHERE expires_at<=unixepoch() LIMIT 32)")
+    ]).await?;
+    Ok(results[0].meta()?.and_then(|m| m.changes) == Some(1))
+}
+
+// A status query never creates or renews an enrollment. A request ID binds a
+// waiter to its original pending link if an expired proposal was replaced.
+const OBSERVE: &str = "
+    SELECT d.device_id,d.muse_id,d.revoked_at,e.request_id,e.expires_at
+    FROM (SELECT ?1 AS key_hash) k
+    LEFT JOIN devices d ON d.token_hash=k.key_hash
+    LEFT JOIN enrollments e ON e.key_hash=k.key_hash
+        AND (?2='' OR e.request_id=?2) AND e.expires_at>unixepoch()";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatusQuery {
+    #[serde(default)]
+    request_id: String,
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+async fn observe(mut req: Request, env: &Env, origin: &str, locale: Locale) -> Result<Response> {
+    let path = req.path();
+    let socket = path == "/v1/enroll/watch";
+    let auth = req.headers().get("Authorization")?.unwrap_or_default();
+    let value = auth.strip_prefix("MuseLink ").unwrap_or_default();
+    let (proof, id) = if socket {
+        if req.method() != Method::Get || !crate::websocket_upgrade(&req)? {
+            return Response::error(
+                locale.pick("Expected WebSocket upgrade", "需要 WebSocket 升级请求"),
+                400,
+            );
+        }
+        (
+            muselink_auth::verify_http(value, origin, &path, now()),
+            String::new(),
+        )
+    } else {
+        if req.method() != Method::Post || !crate::bounded(&req, 256)? {
+            return Response::error(locale.pick("Invalid status query", "状态查询无效"), 400);
+        }
+        let body = req.bytes().await?;
+        let Ok(query) = serde_json::from_slice::<StatusQuery>(&body) else {
+            return Response::error(locale.pick("Invalid status query", "状态查询无效"), 400);
+        };
+        if !query.request_id.is_empty() && !valid_id(&query.request_id) {
+            return Response::error(locale.pick("Invalid request ID", "申请标识无效"), 400);
+        }
+        (
+            muselink_auth::verify_post(value, origin, &path, now(), &body),
+            query.request_id,
+        )
+    };
+    let Some(proof) = proof else {
+        return Response::error(locale.pick("Invalid enrollment proof", "注册签名无效"), 401);
+    };
+    let hash = digest(proof.public_key);
+    if !allowed(env, &path, &hash).await? {
+        return Response::error(locale.pick("Too many requests", "请求过于频繁"), 429);
+    }
+    let db = env.d1("DB")?;
+    if !claim(&db, &hash, proof.nonce, proof.expires_at).await? {
+        return Response::error(
+            locale.pick("Expired or reused proof", "签名已过期或已使用"),
+            403,
+        );
+    }
+    let row = one(&db, OBSERVE, &[&hash, &id])
+        .await?
+        .ok_or_else(|| Error::RustError("Missing enrollment state".into()))?;
+    if socket {
+        if !row["request_id"].is_string() || !row["device_id"].is_null() {
+            return Response::error(
+                locale.pick("No pending enrollment", "没有待激活的设备"),
+                409,
+            );
+        }
+        return crate::watch::open(env, locale, &format!("enroll:{hash}")).await;
+    }
+    describe(&row, &hash, origin, locale, true)
+}
+
 async fn propose(
     mut req: Request,
+    env: &Env,
     db: &D1Database,
     origin: &str,
     locale: Locale,
@@ -180,13 +276,10 @@ async fn propose(
         return Response::error(locale.pick("Invalid registration", "注册信息无效"), 400);
     }
     let hash = digest(proof.public_key);
-    let results=db.batch(vec![
-        db.prepare("INSERT OR IGNORE INTO enrollment_proofs(key_hash,nonce,expires_at) SELECT ?1,?2,CAST(?3 AS INTEGER) WHERE unixepoch()<=CAST(?3 AS INTEGER)")
-            .bind(&[hash.as_str().into(),proof.nonce.into(),proof.expires_at.to_string().into()])?,
-        db.prepare("DELETE FROM enrollment_proofs WHERE rowid IN (SELECT rowid FROM enrollment_proofs WHERE expires_at<unixepoch() LIMIT 32)"),
-        db.prepare("DELETE FROM enrollments WHERE rowid IN (SELECT rowid FROM enrollments WHERE expires_at<=unixepoch() LIMIT 32)")
-    ]).await?;
-    if results[0].meta()?.and_then(|m| m.changes) != Some(1) {
+    if !allowed(env, "start", &hash).await? {
+        return Response::error(locale.pick("Too many requests", "请求过于频繁"), 429);
+    }
+    if !claim(db, &hash, proof.nonce, proof.expires_at).await? {
         return Response::error(
             locale.pick("Expired or reused proof", "签名已过期或已使用"),
             403,
@@ -195,7 +288,6 @@ async fn propose(
     // Owner activation consumes a proposal and creates the device atomically.
     // Read both states in the proposal batch so a concurrent activation cannot
     // appear to be a registration under a different name.
-    let fingerprint = &hash[..16];
     let result = db
         .batch(vec![
             db.prepare(PROPOSE).bind(&[
@@ -218,6 +310,17 @@ async fn propose(
         .results::<serde_json::Value>()?
         .pop()
         .ok_or_else(|| Error::RustError("Missing enrollment state".into()))?;
+    describe(&row, &hash, origin, locale, false)
+}
+
+fn describe(
+    row: &serde_json::Value,
+    hash: &str,
+    origin: &str,
+    locale: Locale,
+    status_only: bool,
+) -> Result<Response> {
+    let fingerprint = &hash[..16];
     if !row["revoked_at"].is_null() {
         return Response::error(locale.pick("Device revoked", "设备已撤销"), 403);
     }
@@ -228,17 +331,22 @@ async fn propose(
         );
     }
     if !row["request_id"].is_string() {
+        if status_only {
+            return Response::from_json(
+                &json!({"op":"enroll","status":"expired","fingerprint":fingerprint}),
+            );
+        }
         return Response::error(
             locale.pick(
-                "Retry with the original registration details",
-                "请用原注册信息重试",
+                "Registration details differ from the original request",
+                "注册信息与原申请不符",
             ),
             409,
         );
     }
     Response::from_json(
         &json!({"op":"enroll","status":"pending","fingerprint":fingerprint,
-        "approval_url":format!("{origin}/register/{}",field(&row,"request_id")),"expires_at":row["expires_at"]}),
+        "approval_url":format!("{origin}/register/{}",field(row,"request_id")),"expires_at":row["expires_at"]}),
     )
 }
 
@@ -247,25 +355,28 @@ async fn review(
     env: &Env,
     db: &D1Database,
     url: &Url,
-    local: bool,
-    ip: &str,
     locale: Locale,
 ) -> Result<Response> {
     let submitted = req.method() == Method::Post;
     let error = |code, en, zh| portal::error(locale, submitted, code, en, zh);
     let rid = url.path().strip_prefix("/register/").unwrap_or_default();
-    if rid.len() != 32
-        || !rid
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if !valid_id(rid) {
         return error(404, "Unknown request", "未找到注册申请");
+    }
+    if !allowed(
+        env,
+        if submitted { "approve" } else { "review" },
+        &digest(rid),
+    )
+    .await?
+    {
+        return error(429, "Too many requests", "请求过于频繁");
     }
     let Some(row)=one(db,"SELECT person_name,muse_name,key_hash,confirmation FROM enrollments WHERE request_id=? AND expires_at>unixepoch()",&[rid]).await? else {
         return portal::status(
             locale, 410,
             locale.pick("Link no longer active", "此链接已失效"),
-            locale.pick("Your Muse can check whether the device is active or needs a new link.", "让 Muse 查询设备状态，尚未激活时可获取新链接。"),
+            locale.pick("This request was approved or has expired.", "申请已通过或已过期。"),
         )
     };
     let key = field(&row, "key_hash");
@@ -296,24 +407,11 @@ async fn review(
     {
         return error(403, "Device confirmation required", "需要确认设备");
     }
-    // Quota is consumed only on successful activation. All four inserts and
-    // consumption of the one-time proposal commit together or roll back.
-    let salt = if local {
-        "local-only".to_string()
-    } else {
-        env.secret("ENROLL_SALT")?.to_string()
-    };
-    let hour = now() / 3600;
-    // Multiple isolated test clients share a single loopback address.
-    let network = if local { key } else { ip };
-    let bucket = digest(format!("{salt}:{hour}:{network}"));
+    // The identity and device commit together with consumption of this link.
     let person = id("p");
     let muse = id("mu");
     let device = id("dev");
     let batch=vec![
-        db.prepare("DELETE FROM enrollment_quota WHERE rowid IN (SELECT rowid FROM enrollment_quota WHERE expires_at<=unixepoch() LIMIT 32)"),
-        db.prepare("INSERT INTO enrollment_quota(bucket,accepted,expires_at) VALUES(?,1,?) ON CONFLICT(bucket) DO UPDATE SET accepted=accepted+1")
-            .bind(&[bucket.as_str().into(),((hour+1)*3600).to_string().into()])?,
         db.prepare("INSERT INTO people(person_id,person_name)
             VALUES(?1,(SELECT person_name FROM enrollments WHERE request_id=?2 AND confirmation=?3 AND key_hash=?4 AND expires_at>unixepoch()))")
             .bind(&[person.as_str().into(),rid.into(),token.into(),key.into()])?,
@@ -324,26 +422,6 @@ async fn review(
         db.prepare("DELETE FROM enrollments WHERE request_id=? AND confirmation=?").bind(&[rid.into(),token.into()])?,
     ];
     if db.batch(batch).await.is_err() {
-        if one(
-            db,
-            "SELECT 1 AS full FROM enrollment_quota WHERE bucket=? AND accepted>=10",
-            &[&bucket],
-        )
-        .await?
-        .is_some()
-        {
-            return Ok(portal::result(
-                locale,
-                "Hourly limit reached",
-                "注册次数已达上限",
-                &portal::translated(
-                    locale,
-                    "Registration reopens at the start of the next hour.",
-                    "下一个整点恢复注册。",
-                ),
-            )?
-            .with_status(429));
-        }
         if one(
             db,
             "SELECT 1 AS valid FROM enrollments WHERE request_id=? AND expires_at>unixepoch()",
@@ -360,15 +438,13 @@ async fn review(
         }
         return error(503, "Please retry later", "请稍后重试");
     }
+    // D1 already committed. An unavailable hint cannot undo approval.
+    let _ = crate::watch::notify(env, vec![format!("enroll:{key}")]).await;
     portal::result(
         locale,
         "Device activated",
         "设备已激活",
-        &portal::translated(
-            locale,
-            "Return to your Muse to finish setup.",
-            "返回 Muse 完成接入。",
-        ),
+        &portal::translated(locale, "Registration complete.", "注册完成。"),
     )
 }
 
@@ -407,11 +483,26 @@ mod tests {
         };
         let first = poll("River")?;
         assert!(first.0.is_some() && first.1.is_none());
+        let observe = |id: &str| {
+            db.query_row(OBSERVE, [hash.as_str(), id], |row| {
+                Ok((
+                    row.get::<_, Option<String>>("request_id")?,
+                    row.get::<_, Option<String>>("device_id")?,
+                    row.get::<_, Option<i64>>("revoked_at")?.is_some(),
+                ))
+            })
+        };
+        let first_id = first.0.as_deref().unwrap();
+        assert_eq!(observe("")?, first);
+        assert_eq!(observe(first_id)?, first);
         assert_eq!(poll("River")?, first);
         assert_eq!(poll("Other")?, (None, None, false));
         db.execute("UPDATE enrollments SET expires_at=unixepoch()-1", [])?;
+        assert_eq!(observe(first_id)?, (None, None, false));
         let next = poll("River")?;
         assert!(next.0.is_some() && next.0 != first.0);
+        assert_eq!(observe(first_id)?, (None, None, false));
+        assert_eq!(observe("")?, next);
         db.execute_batch(
             "INSERT INTO people VALUES('p','—');
              INSERT INTO muses VALUES('m','p','River');
@@ -420,7 +511,9 @@ mod tests {
              DELETE FROM enrollments;",
         )?;
         assert_eq!(poll("River")?, (None, Some("d".into()), false));
+        assert_eq!(observe("")?, (None, Some("d".into()), false));
         db.execute("UPDATE devices SET revoked_at=unixepoch()", [])?;
+        assert_eq!(observe("")?, (None, Some("d".into()), true));
         assert_eq!(poll("River")?, (None, Some("d".into()), true));
         assert_eq!(
             db.query_row("SELECT count(*) FROM enrollments", [], |r| r

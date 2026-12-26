@@ -1,4 +1,5 @@
 mod chat;
+mod directory;
 
 use crate::{
     command::{DEFAULT_REPLY_LIMIT, Op, reply_limit},
@@ -186,7 +187,7 @@ impl Remote {
         tokio::spawn(async move {
             tokio::select! {
                 _ = health.closed() => {},
-                _ = server.watch_directory(&health, &hints) => {},
+                _ = server.watch_hints("/v1/watch", &health, &hints) => {},
             }
         });
         tokio::spawn(async move {
@@ -290,131 +291,6 @@ impl Remote {
         Ok(())
     }
 
-    async fn sync(&self) -> Result<()> {
-        self.sync_directory(false).await.map(drop)
-    }
-
-    async fn sync_directory(&self, for_client: bool) -> Result<Value> {
-        let mut recovery = self.recovery.lock().await;
-        let result = self.sync_page(&mut recovery, for_client).await;
-        if result.is_ok() {
-            recovery.clear();
-        } else {
-            // Membership may have changed during the outage. Stop serving old
-            // rows and subscriptions until a complete directory is available.
-            self.suspend().await;
-        }
-        result
-    }
-
-    async fn sync_page(&self, recovery: &mut RecoveryHeads, for_client: bool) -> Result<Value> {
-        let revision = self.routes.read().await.revision;
-        let after = self.db.personal_cursor().await?;
-        let mut request = json!({
-            "op":"sync",
-            "after":after.unwrap_or(0),
-            "client_version":env!("CARGO_PKG_VERSION")
-        });
-        if !for_client {
-            request["compact"] = json!(true);
-        }
-        let mut result = self.send(&request).await?;
-        ensure!(result["op"] == "sync", "directory unavailable");
-        // Watch hints, reconnects and post-write refreshes only update the
-        // local directory. They do not need a copy of the response or counts.
-        let snapshot: Snapshot = serde_json::from_value(if for_client {
-            result.clone()
-        } else {
-            result.take()
-        })?;
-        ensure!(
-            !snapshot.more || !snapshot.events.is_empty(),
-            "empty event page"
-        );
-        let mut heads = HashMap::new();
-        let mut directory = HashMap::new();
-        for item in &snapshot.groups {
-            let id = &item.group_id;
-            ensure!(
-                valid_group(id) && directory.insert(id.clone(), item.epoch.clone()).is_none(),
-                "invalid or duplicate membership"
-            );
-        }
-        // A retained head is a starting cursor, never proof of access. Always
-        // authenticate a fresh directory, then discard removed/changed epochs.
-        recovery.retain(|id, (epoch, _)| directory.get(id) == Some(epoch));
-        for item in &snapshot.groups {
-            let id = &item.group_id;
-            // With no trusted cursor we start live at the current head. Older
-            // readable content remains explicitly available through history.
-            if after.is_none() && !(item.epoch == "legacy" && self.db.has_legacy_cursor(id).await?)
-            {
-                if let Some((_, seq)) = recovery.get(id)
-                    && *seq >= item.live_after
-                {
-                    heads.insert(id.clone(), *seq);
-                    continue;
-                }
-                let head = self.send(&json!({"op":"head","group_id":id})).await?;
-                ensure!(
-                    head["op"] == "head" && head["group_id"] == *id && head["epoch"] == item.epoch,
-                    "membership changed during recovery"
-                );
-                let seq = head["seq"].as_i64().context("invalid recovery head")?;
-                ensure!(seq >= item.live_after, "invalid recovery cursor");
-                recovery.insert(id.clone(), (item.epoch.clone(), seq));
-                heads.insert(id.clone(), seq);
-            }
-        }
-        let more = snapshot.more;
-        self.install(revision, snapshot, heads, directory).await?;
-        if more {
-            self.refresh.notify_one();
-        }
-        if !for_client {
-            return Ok(Value::Null);
-        }
-        // Only pull/wake may claim personal events. A sync response never
-        // hands out an unclaimed copy or a pairing URL.
-        let public = result.as_object_mut().unwrap();
-        public.remove("events");
-        public.remove("pending_action_ids");
-        result["after"] = json!(self.db.personal_cursor().await?);
-        result["client_version"] = json!(env!("CARGO_PKG_VERSION"));
-        self.db.group_counts(result).await
-    }
-
-    async fn install(
-        &self,
-        revision: u64,
-        snapshot: Snapshot,
-        heads: HashMap<String, i64>,
-        directory: HashMap<String, String>,
-    ) -> Result<()> {
-        let mut routes = self.routes.write().await;
-        // Another command may have observed a revoked device while this
-        // directory or its recovery heads were still in flight.
-        ensure!(revision == routes.revision, "directory invalidated");
-        let changed_windows = self.db.reconcile(snapshot, heads).await?;
-        let active = routes.active.get_or_insert_with(HashMap::new);
-        active.retain(|id, subscription| {
-            directory.get(id) == Some(&subscription.epoch) && !subscription.task.is_finished()
-        });
-        // A deadline can pause a nonempty FIFO without changing membership.
-        // An existing drain then needs a signal when the deadline changes.
-        for group in changed_windows {
-            if let Some(subscription) = active.get(&group) {
-                subscription.mailbox.wake.notify_one();
-            }
-        }
-        for (group, epoch) in directory {
-            active
-                .entry(group.clone())
-                .or_insert_with(|| chat::subscribe(self, group, epoch));
-        }
-        Ok(())
-    }
-
     pub async fn command(&self, op: Op, data: &Value) -> Value {
         let selector = if matches!(op, Op::Groups | Op::Discover) {
             let Some(selector) = Selector::parse(data) else {
@@ -425,20 +301,7 @@ impl Remote {
             None
         };
         if matches!(op, Op::Sync | Op::Groups) {
-            // Reconcile every membership before filtering the response. A
-            // lookup must never unsubscribe a group or discard its queue.
-            let Ok(mut result) = self.sync_directory(true).await else {
-                return error("offline", Msg::SyncFailed.text());
-            };
-            if let Some(selector) = selector {
-                let mut items = result["groups"].take();
-                let Some(groups) = items.as_array_mut() else {
-                    return error("offline", Msg::SyncFailed.text());
-                };
-                selector.filter_memberships(groups);
-                return json!({"op":"groups","muse_id":result["muse_id"],"groups":groups,"client_version":result["client_version"],"server_version":result["server_version"]});
-            }
-            return result;
+            return self.list_groups(data).await;
         }
         if op.is_write()
             && !data["operation_id"]
@@ -544,6 +407,18 @@ impl Remote {
     }
 }
 
+pub(crate) async fn enrollment_watch(
+    address: &str,
+    key: &DeviceKey,
+    health: &watch::Sender<bool>,
+    refresh: &Notify,
+) -> Result<()> {
+    Server::with_key(address, key.clone())?
+        .watch_hints("/v1/enroll/watch", health, refresh)
+        .await;
+    Ok(())
+}
+
 impl Server {
     // Serialize once per attempt. Both routes bind the path, body, origin and
     // fresh nonce to the proof. Reconnecting never reuses an HTTP proof.
@@ -588,6 +463,11 @@ impl Server {
     }
 
     fn new(address: &str, token: &str) -> Result<Self> {
+        let key = DeviceKey::from_hex(token).context(Msg::InvalidDeviceKey.text())?;
+        Self::with_key(address, key)
+    }
+
+    fn with_key(address: &str, key: DeviceKey) -> Result<Self> {
         let base = base_url(address)?;
         let mut http_base = base.clone();
         let scheme = if base.scheme() == "wss" {
@@ -598,7 +478,6 @@ impl Server {
         http_base
             .set_scheme(scheme)
             .map_err(|_| anyhow::anyhow!(Msg::ServerUrl.text()))?;
-        let key = DeviceKey::from_hex(token).context(Msg::InvalidDeviceKey.text())?;
         Ok(Self {
             base,
             http_base,
@@ -637,23 +516,30 @@ impl Server {
         Ok(socket)
     }
 
-    async fn watch_directory(&self, health: &watch::Sender<bool>, refresh: &Notify) {
+    async fn watch_hints(&self, path: &str, health: &watch::Sender<bool>, refresh: &Notify) {
         let mut delay = 1;
         loop {
-            let _ = self.watch_session(health, refresh).await;
+            let _ = self.watch_session(path, health, refresh).await;
             if *health.borrow() {
                 health.send_replace(false);
                 refresh.notify_one();
                 delay = 1;
             }
-            eprintln!("directory watch disconnected retry_in={delay}s");
+            if path == "/v1/watch" {
+                eprintln!("directory watch disconnected retry_in={delay}s");
+            }
             sleep(Duration::from_secs(delay)).await;
             delay = (delay * 2).min(60);
         }
     }
 
-    async fn watch_session(&self, health: &watch::Sender<bool>, refresh: &Notify) -> Result<()> {
-        let mut socket = self.connect("/v1/watch", 1024).await?;
+    async fn watch_session(
+        &self,
+        path: &str,
+        health: &watch::Sender<bool>,
+        refresh: &Notify,
+    ) -> Result<()> {
+        let mut socket = self.connect(path, 1024).await?;
         let mut heartbeat = tokio::time::interval(HEARTBEAT);
         heartbeat.tick().await;
         let mut deadline = Instant::now() + IO_TIMEOUT;
@@ -881,7 +767,10 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         };
         let (result, sent) = timeout(Duration::from_secs(5), async {
-            tokio::join!(server.watch_session(&health, &refresh), upstream)
+            tokio::join!(
+                server.watch_session("/v1/watch", &health, &refresh),
+                upstream
+            )
         })
         .await?;
         sent?;
@@ -1038,8 +927,7 @@ mod tests {
                 io.read_exact(&mut bytes).await?;
                 let request: Value = serde_json::from_slice(&bytes)?;
                 if matches!(id, "compact" | "full") {
-                    let mut expected =
-                        json!({"op":"sync","after":0,"client_version":env!("CARGO_PKG_VERSION")});
+                    let mut expected = json!({"op":"sync","after":0,"directory_after":0,"client_version":env!("CARGO_PKG_VERSION")});
                     if id == "compact" {
                         expected["compact"] = json!(true);
                     }

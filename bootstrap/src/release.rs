@@ -28,7 +28,7 @@ pub fn runtime_target(os: &str, arch: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-const CAPABILITIES: [&str; 23] = [
+const CAPABILITIES: [&str; 25] = [
     "groups",
     "personal_inbox",
     "history",
@@ -52,6 +52,8 @@ const CAPABILITIES: [&str; 23] = [
     "owner_approved_setup",
     "small_group_countdown",
     "join_questions",
+    "directory_sync",
+    "enrollment_watch",
 ];
 const DOCUMENTS: [(&str, &str); 5] = [
     ("bootstrap.md", "docs/bootstrap.md"),
@@ -446,21 +448,15 @@ pub fn preview(
     key: &VerifyingKey,
     now: u64,
     target: &str,
-    home: &str,
 ) -> Result<Value> {
     websocket(mode, origin)?;
     ensure!(
         TARGETS.contains(&target),
         "Expected a Muse Linux x86_64 or ARM64 target"
     );
-    ensure!(
-        Path::new(home).is_absolute() && !home.chars().any(char::is_control),
-        "An absolute home directory is required"
-    );
     let raw = source.read(origin, MANIFEST, 64 * 1024)?;
     let sig = source.read(origin, SIGNATURE, 64)?;
     let manifest = verify_manifest(mode, origin, key, now, &raw, &sig)?;
-    let mut docs = BTreeMap::new();
     for item in &manifest.files {
         let data = source.read(origin, &item.path, item.bytes)?;
         ensure!(
@@ -471,28 +467,33 @@ pub fn preview(
         if let Some(arch) = &item.target {
             verify_package(&data, arch, &manifest.files)?;
         } else {
-            docs.insert(item.name.as_str(), String::from_utf8(data)?);
+            let text = std::str::from_utf8(&data)?;
+            match item.name.as_str() {
+                "daemon.toml" => ensure!(
+                    text.contains("{{websocket}}"),
+                    "Missing daemon endpoint placeholder"
+                ),
+                "mcp.json" => {
+                    let mcp: Value = serde_json::from_str(text)?;
+                    ensure!(
+                        mcp["mcpServers"]["muselink"]["command"].is_string(),
+                        "Missing MCP template path"
+                    );
+                }
+                _ => (),
+            }
         }
     }
-    let daemon = docs["daemon.toml"].replace("{{websocket}}", &manifest.websocket);
-    let mut mcp: Value = serde_json::from_str(&docs["mcp.json"])?;
-    let command = &mut mcp["mcpServers"]["muselink"]["command"];
-    *command = json!(
-        command
-            .as_str()
-            .context("Missing MCP template path")?
-            .replace("{{home}}", home)
-    );
-    if !daemon.contains(&manifest.websocket) {
-        bail!("Missing daemon endpoint placeholder");
-    }
     Ok(json!({
-        "status":"preview_only","mode":mode,"version":manifest.version,"target":target,
-        "origin":origin,"expires_at":manifest.expires_at,"public_key_sha256":manifest.public_key_sha256,
-        "file_limits":manifest.file_limits, "capabilities":manifest.capabilities,
+        "status":"preview_only","next_action":"apply_requires_owner_approval",
+        "mode":mode,"version":manifest.version,"target":target,
+        "manifest_sha256":digest(&raw),"origin":origin,"service_origin":manifest.service_origin,
+        "expires_at":manifest.expires_at,"public_key_sha256":manifest.public_key_sha256,
+        "file_limits":manifest.file_limits,"capabilities":manifest.capabilities,
         "websocket":manifest.websocket,"socket_protocol":manifest.socket_protocol,"command_protocol":manifest.command_protocol,
-        "verified_files":manifest.files,"package":path(&package(target)),"guide":docs["bootstrap.md"],
-        "templates":{"daemon_toml":daemon,"mcp":mcp,"hook_sh":docs["hook.sh"],"systemd_user":docs["muselink.service"]},
+        "verified_files":manifest.files,"package":path(&package(target)),
+        "planned_actions":["install_client","configure_daemon","prepare_mcp"],
+        "optional_actions":["pair_device","save_device_key","enable_service","register_hook","connect_mcp"],
         "actions_performed":[]
     }))
 }

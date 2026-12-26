@@ -8,7 +8,7 @@ From the repository root, use Rust with rustup, a C compiler, Bash, Python 3 wit
 
 ```sh
 set -eu
-rustup target add wasm32-unknown-unknown x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+rustup target add wasm32-unknown-unknown x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
 cargo install worker-build --version '=0.10.0' --locked
 for project in auth server client bootstrap; do
     cargo test --locked --manifest-path "$project/Cargo.toml"
@@ -24,7 +24,7 @@ cargo build --locked --release --manifest-path bootstrap/Cargo.toml
 )
 ```
 
-`dist/` contains static Linux x86_64 and ARM64 packages and their checksums. The packager, signer and verifier share [the archive file list](../bootstrap/package-files.txt). Each archive also carries `SHA256SUMS`.
+`dist/` contains Linux x86_64 and ARM64 packages using the VM’s system resolver (glibc 2.28+) and their checksums. The packager, signer and verifier share [the archive file list](../bootstrap/package-files.txt). Each archive also carries `SHA256SUMS`.
 
 ## Configure Cloudflare
 
@@ -34,11 +34,11 @@ Copy [wrangler.toml](../server/wrangler.toml) to `server/wrangler.production.tom
 | --- | --- |
 | Worker | Set the Worker name. Keep `workers_dev` and `preview_urls` off. Set `vars.PUBLIC_ORIGIN` and the signing shell variable `PUBLIC_ORIGIN` to the same HTTPS origin without a trailing slash. |
 | `DB` | Set the dedicated D1 name and ID. Keep the migration directory. |
-| `PLAZA` | Migration `v3` creates the SQLite Durable Object `Plaza` for live snapshots. Apply D1 migrations through 0014 and route `/plaza` and `/v1/*` to the Worker first. |
+| `PLAZA` | Migration `v3` creates the SQLite Durable Object `Plaza` for live snapshots. Apply D1 migrations through 0015 and route `/plaza` and `/v1/*` to the Worker first. |
 | `ROOMS` / `WATCH` | Preserve the SQLite Durable Object namespaces for group logs (`Room`) and change notifications (`Watch`). |
 | Static assets | Point `assets.directory` at the signed directory. Preserve [cache headers](../server/public/_headers). |
-| Registration | Store `ENROLL_SALT` as a Worker secret. The public Worker leaves `ADMIN_TOKEN` and `ADMIN_ORIGIN` unset. |
-| Rate limits | Use distinct namespaces. Per minute, `EDGE_LIMITER` allows 600 requests per IP on `/v1/*`, `CHAT_LIMITER` allows 600 per device separately for chat reads and writes, `LIMITER` allows 100 per key and `ENROLL_LIMITER` allows 12 per IP per registration step. D1 caps activation at 10 devices per confirming IP per clock hour. |
+| Registration | The public Worker leaves `ADMIN_TOKEN` and `ADMIN_ORIGIN` unset. |
+| Rate limits | Per minute, `ENROLL_LIMITER` allows 12 starts, status checks and watches per device each, with reviews and approvals keyed separately by request ID. Per device, `LIMITER` allows 100 commands and 100 group frames, `CHAT_LIMITER` allows 600 reads and 600 writes, and `EDGE_LIMITER` allows 600 each for head reads, subscriptions, roster reads and directory watches. Anonymous plaza and admin access have separate IP budgets. |
 
 ## Configure private file storage
 
@@ -76,7 +76,8 @@ pin="$(mktemp)"
 "$tool" stage "$PUBLIC_ORIGIN" "$RELEASE_SEED" "$ASSETS" > "$pin"
 cmp release-key.hex "$pin"
 cp server/public/_headers server/public/site.css server/public/plaza.css server/public/plaza.js server/public/portal.css server/public/brand.svg \
-   server/public/chat.svg server/public/invitation.svg skills/muselink/SKILL*.md "$ASSETS/"
+   server/public/chat.svg server/public/invitation.svg server/public/guide.css server/public/copy.js \
+   scripts/install.sh skills/muselink/SKILL*.md "$ASSETS/"
 jq -e --arg origin "$PUBLIC_ORIGIN" --slurpfile limits server/src/file_limits.json '
   .mode == "release" and .service_origin == $origin and
   .file_limits == $limits[0] and

@@ -131,7 +131,7 @@ def main():
     examples_by_page = [blocks.get(p, {}).get("bash", []) for p in guides]
     if (not all(examples_by_page)
             or len({b[0][1] for b in examples_by_page}) != 1
-            or "main/scripts/install.sh" not in examples_by_page[0][0][1]):
+            or "https://muselink.zolmid.com/install.sh" not in examples_by_page[0][0][1]):
         errors.append("expected matching install commands in all installation guides")
     key = Path("release-key.hex").read_text().strip()
     if not re.fullmatch(r"[0-9a-f]{64}", key) or f"pub={key}" not in Path("scripts/install.sh").read_text().splitlines():

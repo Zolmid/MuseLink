@@ -1,6 +1,25 @@
 //! Shared wire selectors for the Worker and the daemon's membership snapshot.
 use serde_json::Value;
 
+/// The cloud change feed and the user-facing list have independent cursors.
+pub const DIRECTORY_PAGE_SIZE: usize = 128;
+
+pub struct ListPage<'a> {
+    pub after: &'a str,
+    pub limit: usize,
+}
+
+impl<'a> ListPage<'a> {
+    pub fn parse(body: &'a Value) -> Option<Self> {
+        let after = body.get("after_group_id").map_or(Some(""), Value::as_str)?;
+        let limit = body.get("limit").map_or(Some(50), Value::as_u64)?;
+        ((after.is_empty() || valid_group(after)) && (1..=100).contains(&limit)).then_some(Self {
+            after,
+            limit: limit as usize,
+        })
+    }
+}
+
 pub fn valid_group(id: &str) -> bool {
     (1..=128).contains(&id.len())
         && id
@@ -72,6 +91,27 @@ impl<'a> Selector<'a> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn page_bounds_do_not_coerce_invalid_cursors_or_limits() {
+        let first = ListPage::parse(&Value::Null).unwrap();
+        assert_eq!((first.after, first.limit), ("", 50));
+        for limit in [1, 100] {
+            let request = json!({"after_group_id":"g_a","limit":limit});
+            let page = ListPage::parse(&request).unwrap();
+            assert_eq!((page.after, page.limit), ("g_a", limit));
+        }
+        for bad in [
+            json!({"limit":0}),
+            json!({"limit":101}),
+            json!({"limit":-1}),
+            json!({"limit":"2"}),
+            json!({"after_group_id":null}),
+            json!({"after_group_id":"a/b"}),
+        ] {
+            assert!(ListPage::parse(&bad).is_none());
+        }
+    }
 
     #[test]
     fn exact_lookup_does_not_confuse_names_and_ids() {

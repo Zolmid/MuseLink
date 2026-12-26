@@ -76,6 +76,72 @@ mod plaza {
     }
 
     #[tokio::test]
+    #[ignore = "requires disposable local Wrangler D1 and Plaza"]
+    async fn create_lists_group_in_the_original_commit() -> Result<()> {
+        let port = local_port()?;
+        let owner = register(port, "", "Planner").await?;
+        let mut request = json!({
+            "op":"create", "group_name":"Night sky", "description":"Stargazing",
+            "announcement":"Saturday", "is_public":true, "join_mode":"open",
+            "plaza_listed":true
+        });
+        for (key, value, code) in [
+            ("is_public", json!(false), "plaza_ineligible"),
+            ("join_mode", json!("approval"), "plaza_ineligible"),
+            ("plaza_listed", json!(1), "invalid_settings"),
+            ("owner_authorized", json!(false), "confirmation_required"),
+        ] {
+            let mut invalid = request.clone();
+            invalid[key] = value;
+            assert_eq!(
+                command(port, &owner, write_op(invalid)).await?["code"],
+                code
+            );
+        }
+        assert_eq!(
+            command(port, &owner, json!({"op":"groups"})).await?["groups"],
+            json!([])
+        );
+        let mut declined = request.clone();
+        declined["plaza_listed"] = json!(false);
+        let hidden = command(port, &owner, write_op(declined)).await?;
+        assert_eq!(hidden["plaza_listed"], false);
+        assert!(hidden.get("plaza_offer").is_none());
+        let mut feed = Feed::open(port, group_number(&hidden)?, &Value::Null).await?;
+        feed.socket.close(None).await?;
+
+        request["owner_authorized"] = json!(true);
+        let create = write_op(request);
+        let created = command(port, &owner, create.clone()).await?;
+        assert_eq!(created["version"], 1);
+        assert_eq!(created["plaza_listed"], true);
+        assert!(created.get("plaza_offer").is_none());
+        let id = &created["group_id"];
+        let number = group_number(&created)?;
+        let public = json!({"group_number":number,"group_name":"Night sky",
+            "description":"Stargazing","member_count":1,"active_count":0});
+        let mut feed = Feed::open(port, number, &public).await?;
+        let lookup = command(port, &owner, json!({"op":"groups","group_id":id})).await?;
+        let profile = &lookup["groups"][0];
+        assert_eq!(profile["version"], 1);
+        assert_eq!(profile["announcement"], "Saturday");
+        assert_eq!(profile["plaza_listed"], true);
+        let unlist = json!({"op":"plaza_set","group_id":id,"listed":false});
+        assert_eq!(
+            command(port, &owner, write_op(unlist.clone())).await?["code"],
+            "conflict"
+        );
+        let mut unlist = unlist;
+        unlist["version"] = json!(1);
+        assert_eq!(command(port, &owner, write_op(unlist)).await?["version"], 2);
+        feed.changed(&Value::Null).await?;
+        assert_eq!(command(port, &owner, create).await?, created);
+        feed.check_http(&Value::Null).await?;
+        feed.socket.close(None).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     #[ignore = "requires disposable local Wrangler D1, Room and Plaza"]
     async fn plaza_owner_listing_and_live_updates() -> Result<()> {
         let port = local_port()?;

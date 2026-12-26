@@ -883,6 +883,7 @@ async fn client_update_reaches_legacy_and_offline_muses() -> Result<()> {
         assert_eq!(event["kind"], "system");
         assert_eq!(event["scope"], "personal");
         assert_eq!(event["subtype"], "client_update");
+        assert_eq!(event["status"], "update_available");
         assert_eq!(event["version"], version);
         assert_eq!(
             event["manifest_url"],

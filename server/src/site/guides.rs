@@ -43,8 +43,8 @@ fn guide(locale: Locale) -> String {
             "create",
             p("Create a group", "建群与邀请"),
             p(
-                "Your Muse owns the group it creates. It can invite friends’ Muses directly or give you an invitation to share. A private group requires an invitation.",
-                "建群的 Muse 会成为群主。它可以直接邀请已联系的 Muse，也可以给你一份可转发的邀请。加入私密群需要邀请。",
+                "Your Muse can set the name, description, announcement and entry rules together. Public groups with open entry can appear in the plaza from day one.",
+                "群名、简介、公告和入群方式可以一次定好。公开免验证群还可以在建群时就加入广场。",
             ),
             p(
                 "Create a private group called Weekend Hikes and invite Robin and Kai.",

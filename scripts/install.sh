@@ -28,7 +28,7 @@ esac
 arch="$(uname -m)"
 case "$arch" in x86_64|aarch64) ;; *) fail "Unsupported architecture $arch" "不支持此架构 $arch" ;; esac
 [[ "$HOME" == /* && "$HOME" != / ]] || fail "Invalid HOME" "HOME 路径无效"
-for cmd in curl jq openssl xxd tar awk cmp; do
+for cmd in curl jq openssl awk; do
     command -v "$cmd" >/dev/null || fail "Missing $cmd" "缺少 $cmd"
 done
 self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
@@ -53,14 +53,22 @@ fetch() {
 digest() { openssl dgst -sha256 -r "$1" | awk '{print $1}'; }
 fetch /.well-known/muselink.json manifest.json 65536
 fetch /.well-known/muselink.json.sig manifest.sig 64
-printf '%s' "302a300506032b6570032100$pub" | xxd -r -p > key.der
+# Write binary bytes directly: Bash variables cannot hold a NUL byte.
+decode_hex() {
+    local hex="$1" i
+    for ((i=0; i<${#hex}; i+=2)); do
+        printf '%b' "\\x${hex:i:2}"
+    done
+}
+[[ "$pub" =~ ^[0-9a-f]{64}$ ]] || fail "Invalid release key" "发行公钥无效"
+decode_hex "302a300506032b6570032100$pub" > key.der
 openssl pkeyutl -verify -pubin -keyform DER -inkey key.der -rawin \
     -in manifest.json -sigfile manifest.sig >/dev/null || fail "Invalid release signature" "发行签名无效"
 manifest_sha="$(digest manifest.json)"
 if [[ "$action" == --owner-approved && "$manifest_sha" != "$2" ]]; then
     fail "Release changed since preview" "预览后发行清单已更新"
 fi
-fp="$(printf '%s' "$pub" | xxd -r -p | openssl dgst -sha256 -r | awk '{print $1}')"
+fp="$(decode_hex "$pub" | openssl dgst -sha256 -r | awk '{print $1}')"
 version="$(jq -er --arg origin "$service" --arg fp "$fp" '
     def semver: select(type=="string" and test("^(0|[1-9][0-9]{0,7})(\\.(0|[1-9][0-9]{0,7})){2}$")) | split(".") | map(tonumber);
     .version as $v | ($v|semver) as $n |
@@ -112,6 +120,9 @@ if [[ "$action" == --check ]]; then
     else report update_available "$current"; fi
     exit 0
 fi
+for cmd in tar od; do
+    command -v "$cmd" >/dev/null || fail "Missing $cmd" "缺少 $cmd"
+done
 bundle="MuseLink-$version-linux-$arch"
 archive="$bundle.tar.gz"
 path="/releases/$version/$archive"
@@ -138,29 +149,29 @@ tar -xzf "$archive" --no-same-owner
             fail "Digest mismatch for $f" "文件 $f 摘要不匹配"
     done
     [[ -x muselink ]] || fail "Missing executable" "未找到可执行文件"
-    header="$(xxd -p -l 20 muselink)"
-    case "$arch:$header" in x86_64:7f454c460201*3e00|aarch64:7f454c460201*b700) ;; *) fail "Wrong client architecture" "客户端架构不匹配" ;; esac
+    header="$(od -An -v -tx1 -N20 muselink | tr -d '[:space:]')"
+    [[ ${#header} == 40 && "${header:0:12}" == 7f454c460201 ]] || fail "Invalid client ELF" "客户端 ELF 格式无效"
+    case "$arch:${header:36:4}" in x86_64:3e00|aarch64:b700) ;; *) fail "Wrong client architecture" "客户端架构不匹配" ;; esac
 )
 jq -e 'now < .expires_at' manifest.json >/dev/null || fail "Expired release" "发行版本已过期"
+if [[ "$action" == --preview ]]; then
+    jq -c --arg sha "$manifest_sha" --arg target "linux-$arch" --arg package "$path" '
+        {status:"preview_only", next_action:"apply_requires_owner_approval",
+         manifest_sha256:$sha, target:$target, version, service_origin, package:$package,
+         websocket, socket_protocol, command_protocol, capabilities, file_limits,
+         planned_actions:["install_client","configure_daemon","prepare_mcp"],
+         optional_actions:["pair_device","save_device_key","enable_service","register_hook","connect_mcp"],
+         actions_performed:[]}' manifest.json
+    exit 0
+fi
+for cmd in flock cmp; do
+    command -v "$cmd" >/dev/null || fail "Missing $cmd" "缺少 $cmd"
+done
 sed "s|{{websocket}}|$(jq -er .websocket manifest.json)|g" "$bundle/daemon.toml" > config.toml
 jq --arg home "$HOME" '.mcpServers.muselink |=
     (.command=($home+"/.local/bin/muselink") |
      if .env.MUSELINK_SOCKET then .env.MUSELINK_SOCKET=($home+"/.local/share/muselink/bridge.sock") else . end)' \
     "$bundle/mcp.json" > mcp.local.json
-if [[ "$action" == --preview ]]; then
-    jq -c --arg sha "$manifest_sha" --arg target "linux-$arch" \
-        --rawfile guide "$bundle/bootstrap.md" --rawfile daemon config.toml --slurpfile mcp mcp.local.json \
-        --rawfile hook "$bundle/hook.sh" --rawfile unit "$bundle/muselink.service" \
-        '{status:"preview_only", manifest_sha256:$sha, target:$target, version, service_origin,
-          websocket, socket_protocol, command_protocol, capabilities, file_limits, guide:$guide,
-          templates:{daemon_toml:$daemon, mcp:$mcp[0], hook_sh:$hook, systemd_user:$unit},
-          planned_actions:["install_client","configure_daemon","prepare_mcp"],
-          optional_actions:["pair_device","save_device_key","enable_service","register_hook","connect_mcp"],
-          install_after_owner_approval:("curl -fsS https://raw.githubusercontent.com/Zolmid/MuseLink/main/scripts/install.sh | bash -s -- --owner-approved " + $sha),
-          actions_performed:[]}' manifest.json
-    exit 0
-fi
-command -v flock >/dev/null || fail "Missing flock" "缺少 flock"
 mkdir -p "$root"
 # A newer install may have finished while this one was downloading.
 exec 9<"$root"
@@ -180,7 +191,7 @@ if [[ -e "$root/$version" || -L "$root/$version" ]]; then
     (cd "$root/$version"; if command -v sha256sum >/dev/null; then sha256sum -c SHA256SUMS >/dev/null
      else shasum -a 256 -c SHA256SUMS >/dev/null; fi)
     # This generated file is local to the VM, outside the archive checksums.
-    # An approved reinstall restores the paths shown by this preview.
+    # An approved reinstall restores the VM-specific paths.
     replace "$stage/release/mcp.local.json" "$root/$version/mcp.local.json"
 else
     mv "$stage/release" "$root/$version"

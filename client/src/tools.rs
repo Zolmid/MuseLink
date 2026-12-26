@@ -347,7 +347,7 @@ pub async fn run(args: &[String]) -> Result<()> {
             println!("{reply}");
         }
         _ => bail!(
-            "{} muselink daemon <config.toml> | register <config.toml> [--owner-approved] | recover <config.toml> | mcp | request < request.json",
+            "{} muselink daemon <config.toml> | register <config.toml> [--owner-approved] | activation <config.toml> | recover <config.toml> | mcp | request < request.json",
             Msg::Usage.text()
         ),
     }

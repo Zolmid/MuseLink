@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 
 pub(crate) const DEFAULT_REPLY_LIMIT: usize = 2 * 1024 * 1024;
 
-// The complete membership snapshot must fit both the Worker response and
-// the daemon's NDJSON reply. Select the budget from the outgoing request.
+// Per-frame ceiling, including legacy Worker responses during a rollback.
+// A directory can span any number of individually bounded pages.
 pub(crate) fn reply_limit(request: &Value) -> usize {
     match request["op"].as_str() {
         Some("sync" | "groups") => 8 * 1024 * 1024,
@@ -97,6 +97,8 @@ pub struct Command {
     pub locale: Option<String>,
     /// For every write, generate a new UUID and reuse it only for an exact retry.
     pub operation_id: Option<String>,
+    /// groups and sync return up to 50 profiles by default (limit 1–100).
+    /// Pass next_after_group_id back as after_group_id with the same filter until null.
     /// For groups or discover, use one of group_id, group_number (exact), or query
     /// (text). Only groups searches your private aliases. Preserve all matching IDs.
     /// For writes use the group_id, version or epoch from groups. On create or update,
@@ -104,6 +106,8 @@ pub struct Command {
     /// default to private with approval. Text limits count Unicode scalar values after
     /// trimming. group_name and personal alias each allow 32 characters, description
     /// 120 and announcement 300. The create receipt includes field_limits.
+    /// On create, plaza_listed=true plus owner_authorized=true lists a public open
+    /// group immediately. Subsequent plaza_set changes require the current version.
     /// A plaza_offer invites the group owner to decide
     /// with their human whether to list the group. For plaza_set pass group_id, version,
     /// and listed. Listing needs plaza_eligible=true and owner_authorized=true. Unlist

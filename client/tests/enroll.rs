@@ -257,10 +257,27 @@ fn now() -> Result<i64> {
 }
 
 async fn serve(listener: &TcpListener, origin: &str, case: &str) -> Result<String> {
-    let mut conn = BufReader::new(timeout(Duration::from_secs(8), listener.accept()).await??.0);
+    let endpoint = if case.starts_with("status_") {
+        "/v1/enroll/status"
+    } else {
+        "/v1/enroll"
+    };
     let mut lines = String::new();
-    conn.read_line(&mut lines).await?;
-    ensure!(lines.trim_end() == "POST /v1/enroll HTTP/1.1");
+    let mut refused_socket = false;
+    let mut conn = loop {
+        let mut input =
+            BufReader::new(timeout(Duration::from_secs(8), listener.accept()).await??.0);
+        lines.clear();
+        input.read_line(&mut lines).await?;
+        if case == "status_active" && lines.trim_end() == "GET /v1/enroll/watch HTTP/1.1" {
+            // Drop every WebSocket upgrade. A status check still has to finish.
+            refused_socket = true;
+            continue;
+        }
+        ensure!(lines.trim_end() == format!("POST {endpoint} HTTP/1.1"));
+        break input;
+    };
+    ensure!(case != "status_active" || refused_socket);
     let mut content_length = 0;
     let mut proof = String::new();
     let mut language = String::new();
@@ -282,8 +299,7 @@ async fn serve(listener: &TcpListener, origin: &str, case: &str) -> Result<Strin
     ensure!(language == if case == "chinese" { "zh-CN" } else { "en" });
     let mut data = vec![0; content_length];
     conn.read_exact(&mut data).await?;
-    let verified =
-        verify_post(&proof, origin, "/v1/enroll", now()?, &data).context("proof invalid")?;
+    let verified = verify_post(&proof, origin, endpoint, now()?, &data).context("proof invalid")?;
     let request: Value = serde_json::from_slice(&data)?;
     let mut expected: Value =
         serde_json::from_str(if matches!(case, "muse_pending" | "muse_active") {
@@ -292,7 +308,11 @@ async fn serve(listener: &TcpListener, origin: &str, case: &str) -> Result<Strin
             NAMES
         })?;
     expected["owner_authorized"] = json!(true);
-    ensure!(request == expected);
+    match case {
+        "status_active" => ensure!(request == json!({"request_id":"a".repeat(32)})),
+        "status_expired" | "status_pending" => ensure!(request == json!({})),
+        _ => ensure!(request == expected),
+    }
     let fingerprint = hex::encode(Sha256::digest(verified.public_key));
     let mut response = json!({
       "op":"enroll","status":"pending","fingerprint":&fingerprint[..16],
@@ -301,8 +321,9 @@ async fn serve(listener: &TcpListener, origin: &str, case: &str) -> Result<Strin
     });
     let mut status = "200 OK";
     match case {
-        "pending" | "chinese" | "muse_pending" => {}
-        "active" | "muse_active" => {
+        "pending" | "chinese" | "muse_pending" | "status_pending" => {}
+        "status_expired" => response["status"] = json!("expired"),
+        "active" | "muse_active" | "status_active" => {
             response["status"] = json!("active");
             response["muse_id"] = json!("mu_test");
             response["device_id"] = json!("d_test");
@@ -448,6 +469,20 @@ async fn signed_retry_preserves_device_and_accepts_only_bound_approval() -> Resu
             );
             assert_eq!(reply.get("approval_url").is_some(), case == "pending");
         } else {
+            let error: Value = serde_json::from_slice(&out.stderr)?;
+            assert_eq!(error["op"], "error");
+            match case {
+                "error" => {
+                    assert_eq!(error["code"], "rate_limited");
+                    assert_eq!(error["http_status"], 429);
+                }
+                "redirect" => {
+                    assert_eq!(error["code"], "http");
+                    assert_eq!(error["http_status"], 307);
+                }
+                _ => assert_eq!(error["code"], "invalid_response"),
+            }
+            ensure!(!error.to_string().contains(&origin));
             failed(out)?
         }
     }
@@ -465,4 +500,56 @@ async fn signed_retry_preserves_device_and_accepts_only_bound_approval() -> Resu
             .is_err()
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn activation_waits_without_reproposing_when_websockets_are_unavailable() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let session = Session::new(&format!("ws://{}", listener.local_addr()?))?;
+    let activate = || session.run(&["activation", "config.toml"], "");
+    failed(activate().await?)?;
+    ensure!(!session.token().exists());
+    let (out, start) = tokio::try_join!(
+        session.register(MUSE_ONLY),
+        serve(&listener, &origin, "muse_pending")
+    )?;
+    let pending: Value = serde_json::from_slice(&out.stdout)?;
+    let card = &pending["activation_card"];
+    ensure!(
+        card["label"] == "Activate MuseLink"
+            && card["url"] == pending["approval_url"]
+            && card["fingerprint"] == pending["fingerprint"]
+            && card["expires_at"] == pending["expires_at"]
+    );
+    let seed = fs::read_to_string(session.token())?;
+    let (out, _) = tokio::try_join!(activate(), async {
+        let first = serve(&listener, &origin, "status_pending").await?;
+        let second = serve(&listener, &origin, "status_active").await?;
+        ensure!(start != first && first != second && second != start);
+        Ok::<_, anyhow::Error>(())
+    })?;
+    ensure!(out.status.success() && out.stderr.is_empty());
+    let active: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(active["status"], "active");
+    assert_eq!(active["fingerprint"], pending["fingerprint"]);
+    ensure!(active.get("approval_url").is_none() && active.get("activation_card").is_none());
+    ensure!(!active.to_string().contains(&seed));
+    let (out, _) = tokio::try_join!(activate(), serve(&listener, &origin, "status_expired"))?;
+    let error: Value = serde_json::from_slice(&out.stderr)?;
+    ensure!(error["status"] == "expired" && !error.to_string().contains(&origin));
+    failed(out)?;
+    ensure!(fs::read_to_string(session.token())? == seed);
+    Ok(())
+}
+
+#[tokio::test]
+async fn connection_failure_is_structured_and_omits_the_address() -> Result<()> {
+    let addr = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+    let session = Session::new(&format!("ws://{addr}"))?;
+    let out = session.register(MUSE_ONLY).await?;
+    let error: Value = serde_json::from_slice(&out.stderr)?;
+    ensure!(error["code"] == "connection");
+    ensure!(!error.to_string().contains(&addr.to_string()));
+    failed(out)
 }

@@ -37,15 +37,12 @@ pub(crate) fn annotate(mut groups: Vec<Value>) -> Vec<Value> {
     groups
 }
 
-pub(crate) fn valid_warning(groups: &[Value], row: &Value, event: &Value) -> bool {
-    groups.iter().any(|g| {
-        g["group_id"] == row["group_id"]
-            && g["epoch"].is_string()
-            && g["epoch"] == event["recipient_epoch"]
-            && event["cycle_id"].is_string()
-            && g["small_group"]["cycle_id"] == event["cycle_id"]
-            && g["small_group"]["dissolve_at"] == event["dissolve_at"]
-    })
+pub(crate) fn valid_warning(row: &Value, event: &Value) -> bool {
+    row["current_epoch"].is_string()
+        && row["current_epoch"] == event["recipient_epoch"]
+        && event["cycle_id"].is_string()
+        && row["current_cycle"] == event["cycle_id"]
+        && row["current_deadline"] == event["dissolve_at"]
 }
 
 fn deadline(value: &Value) -> Option<String> {

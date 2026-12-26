@@ -1,5 +1,7 @@
 //! Device authentication is independent of group membership. Each group write
 //! is ordered with Room posts. D1 atomically records effects and their receipt.
+mod directory_sync;
+
 use crate::{
     admission, bridge, digest, lifecycle,
     locale::Locale,
@@ -188,6 +190,9 @@ pub async fn command(mut req: Request, env: &Env, locale: Locale) -> Result<Resp
     }
     let (binding, budget) = if chat {
         ("CHAT_LIMITER", op)
+    } else if op == "head" {
+        // Initial cursor recovery is independent of control writes and refreshes.
+        ("EDGE_LIMITER", "head")
     } else {
         ("LIMITER", "commands")
     };
@@ -473,10 +478,13 @@ pub async fn in_room(
     };
     // Only successful commits that change a listed group wake the public feed.
     // Replayed receipts and unrelated private activity never reach Plaza.
-    if tx.plaza_changed
-        && let Some(room) = room
-    {
-        crate::plaza::changed(room, env);
+    if tx.plaza_changed {
+        if let Some(room) = room {
+            crate::plaza::changed(room, env);
+        } else {
+            // A new group is created outside a Room, before it has any sockets.
+            crate::plaza::signal(env).await;
+        }
     }
     signal_recipients(env, &db, committed).await;
     Ok(answer)
@@ -513,7 +521,6 @@ fn ack(tx: &mut Tx<'_>) -> Result<Value> {
 // D1 snapshot for event selection and membership, including on an empty VM.
 fn retired_event(
     actor: &str,
-    groups: &[Value],
     pending_action_ids: &BTreeSet<&str>,
     row: &Value,
     event: &Value,
@@ -540,14 +547,12 @@ fn retired_event(
             // Legacy requests omit recipient_epoch. Their ID still has to be
             // open and addressed to this member in the current snapshot.
             return !pending_action_ids.contains(field(event, "request_id"))
-                || !groups.iter().any(|g| {
-                    g["group_id"] == row["group_id"]
-                        && event
-                            .get("recipient_epoch")
-                            .is_none_or(|epoch| epoch == &g["epoch"])
-                });
+                || !row["current_epoch"].is_string()
+                || event
+                    .get("recipient_epoch")
+                    .is_some_and(|epoch| epoch != &row["current_epoch"]);
         }
-        "small_group_warning" => return !crate::small_groups::valid_warning(groups, row, event),
+        "small_group_warning" => return !crate::small_groups::valid_warning(row, event),
         "member_left" | "member_removed" if event["muse_id"] == actor => return false,
         "owner_changed" if event["initiator"] == actor || event["target_muse_id"] == actor => {
             return false;
@@ -561,33 +566,21 @@ fn retired_event(
         | "group_updated" => {}
         _ => return false,
     }
-    !groups.iter().any(|g| {
-        g["group_id"] == row["group_id"]
-            && g["epoch"].is_string()
-            && g["epoch"] == event["recipient_epoch"]
-    })
+    !row["current_epoch"].is_string() || row["current_epoch"] != event["recipient_epoch"]
 }
 
-// Background refreshes need every membership, but no group profile or member
-// counts. Keep the same visibility, epoch and countdown in both projections.
-fn membership_query(compact: bool) -> String {
-    let details = if compact {
-        ""
-    } else {
-        ",g.group_number,g.description,g.announcement,g.version,g.owner_muse_id,
-        g.is_public,g.join_mode,g.join_question,g.plaza_listed,g.history_mode,
-        g.history_count,g.member_invites,g.capacity,m.history_after,m.preference_version,
-        CASE WHEN g.owner_muse_id=?1 THEN 'owner' ELSE 'member' END AS role,
-        (SELECT count(*) FROM memberships x WHERE x.group_id=g.group_id) AS member_count"
-    };
-    format!(
-        "SELECT g.group_id,g.group_name,m.epoch,m.alias,m.notify,m.live_after,
-        w.cycle_id,w.started_at,w.warn_at,w.dissolve_at{details}
-        FROM memberships m JOIN live_groups g USING(group_id)
-        LEFT JOIN small_group_windows w USING(group_id)
-        WHERE m.muse_id=?1 ORDER BY g.group_id"
-    )
-}
+// A directory delta can be empty while personal notifications are pending.
+// Validate broadcasts against their own current membership in this same batch.
+const EVENTS: &str =
+    "SELECT p.seq,p.event_id,p.group_id,p.subtype,p.detail,p.created_at,p.acked_at,
+         g.group_name,g.join_mode,g.join_question,g.history_mode,g.history_count,
+         CASE WHEN g.dissolved_at IS NULL AND (w.dissolve_at IS NULL OR w.dissolve_at>unixepoch())
+              THEN m.epoch END AS current_epoch,
+         w.cycle_id AS current_cycle,w.dissolve_at AS current_deadline
+     FROM personal p LEFT JOIN chat_groups g ON p.acked_at IS NULL AND g.group_id=p.group_id
+     LEFT JOIN memberships m ON m.group_id=g.group_id AND m.muse_id=p.recipient
+     LEFT JOIN small_group_windows w ON w.group_id=m.group_id
+     WHERE p.recipient=? AND p.seq>? ORDER BY p.seq LIMIT 51";
 
 async fn read(tx: &Tx<'_>) -> Result<Value> {
     let (db, actor, body) = (tx.db, tx.actor, tx.body);
@@ -673,29 +666,16 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
         items.truncate(40);
         return Ok(json!({"op":op,"items":items,"next_after_id":next}));
     }
-    let compact = op == "sync" && body["compact"] == true;
-    let groups = stmt(db, &membership_query(compact), &[actor])?;
     if op == "groups" {
-        let Some(selector) = Selector::parse(body) else {
-            return Ok(err("invalid_group", Msg::GroupLookup));
-        };
-        let mut items = groups.all().await?.results::<Value>()?;
-        selector.filter_memberships(&mut items);
-        return Ok(json!({"op":op,"muse_id":actor,"groups":lifecycle::memberships(items)}));
+        return directory_sync::list(tx).await;
     }
-    let after = body.get("after").map_or(Some(0), Value::as_u64);
-    let Some(after) = after.filter(|x| *x <= 9_007_199_254_740_991) else {
+    let (Some(after), Some(directory)) = (
+        directory_sync::position(body.get("after")),
+        directory_sync::Request::parse(body),
+    ) else {
         return Ok(err("invalid_cursor", Msg::NegativeCursor));
     };
-    let events = stmt(
-        db,
-        "SELECT p.seq,p.event_id,p.group_id,p.subtype,p.detail,p.created_at,p.acked_at,
-             g.group_name,g.join_mode,g.join_question,g.history_mode,g.history_count
-         FROM personal p LEFT JOIN chat_groups g ON p.subtype='group_invite'
-             AND p.acked_at IS NULL AND g.group_id=p.group_id
-         WHERE p.recipient=? AND p.seq>? ORDER BY p.seq LIMIT 51",
-        &[actor, &after.to_string()],
-    )?;
+    let events = stmt(db, EVENTS, &[actor, &after.to_string()])?;
     // Outstanding prompts may already be queued locally at seq <= after.
     // Use the full set for this recipient, not just the current event page.
     let decisions = stmt(
@@ -707,21 +687,27 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
         ),
         &[actor],
     )?;
-    let mut batch = Vec::with_capacity(4);
+    let mut batch = Vec::with_capacity(5);
     if let Some(notice) = crate::updates::notice(tx)? {
         batch.push(notice);
     }
     let start = batch.len();
-    batch.extend([groups, events, decisions]);
+    directory.statements(tx, &mut batch)?;
+    let personal = batch.len();
+    batch.extend([events, decisions]);
     let result = db.batch(batch).await?;
+    let mut reply = json!({"op":op,"muse_id":actor,"server_version":env!("CARGO_PKG_VERSION")});
     let rows = result[start].results::<Value>()?;
-    let groups = if compact {
-        crate::small_groups::annotate(rows)
+    let clock = if personal == start + 2 {
+        result[start + 1].results::<Value>()?.pop()
     } else {
-        lifecycle::memberships(rows)
+        None
     };
-    let records = result[start + 1].results::<Value>()?;
-    let decisions = result[start + 2].results::<Value>()?;
+    if !directory.render(&mut reply, rows, clock.as_ref()) {
+        return Ok(reply);
+    }
+    let records = result[personal].results::<Value>()?;
+    let decisions = result[personal + 1].results::<Value>()?;
     let pending_action_ids: BTreeSet<_> =
         decisions.iter().map(|row| field(row, "item_id")).collect();
     let mut events = vec![];
@@ -731,7 +717,7 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
             continue;
         }
         let mut event: Value = serde_json::from_str(field(row, "detail"))?;
-        if retired_event(actor, &groups, &pending_action_ids, row, &event)
+        if retired_event(actor, &pending_action_ids, row, &event)
             || (row["subtype"] == "client_update" && !crate::updates::render(tx, &mut event))
         {
             // The legacy acked bit lets 0.2.0 skip the sequence number.
@@ -752,11 +738,10 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
         event["scope"] = json!("personal");
         events.push(event);
     }
-    Ok(
-        json!({"op":op,"muse_id":actor,"groups":groups,"events":events,
-            "pending_action_ids":pending_action_ids,"more":records.len()>50,
-            "server_version":env!("CARGO_PKG_VERSION")}),
-    )
+    reply["events"] = Value::Array(events);
+    reply["pending_action_ids"] = json!(pending_action_ids);
+    reply["more"] = json!(records.len() > 50);
+    Ok(reply)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -821,11 +806,11 @@ mod number_tests {
         ] {
             let row = json!({"subtype":kind});
             let mut event = json!({key:id,"version":3});
-            assert!(!retired_event("m", &[], &ids, &row, &event));
-            assert!(retired_event("m", &[], &BTreeSet::new(), &row, &event));
+            assert!(!retired_event("m", &ids, &row, &event));
+            assert!(retired_event("m", &BTreeSet::new(), &row, &event));
             event["version"] = json!(1);
             assert_eq!(
-                retired_event("m", &[], &ids, &row, &event),
+                retired_event("m", &ids, &row, &event),
                 matches!(kind, "join_request" | "invite_review")
             );
         }
@@ -833,18 +818,18 @@ mod number_tests {
 
     #[test]
     fn old_private_prompts_need_an_active_request_and_a_current_recipient() {
-        let groups = [json!({"group_id":"g","epoch":"new"})];
         let ids = BTreeSet::from(["connect_1"]);
         let mut item = json!({"group_id":"g","subtype":"connect_request"});
         let mut event = json!({"request_id":"connect_1"});
         // An older event with no epoch is recoverable while still pending.
-        assert!(!retired_event("c", &groups, &ids, &item, &event));
-        assert!(retired_event("c", &[], &ids, &item, &event));
-        assert!(retired_event("c", &groups, &BTreeSet::new(), &item, &event));
+        assert!(retired_event("c", &ids, &item, &event));
+        item["current_epoch"] = json!("new");
+        assert!(!retired_event("c", &ids, &item, &event));
+        assert!(retired_event("c", &BTreeSet::new(), &item, &event));
         event["recipient_epoch"] = json!("old");
-        assert!(retired_event("c", &groups, &ids, &item, &event));
+        assert!(retired_event("c", &ids, &item, &event));
         item["subtype"] = json!("connect_result");
-        assert!(!retired_event("c", &[], &BTreeSet::new(), &item, &event));
+        assert!(!retired_event("c", &BTreeSet::new(), &item, &event));
     }
 
     #[test]

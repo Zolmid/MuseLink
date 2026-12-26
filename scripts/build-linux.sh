@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build static Linux x86_64 and ARM64 daemons, CLIs and stdio MCP servers.
+# Build glibc Linux x86_64 and ARM64 daemons, CLIs and stdio MCP servers.
 # Requirements: stable Rust via rustup, Python 3 with pip, a native C compiler.
 # Set ZIG=/absolute/path/to/zig to use an existing installation instead of PyPI.
 set -euo pipefail
@@ -18,7 +18,7 @@ if [[ -z "${ZIG:-}" ]]; then
 fi
 export MUSELINK_BUILD_ZIG="$ZIG"
 export ZIG_GLOBAL_CACHE_DIR="$work/zig-global"
-# Use Zig's musl headers and ELF archiver for SQLite and rustls's native code.
+# Use Zig's glibc 2.28 headers and ELF archiver for SQLite and rustls's native code.
 # Host build scripts still run with the native compiler.
 cat > "$work/cc" <<'CC'
 #!/usr/bin/env bash
@@ -26,7 +26,9 @@ cat > "$work/cc" <<'CC'
 args=()
 for arg in "$@"; do
     case "$arg" in
-        --target=*) continue ;;
+        # Zig links compiler-rt and libunwind instead of GCC's runtime.
+        --target=*|-lgcc|-lgcc_s|-Wl,-O1|-Wl,--fix-cortex-a53-843419) continue ;;
+        -Wl,-Bdynamic) args+=("$arg" "-lunwind") ;;
         *) args+=("$arg") ;;
     esac
 done
@@ -39,22 +41,21 @@ AR
 chmod 700 "$work/cc" "$work/ar"
 
 build_muse_client() {
-    local arch="$1" target="$1-unknown-linux-musl" key binary
+    local arch="$1" target="$1-unknown-linux-gnu" key binary
     if ! rustup target list --installed | grep -Fxq "$target"; then
         rustup target add "$target"
     fi
     key="$(printf '%s' "${target//-/_}" | LC_ALL=C tr '[:lower:]' '[:upper:]')"
     # Cargo separates target objects by triple and reuses only host build tools.
-    env MUSELINK_ZIG_TARGET="$arch-linux-musl" ZIG_LOCAL_CACHE_DIR="$work/zig-$arch" \
+    env MUSELINK_ZIG_TARGET="$arch-linux-gnu.2.28" ZIG_LOCAL_CACHE_DIR="$work/zig-$arch" \
         "CC_${target//-/_}=$work/cc" "AR_${target//-/_}=$work/ar" \
-        "CARGO_TARGET_${key}_LINKER=rust-lld" \
-        "CARGO_TARGET_${key}_RUSTFLAGS=-C target-feature=+crt-static -C link-self-contained=yes -C strip=symbols" \
+        "CARGO_TARGET_${key}_LINKER=$work/cc" \
+        "CARGO_TARGET_${key}_RUSTFLAGS=-C strip=symbols" \
         cargo build --manifest-path client/Cargo.toml --locked --target "$target" \
         --target-dir "$work/target" --release --bin muselink
 
     binary="$work/target/$target/release/muselink"
-    # Static PIE may have a dynamic section for relocations. Reject PT_INTERP
-    # and DT_NEEDED, which imply an external loader or shared library.
+    # Use the VM's glibc and resolver for both HTTPS and WebSockets.
     python3 - "$binary" "$arch" <<'PY'
 import hashlib, pathlib, struct, sys
 elf = pathlib.Path(sys.argv[1]).read_bytes()
@@ -66,17 +67,20 @@ start, = struct.unpack_from('<Q', elf, 32)
 size, count = struct.unpack_from('<HH', elf, 54)
 if size < 56 or count == 0:
     sys.exit('Invalid ELF program headers')
+loader = {"x86_64": b"/lib64/ld-linux-x86-64.so.2", "aarch64": b"/lib/ld-linux-aarch64.so.1"}[arch]
+import re
 for i in range(count):
-    typ, _, off, _, _, length, _, _ = struct.unpack_from('<IIQQQQQQ', elf, start + i*size)
-    if typ == 3:
-        sys.exit('Unexpected ELF interpreter')
-    if typ == 2:
-        for tag, _ in struct.iter_unpack('<QQ', elf[off:off+length]):
-            if tag == 0:
-                break
-            if tag == 1:
-                sys.exit('Unexpected shared library dependency')
-print(f'ELF {arch}, no PT_INTERP or DT_NEEDED. SHA-256', hashlib.sha256(elf).hexdigest())
+    kind, _, off, _, _, length, _, _ = struct.unpack_from('<IIQQQQQQ', elf, start + i*size)
+    if kind == 3:
+        if elf[off:off+length] != loader + b'\0':
+            sys.exit('Unexpected glibc loader')
+        break
+else:
+    sys.exit('Missing glibc loader')
+versions = [tuple(map(int, s.split(b'.'))) for s in re.findall(rb'GLIBC_([0-9.]+)\0', elf)]
+if not versions or max(versions) > (2, 28) or b'getaddrinfo\0' not in elf:
+    sys.exit('Expected system getaddrinfo with glibc <= 2.28')
+print(f'ELF {arch}, glibc {max(versions)}, system resolver. SHA-256', hashlib.sha256(elf).hexdigest())
 PY
     install -m 755 "$binary" "$root/dist/muselink-linux-$arch"
     file "$root/dist/muselink-linux-$arch"

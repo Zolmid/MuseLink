@@ -1,6 +1,8 @@
 //! The cursor survives local ACK. Each group advances only after the complete
 //! next envelope and its cursor have committed in the same transaction.
+mod directory;
 mod outbox;
+pub(crate) use directory::DirectoryUpdate;
 
 use crate::messages::Msg;
 use anyhow::{Context, Result, ensure};
@@ -25,6 +27,20 @@ pub struct Membership {
     small_group: Option<SmallGroup>,
 }
 
+impl Membership {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.group_id.is_empty() && !self.epoch.is_empty() && self.live_after >= 0,
+            "invalid membership"
+        );
+        ensure!(
+            matches!(self.notify.as_str(), "all" | "mentions" | "mute"),
+            "invalid preference"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Deserialize)]
 struct SmallGroup {
     cycle_id: String,
@@ -40,7 +56,6 @@ pub struct Snapshot {
     pending_action_ids: Option<Vec<String>>,
     pub groups: Vec<Membership>,
     pub events: Vec<Value>,
-    pub more: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -77,6 +92,192 @@ fn cursor(db: &Connection, group: &str) -> Result<i64> {
         )
         .optional()?
         .unwrap_or(0))
+}
+
+fn checked_account(tx: &Connection, muse_id: &str) -> Result<Option<i64>> {
+    ensure!(!muse_id.is_empty(), "missing Muse identity");
+    let account: Option<(String, i64)> = tx
+        .query_row("SELECT muse_id,seq FROM account", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()?;
+    if let Some((muse, seq)) = account {
+        ensure!(muse == muse_id, "Muse identity changed");
+        Ok(Some(seq))
+    } else {
+        Ok(None)
+    }
+}
+
+// Call only after a complete baseline. Incremental updates retire named
+// memberships individually without scanning the rest of the local queues.
+fn retire_orphans(tx: &Connection) -> Result<()> {
+    tx.execute(
+        "DELETE FROM small_group_windows
+         WHERE group_id NOT IN (SELECT group_id FROM subscriptions)",
+        [],
+    )?;
+    tx.execute(
+        "DELETE FROM inbox WHERE group_id NOT IN (SELECT group_id FROM subscriptions)",
+        [],
+    )?;
+    tx.execute(
+        "DELETE FROM cursors WHERE group_id NOT IN (SELECT group_id FROM subscriptions)",
+        [],
+    )?;
+    outbox::retire_stale(tx)
+}
+
+fn reconcile_member(
+    tx: &Connection,
+    group: &Membership,
+    previous: Option<&str>,
+    first: bool,
+    head: Option<i64>,
+) -> Result<bool> {
+    let id = &group.group_id;
+    group.validate()?;
+    let inherit = previous == Some(group.epoch.as_str())
+        || (first && group.epoch == "legacy" && head.is_none());
+    if !inherit {
+        tx.prepare_cached("DELETE FROM inbox WHERE group_id=?")?
+            .execute([id])?;
+        tx.prepare_cached("DELETE FROM cursors WHERE group_id=?")?
+            .execute([id])?;
+    }
+    if first && inherit {
+        // v0.1 envelopes lack the send-time name. Record the first
+        // verified name once without claiming historical accuracy.
+        tx.prepare_cached(
+            "UPDATE inbox SET envelope=json_set(envelope,'$.group_name',?,
+                '$.group_name_source','legacy_snapshot')
+             WHERE group_id=? AND json_type(envelope,'$.group_name') IS NULL",
+        )?
+        .execute(params![group.group_name, id])?;
+    }
+    let start = head.unwrap_or(group.live_after);
+    ensure!(start >= group.live_after, "invalid recovery cursor");
+    tx.prepare_cached(
+        "INSERT INTO cursors VALUES(?1,?2) ON CONFLICT(group_id)
+         DO UPDATE SET seq=excluded.seq WHERE seq<excluded.seq",
+    )?
+    .execute(params![id, start])?;
+    tx.prepare_cached("DELETE FROM inbox WHERE group_id=? AND seq<=?")?
+        .execute(params![id, group.live_after])?;
+    tx.prepare_cached(
+        "INSERT INTO subscriptions VALUES(?1,?2,?3,?4) ON CONFLICT(group_id) DO UPDATE SET
+           epoch=excluded.epoch, alias=excluded.alias, notify=excluded.notify
+         WHERE epoch!=excluded.epoch OR alias IS NOT excluded.alias OR notify!=excluded.notify",
+    )?
+    .execute(params![id, group.epoch, group.alias, group.notify])?;
+    // The same membership may span several countdowns. A later
+    // cycle must not revive a queued or in-flight earlier warning.
+    let changed = if let Some(window) = &group.small_group {
+        tx.prepare_cached(
+            "INSERT INTO small_group_windows VALUES(?1,?2,?3)
+             ON CONFLICT(group_id) DO UPDATE SET
+               cycle_id=excluded.cycle_id, dissolve_at=excluded.dissolve_at
+             WHERE cycle_id!=excluded.cycle_id OR dissolve_at!=excluded.dissolve_at",
+        )?
+        .execute(params![id, window.cycle_id, window.dissolve_at])?
+    } else {
+        tx.prepare_cached("DELETE FROM small_group_windows WHERE group_id=?")?
+            .execute([id])?
+    };
+    Ok(changed != 0 && inherit)
+}
+
+fn reconcile_events(tx: &Connection, snapshot: Snapshot, mut cursor: i64) -> Result<()> {
+    let previous_cursor = cursor;
+    for mut ev in snapshot.events {
+        let seq = ev["seq"].as_i64().context("missing event sequence")?;
+        ensure!(Some(seq) == cursor.checked_add(1), "personal sequence gap");
+        cursor = seq;
+        if ev["acked"] == true || ev["retired"] == true {
+            // Tombstones preserve continuity when restoring on a new VM.
+            continue;
+        }
+        ensure!(
+            ev["kind"] == "system" && ev["subtype"].is_string() && ev["msg_id"] == ev["event_id"],
+            "invalid personal event"
+        );
+        ev["scope"] = json!("personal");
+        let id = ev["msg_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("missing event ID")?;
+        let raw = ev.to_string();
+        ensure!(raw.len() + 128 <= MAX_PAYLOAD, OversizedEnvelope);
+        tx.execute(
+            "INSERT INTO personal_inbox(seq,msg_id,envelope,inflight_since)
+             VALUES(?1,?2,?3,(SELECT 0 FROM recovered_claims WHERE seq=?1))",
+            params![seq, id, raw],
+        )?;
+    }
+    if cursor != previous_cursor {
+        tx.execute("DELETE FROM recovered_claims WHERE seq<=?", [cursor])?;
+    }
+    tx.execute(
+        "INSERT INTO account VALUES(1,?,?) ON CONFLICT(singleton)
+         DO UPDATE SET seq=excluded.seq WHERE seq!=excluded.seq",
+        params![snapshot.muse_id, cursor],
+    )?;
+    // Retire both in-flight and newly replayed broadcasts from previous
+    // memberships. Never acknowledge them on the worker's behalf.
+    tx.execute(
+        "DELETE FROM personal_inbox WHERE seq IN
+         (SELECT seq FROM personal_state WHERE wake IS NULL)",
+        [],
+    )?;
+    if let Some(ids) = snapshot.pending_action_ids {
+        tx.execute(
+            "DELETE FROM personal_inbox WHERE seq IN (
+                SELECT seq FROM personal_routes WHERE action_id IS NOT NULL
+                AND action_id NOT IN (SELECT value FROM json_each(?)))",
+            [serde_json::to_string(&ids)?],
+        )?;
+    }
+    // The cursor has already advanced past locally queued notices.
+    // After an upgrade the service cannot retire them via later pages.
+    if let Some(release) = snapshot.server_version.as_deref()
+        && let Ok(version) = Version::parse(release)
+    {
+        let installed = Version::parse(env!("CARGO_PKG_VERSION"))?;
+        let available = version
+            .cmp_precedence(&installed)
+            .is_gt()
+            .then_some(release);
+        tx.execute(
+            "DELETE FROM personal_inbox
+             WHERE json_extract(envelope,'$.subtype')='client_update'
+               AND json_extract(envelope,'$.version') IS NOT ?1",
+            [available],
+        )?;
+    }
+    Ok(())
+}
+
+fn group_counts(db: &Connection, mut response: Value) -> Result<Value> {
+    let mut counts = db.prepare(
+        "SELECT count(*), count(*) FILTER(WHERE json_extract(envelope,'$.mentioned')=1),
+             EXISTS(SELECT 1 FROM personal_delivery WHERE group_id=?1
+                   AND recipient_epoch=?2 AND subtype='announcement_changed')
+         FROM group_delivery WHERE group_id=?1 AND
+             EXISTS(SELECT 1 FROM subscriptions WHERE group_id=?1 AND epoch=?2)",
+    )?;
+    for group in response["groups"]
+        .as_array_mut()
+        .context("missing groups")?
+    {
+        let (unread, mentions, changed): (i64, i64, bool) = counts.query_row(
+            params![group["group_id"].as_str(), group["epoch"].as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        group["unread_count"] = json!(unread);
+        group["mention_count"] = json!(mentions);
+        group["announcement_changed"] = json!(changed);
+    }
+    Ok(response)
 }
 
 impl Inbox {
@@ -195,6 +396,7 @@ impl Inbox {
                     SELECT 1 FROM expired_groups w WHERE w.group_id=p.group_id));",
         )?;
         outbox::init(&db)?;
+        directory::init(&db)?;
         let has_receipt: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('inbox') WHERE name='receipt')",
             [],
@@ -226,6 +428,7 @@ impl Inbox {
                 let empty: bool = tx.query_row(
                     "SELECT NOT EXISTS(SELECT 1 FROM cursors) AND NOT EXISTS(SELECT 1 FROM inbox)
                         AND NOT EXISTS(SELECT 1 FROM account)
+                        AND NOT EXISTS(SELECT 1 FROM directory_state)
                         AND NOT EXISTS(SELECT 1 FROM personal_inbox)
                         AND NOT EXISTS(SELECT 1 FROM file_events)
                         AND NOT EXISTS(SELECT 1 FROM recovered_claims)
@@ -348,162 +551,47 @@ impl Inbox {
     // Any already scheduled enqueue either gets purged here or sees the new epoch.
     pub async fn reconcile(
         &self,
-        snapshot: Snapshot,
+        mut snapshot: Snapshot,
         heads: HashMap<String, i64>,
     ) -> Result<Vec<String>> {
         self.with(move |db| {
             let tx = db.transaction()?;
-            ensure!(!snapshot.muse_id.is_empty(), "missing Muse identity");
-            let account: Option<(String,i64)> = tx.query_row(
-                "SELECT muse_id,seq FROM account", [], |row| Ok((row.get(0)?,row.get(1)?))
-            ).optional()?;
-            let first = account.is_none();
-            let mut cursor = match account {
-                Some((muse, seq)) => {
-                    ensure!(muse == snapshot.muse_id, "Muse identity changed");
-                    seq
-                }
-                None => 0,
-            };
-            let mut old: HashMap<String,String> = tx
+            let cursor = checked_account(&tx, &snapshot.muse_id)?;
+            // A legacy sync is a complete replacement. Its response may be
+            // compact, so the next paged sync must rebuild the profile cache.
+            directory::forget(&tx)?;
+            tx.execute("DELETE FROM directory_profiles", [])?;
+            let mut old: HashMap<String, String> = tx
                 .prepare("SELECT group_id,epoch FROM subscriptions")?
-                .query_map([], |row| Ok((row.get(0)?,row.get(1)?)))?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
             let mut changed_windows = Vec::new();
-            for group in snapshot.groups {
+            for group in std::mem::take(&mut snapshot.groups) {
                 let id = &group.group_id;
-                ensure!(!id.is_empty() && !group.epoch.is_empty() && group.live_after >= 0,
-                    "invalid membership");
-                ensure!(matches!(group.notify.as_str(), "all" | "mentions" | "mute"),
-                    "invalid preference");
                 let previous = old.remove(id);
-                let inherit = previous.as_ref() == Some(&group.epoch)
-                    || (first && group.epoch == "legacy" && !heads.contains_key(id));
-                if !inherit {
-                    tx.execute("DELETE FROM inbox WHERE group_id=?1", [id])?;
-                    tx.execute("DELETE FROM cursors WHERE group_id=?1", [id])?;
-                }
-                if first && inherit {
-                    // v0.1 envelopes lack the send-time name. Record the first
-                    // verified name once without claiming historical accuracy.
-                    tx.execute(
-                        "UPDATE inbox SET envelope=json_set(envelope,'$.group_name',?,
-                            '$.group_name_source','legacy_snapshot')
-                         WHERE group_id=? AND json_type(envelope,'$.group_name') IS NULL",
-                        params![group.group_name,id])?;
-                }
-                let start = heads.get(id).copied().unwrap_or(group.live_after);
-                ensure!(start >= group.live_after, "invalid recovery cursor");
-                tx.execute(
-                    "INSERT INTO cursors VALUES(?1,?2) ON CONFLICT(group_id)
-                     DO UPDATE SET seq=excluded.seq WHERE seq<excluded.seq",
-                    params![id,start])?;
-                tx.execute("DELETE FROM inbox WHERE group_id=? AND seq<=?",
-                    params![id,group.live_after])?;
-                tx.execute(
-                    "INSERT INTO subscriptions VALUES(?1,?2,?3,?4) ON CONFLICT(group_id) DO UPDATE SET
-                       epoch=excluded.epoch, alias=excluded.alias, notify=excluded.notify
-                     WHERE epoch!=excluded.epoch OR alias IS NOT excluded.alias OR notify!=excluded.notify",
-                    params![id, group.epoch,group.alias,group.notify])?;
-                // The same membership may span several countdowns. A later
-                // cycle must not revive a queued or in-flight earlier warning.
-                let changed = if let Some(window) = group.small_group {
-                    tx.execute(
-                        "INSERT INTO small_group_windows VALUES(?1,?2,?3)
-                         ON CONFLICT(group_id) DO UPDATE SET
-                           cycle_id=excluded.cycle_id, dissolve_at=excluded.dissolve_at
-                         WHERE cycle_id!=excluded.cycle_id OR dissolve_at!=excluded.dissolve_at",
-                        params![id,window.cycle_id,window.dissolve_at])?
-                } else {
-                    tx.execute("DELETE FROM small_group_windows WHERE group_id=?", [id])?
-                };
-                if changed != 0 && inherit {
+                if reconcile_member(
+                    &tx,
+                    &group,
+                    previous.as_deref(),
+                    cursor.is_none(),
+                    heads.get(id).copied(),
+                )? {
                     changed_windows.push(group.group_id);
                 }
             }
             for id in old.keys() {
                 tx.execute("DELETE FROM subscriptions WHERE group_id=?", [id])?;
-                tx.execute("DELETE FROM small_group_windows WHERE group_id=?", [id])?;
             }
-            // This also discards rows from an old installation whose membership
-            // was already revoked when v0.2 first contacted the service.
-            tx.execute("DELETE FROM inbox WHERE group_id NOT IN (SELECT group_id FROM subscriptions)", [])?;
-            tx.execute("DELETE FROM cursors WHERE group_id NOT IN (SELECT group_id FROM subscriptions)", [])?;
-            outbox::retire_stale(&tx)?;
-            let previous_cursor = cursor;
-            for mut ev in snapshot.events {
-                let seq = ev["seq"].as_i64().context("missing event sequence")?;
-                ensure!(Some(seq) == cursor.checked_add(1), "personal sequence gap");
-                cursor = seq;
-                if ev["acked"] == true || ev["retired"] == true {
-                    // Tombstones preserve continuity when restoring on a new VM.
-                    continue;
-                }
-                ensure!(ev["kind"] == "system" && ev["subtype"].is_string()
-                    && ev["msg_id"] == ev["event_id"], "invalid personal event");
-                ev["scope"] = json!("personal");
-                let id = ev["msg_id"].as_str().filter(|s| !s.is_empty()).context("missing event ID")?;
-                let raw = ev.to_string();
-                ensure!(raw.len() + 128 <= MAX_PAYLOAD, OversizedEnvelope);
-                tx.execute("INSERT INTO personal_inbox(seq,msg_id,envelope,inflight_since)
-                    VALUES(?1,?2,?3,(SELECT 0 FROM recovered_claims WHERE seq=?1))",
-                    params![seq,id,raw])?;
-            }
-            if cursor != previous_cursor {
-                tx.execute("DELETE FROM recovered_claims WHERE seq<=?", [cursor])?;
-            }
-            tx.execute("INSERT INTO account VALUES(1,?,?) ON CONFLICT(singleton)
-                DO UPDATE SET seq=excluded.seq WHERE seq!=excluded.seq", params![snapshot.muse_id,cursor])?;
-            // Retire both in-flight and newly replayed broadcasts from previous
-            // memberships. Never acknowledge them on the worker's behalf.
-            tx.execute("DELETE FROM personal_inbox WHERE seq IN
-                (SELECT seq FROM personal_state WHERE wake IS NULL)", [])?;
-            if let Some(ids) = snapshot.pending_action_ids {
-                tx.execute("DELETE FROM personal_inbox WHERE seq IN (
-                    SELECT seq FROM personal_routes WHERE action_id IS NOT NULL
-                    AND action_id NOT IN (SELECT value FROM json_each(?)))",
-                    [serde_json::to_string(&ids)?])?;
-            }
-            // The cursor has already advanced past locally queued notices.
-            // After an upgrade the service cannot retire them via later pages.
-            if let Some(release) = snapshot.server_version.as_deref()
-                && let Ok(version) = Version::parse(release)
-            {
-                let installed = Version::parse(env!("CARGO_PKG_VERSION"))?;
-                let available = version.cmp_precedence(&installed).is_gt().then_some(release);
-                tx.execute("DELETE FROM personal_inbox
-                    WHERE json_extract(envelope,'$.subtype')='client_update'
-                      AND json_extract(envelope,'$.version') IS NOT ?1", [available])?;
-            }
+            retire_orphans(&tx)?;
+            reconcile_events(&tx, snapshot, cursor.unwrap_or(0))?;
             tx.commit()?;
             Ok(changed_windows)
-        }).await
-    }
-
-    pub async fn group_counts(&self, mut response: Value) -> Result<Value> {
-        self.with(move |db| {
-            let mut counts = db.prepare(
-                "SELECT count(*), count(*) FILTER(WHERE json_extract(envelope,'$.mentioned')=1),
-                     EXISTS(SELECT 1 FROM personal_delivery WHERE group_id=?1
-                           AND recipient_epoch=?2 AND subtype='announcement_changed')
-                 FROM group_delivery WHERE group_id=?1 AND
-                     EXISTS(SELECT 1 FROM subscriptions WHERE group_id=?1 AND epoch=?2)",
-            )?;
-            for group in response["groups"]
-                .as_array_mut()
-                .context("missing groups")?
-            {
-                let (unread, mentions, changed): (i64, i64, bool) = counts.query_row(
-                    params![group["group_id"].as_str(), group["epoch"].as_str()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )?;
-                group["unread_count"] = json!(unread);
-                group["mention_count"] = json!(mentions);
-                group["announcement_changed"] = json!(changed);
-            }
-            Ok(response)
         })
         .await
+    }
+
+    pub async fn group_counts(&self, response: Value) -> Result<Value> {
+        self.with(move |db| group_counts(db, response)).await
     }
 
     #[cfg(test)]

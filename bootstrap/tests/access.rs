@@ -165,6 +165,43 @@ impl Fixture {
     }
 }
 
+fn assert_plan(report: &Value, manifest: &Path) -> Result<()> {
+    assert_eq!(report["status"], "preview_only");
+    assert_eq!(report["next_action"], "apply_requires_owner_approval");
+    assert_eq!(
+        report["manifest_sha256"],
+        hex::encode(Sha256::digest(fs::read(manifest)?))
+    );
+    assert_eq!(report["actions_performed"], json!([]));
+    assert_eq!(
+        report["planned_actions"],
+        json!(["install_client", "configure_daemon", "prepare_mcp"])
+    );
+    assert_eq!(
+        report["optional_actions"],
+        json!([
+            "pair_device",
+            "save_device_key",
+            "enable_service",
+            "register_hook",
+            "connect_mcp"
+        ])
+    );
+    for field in ["guide", "templates", "install_after_owner_approval"] {
+        assert!(report.get(field).is_none(), "embedded {field}");
+    }
+    for name in ["directory_sync", "enrollment_watch"] {
+        assert!(
+            report["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == name)
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn fresh_runtime_verifies_every_asset_and_never_installs() -> Result<()> {
     let f = Fixture::create()?;
@@ -185,7 +222,7 @@ fn fresh_runtime_verifies_every_asset_and_never_installs() -> Result<()> {
             String::from_utf8_lossy(&output.stderr)
         );
         let report: Value = serde_json::from_slice(&output.stdout)?;
-        assert_eq!(report["status"], "preview_only");
+        assert_plan(&report, &f.manifest())?;
         assert_eq!(report["mode"], "demo");
         assert_eq!(report["target"], target);
         assert_eq!(
@@ -196,30 +233,8 @@ fn fresh_runtime_verifies_every_asset_and_never_installs() -> Result<()> {
             )
         );
         assert_eq!(report["verified_files"].as_array().unwrap().len(), 7);
-        assert_eq!(report["actions_performed"], json!([]));
-        let templates = &report["templates"];
-        let config: toml::Value = toml::from_str(templates["daemon_toml"].as_str().unwrap())?;
-        assert_eq!(config["server"].as_str(), Some("ws://127.0.0.1:18876"));
-        assert!(config.get("groups").is_none());
-        assert_eq!(
-            templates["mcp"]["mcpServers"]["muselink"]["command"],
-            if cfg!(all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            )) {
-                f.home.join(".local/bin/muselink")
-            } else {
-                PathBuf::from("/home/muse/.local/bin/muselink")
-            }
-            .to_str()
-            .unwrap()
-        );
-        assert_eq!(
-            templates["mcp"]["mcpServers"]["muselink"]["env"],
-            json!({"MUSELINK_CONFIG":"~/.config/muselink/config.toml"})
-        );
-        assert!(templates["systemd_user"].is_string());
-        assert!(templates["hook_sh"].as_str().unwrap().contains("wake_only"));
+        assert_eq!(report["service_origin"], ORIGIN);
+        assert_eq!(report["websocket"], "ws://127.0.0.1:18876");
         assert!(fs::read_dir(&f.home)?.next().is_none());
     }
     for option in [
@@ -536,8 +551,54 @@ mv() {
     Ok(patched)
 }
 
+// Model the VM's command set even on hosts where xxd happens to be installed.
+fn installer_path(root: &Path) -> Result<PathBuf> {
+    let tools = root.join("tools");
+    fs::create_dir(&tools)?;
+    let path = std::env::var_os("PATH").context("missing PATH")?;
+    for tool in [
+        "bash",
+        "mktemp",
+        "rm",
+        "cat",
+        "uname",
+        "curl",
+        "jq",
+        "openssl",
+        "tar",
+        "gzip",
+        "awk",
+        "od",
+        "cmp",
+        "readlink",
+        "dirname",
+        "basename",
+        "cp",
+        "wc",
+        "tr",
+        "sha256sum",
+        "shasum",
+        "sed",
+        "mkdir",
+        "chmod",
+        "mv",
+        "install",
+        "ln",
+        "flock",
+        "perl",
+    ] {
+        if let Some(exe) = std::env::split_paths(&path)
+            .map(|dir| dir.join(tool))
+            .find(|file| file.is_file())
+        {
+            std::os::unix::fs::symlink(exe, tools.join(tool))?;
+        }
+    }
+    Ok(tools)
+}
+
 #[test]
-#[ignore = "requires OpenSSL 3+, Bash, jq, xxd and tar"]
+#[ignore = "requires OpenSSL 3+, Bash, jq, od and tar"]
 fn installer_checks_signed_updates_and_preserves_existing_state() -> Result<()> {
     let f = Fixture::create()?;
     let private = tempdir()?;
@@ -581,6 +642,7 @@ fn installer_checks_signed_updates_and_preserves_existing_state() -> Result<()> 
     fs::write(incompatible.join(".well-known/muselink.json"), raw)?;
     let installer = f.project.path().join("install.sh");
     fs::write(&installer, offline_installer()?)?;
+    let tools = installer_path(f.project.path())?;
     let version = env!("CARGO_PKG_VERSION");
 
     for (arch, machine) in [("x86_64", 62u16), ("aarch64", 183)] {
@@ -596,6 +658,7 @@ fn installer_checks_signed_updates_and_preserves_existing_state() -> Result<()> 
                 .args(args)
                 .env("HOME", &home)
                 .env("TMPDIR", f.project.path())
+                .env("PATH", &tools)
                 .env("MUSELINK_LANG", "en")
                 .env("RELEASE", source)
                 .env("PIN", pin.trim())
@@ -637,37 +700,13 @@ fn installer_checks_signed_updates_and_preserves_existing_state() -> Result<()> 
         );
         assert!(fs::read_dir(&home)?.next().is_none());
         let plan = report(run(&prior, &installer, &[])?)?;
-        assert_eq!(plan["status"], "preview_only");
-        assert_eq!(plan["actions_performed"], json!([]));
-        assert_eq!(
-            plan["templates"]["mcp"]["mcpServers"]["muselink"]["command"],
-            bin.to_str().unwrap()
-        );
-        assert!(
-            plan["templates"]["daemon_toml"]
-                .as_str()
-                .unwrap()
-                .contains("wss://chat.example.org")
-        );
-        // Older guides invoke the script without arguments. The preview
-        // must supply the exact follow-up even when no script was saved.
-        let approval_args = |preview: &Value| -> Result<Vec<String>> {
-            let command = preview["install_after_owner_approval"]
-                .as_str()
-                .and_then(|cmd| cmd.strip_prefix("curl -fsS https://raw.githubusercontent.com/Zolmid/MuseLink/main/scripts/install.sh | bash -s -- "))
-                .context("missing approved installation command")?;
-            let args: Vec<_> = command.split_whitespace().map(str::to_owned).collect();
-            assert_eq!(
-                args,
-                [
-                    "--owner-approved",
-                    preview["manifest_sha256"].as_str().unwrap()
-                ]
-            );
-            Ok(args)
-        };
-        let args = approval_args(&plan)?;
-        let approved = [args[0].as_str(), args[1].as_str()];
+        assert_plan(&plan, &prior.join(".well-known/muselink.json"))?;
+        assert_eq!(plan["target"], format!("linux-{arch}"));
+        assert_eq!(plan["websocket"], "wss://chat.example.org");
+        let approved = [
+            "--owner-approved",
+            plan["manifest_sha256"].as_str().unwrap(),
+        ];
         reject(run(&prior, &installer, &["--owner-approved"])?, "Usage")?;
         reject(run(&release, &installer, &approved)?, "Release changed")?;
         assert!(fs::read_dir(&home)?.next().is_none());
@@ -689,7 +728,6 @@ fn installer_checks_signed_updates_and_preserves_existing_state() -> Result<()> 
             bin.to_str().unwrap()
         );
         let rendered = root.join("current/mcp.local.json");
-        assert_eq!(mcp, plan["templates"]["mcp"]);
         assert_eq!(
             mcp["mcpServers"]["muselink"]["env"],
             json!({"MUSELINK_CONFIG":"~/.config/muselink/config.toml"})
@@ -740,15 +778,16 @@ fn installer_checks_signed_updates_and_preserves_existing_state() -> Result<()> 
         assert!(!root.join(version).exists());
 
         let preview = report(run(&release, &update, &["--preview"])?)?;
-        assert_eq!(preview["status"], "preview_only");
-        assert_eq!(preview["templates"]["mcp"], mcp);
+        assert_plan(&preview, &release.join(".well-known/muselink.json"))?;
         assert_eq!(preview["version"], version);
         assert_eq!(preview["file_limits"]["resumable"], true);
         assert_eq!(fs::read(&bin)?, old_binary);
         assert!(!root.join(version).exists());
         reject(run(&release, &update, &approved)?, "Release changed")?;
-        let args = approval_args(&preview)?;
-        let approved = [args[0].as_str(), args[1].as_str()];
+        let approved = [
+            "--owner-approved",
+            preview["manifest_sha256"].as_str().unwrap(),
+        ];
         // An unavailable updater destination must not activate a partial release.
         let saved = update.with_extension("saved");
         fs::rename(&update, &saved)?;
