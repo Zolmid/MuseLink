@@ -4,7 +4,7 @@ mod release;
 
 use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use release::{Mode, Source, TARGET, preview, stage};
+use release::{Mode, Source, TARGETS, preview, runtime_target, stage};
 use std::{
     env, fs,
     os::unix::fs::PermissionsExt,
@@ -13,12 +13,12 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-fn target_for(mode: Mode) -> Result<&'static str> {
-    ensure!(
-        mode == Mode::Demo || cfg!(all(target_os = "linux", target_arch = "x86_64")),
-        "MuseLink preview is only available on a Muse Linux x86_64 VM"
-    );
-    Ok(TARGET)
+fn native_target() -> Option<&'static str> {
+    runtime_target(env::consts::OS, env::consts::ARCH)
+}
+
+fn demo_target() -> &'static str {
+    native_target().unwrap_or(TARGETS[0])
 }
 
 fn public_key(file: &str) -> Result<VerifyingKey> {
@@ -72,21 +72,21 @@ fn main() -> Result<()> {
             println!("{}", hex::encode(key.verifying_key().as_bytes()));
             return Ok(());
         }
-        [command, origin, pin] if command == "preview" || command == "preview-demo" => {
-            let mode = if command == "preview" {
-                Mode::Release
-            } else {
-                Mode::Demo
-            };
-            let target = target_for(mode)?;
-            (origin, pin, mode, Source::http()?, target)
+        [command, origin, pin] if command == "preview" => {
+            let target = native_target()
+                .context("MuseLink preview requires a Muse Linux x86_64 or ARM64 VM")?;
+            (origin, pin, Mode::Release, Source::http()?, target)
+        }
+        [command, origin, pin, rest @ ..] if command == "preview-demo" && rest.len() <= 1 => {
+            let target = rest.first().map(String::as_str).unwrap_or(demo_target());
+            (origin, pin, Mode::Demo, Source::http()?, target)
         }
         [command, origin, pin, root, rest @ ..]
             if command == "preview-local" && rest.len() <= 1 =>
         {
             let target = match rest.first() {
                 Some(t) => t.as_str(),
-                None => TARGET,
+                None => demo_target(),
             };
             (
                 origin,
@@ -97,11 +97,11 @@ fn main() -> Result<()> {
             )
         }
         _ => bail!(
-            "usage: muselink-bootstrap stage-demo http://127.0.0.1:PORT PUBLIC_DIR | stage https://HOST SEED_FILE PUBLIC_DIR | preview https://HOST PINNED_PUBLIC_KEY_FILE | preview-demo http://127.0.0.1:PORT DEMO_PUBLIC_KEY_FILE | preview-local http://127.0.0.1:PORT DEMO_PUBLIC_KEY_FILE PUBLIC_DIR [linux-x86_64]"
+            "usage: muselink-bootstrap stage-demo http://127.0.0.1:PORT PUBLIC_DIR | stage https://HOST SEED_FILE PUBLIC_DIR | preview https://HOST PINNED_PUBLIC_KEY_FILE | preview-demo http://127.0.0.1:PORT DEMO_PUBLIC_KEY_FILE [linux-x86_64|linux-aarch64] | preview-local http://127.0.0.1:PORT DEMO_PUBLIC_KEY_FILE PUBLIC_DIR [linux-x86_64|linux-aarch64]"
         ),
     };
     let key = public_key(pin)?;
-    let home = if mode == Mode::Demo && !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    let home = if mode == Mode::Demo && native_target().is_none() {
         "/home/muse".to_owned()
     } else {
         env::var("HOME").context("HOME is required for configuration preview")?

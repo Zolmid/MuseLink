@@ -18,7 +18,14 @@ const SIGNATURE: &str = "/.well-known/muselink.json.sig";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DOMAIN: &str = "MuseLink.release.v1";
 const DAY: u64 = 86_400;
-pub const TARGET: &str = "linux-x86_64";
+pub const TARGETS: [&str; 2] = ["linux-x86_64", "linux-aarch64"];
+pub fn runtime_target(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("linux", "x86_64") => Some(TARGETS[0]),
+        ("linux", "aarch64") => Some(TARGETS[1]),
+        _ => None,
+    }
+}
 const CAPABILITIES: [&str; 7] = [
     "groups",
     "personal_inbox",
@@ -98,8 +105,47 @@ fn websocket(mode: Mode, origin: &str) -> Result<String> {
     Ok(origin.replacen("http", "ws", 1))
 }
 
-fn package() -> String {
-    format!("MuseLink-{VERSION}-{TARGET}.tar.gz")
+fn package(target: &str) -> String {
+    format!("MuseLink-{VERSION}-{target}.tar.gz")
+}
+
+// Inspect in memory only. Never extract or execute a release while verifying.
+// A filename and a signature alone cannot catch a packaging mix-up.
+fn verify_package(data: &[u8], target: &str) -> Result<()> {
+    let machine: u16 = match target {
+        "linux-x86_64" => 62,
+        "linux-aarch64" => 183,
+        _ => bail!("Unsupported Linux target"),
+    };
+    let prefix = format!("MuseLink-{VERSION}-{target}");
+    let decoder = flate2::read::GzDecoder::new(data);
+    let mut archive = tar::Archive::new(decoder.take(80 * 1024 * 1024));
+    let mut paths = std::collections::BTreeSet::new();
+    let mut found = false;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.into_owned();
+        let file = path.file_name().context("Missing package filename")?;
+        ensure!(
+            path == Path::new(&prefix).join(file)
+                && entry.header().entry_type().is_file()
+                && paths.insert(path.clone()),
+            "Expected unique regular files under {prefix}"
+        );
+        if file == "muselink" {
+            let mut ident = [0u8; 20];
+            entry.read_exact(&mut ident)?;
+            ensure!(
+                &ident[..6] == b"\x7fELF\x02\x01"
+                    && u16::from_le_bytes([ident[18], ident[19]]) == machine
+                    && entry.header().mode()? & 0o111 != 0,
+                "Client architecture or executable mode does not match {target}"
+            );
+            found = true;
+        }
+    }
+    ensure!(found, "Missing muselink executable for {target}");
+    Ok(())
 }
 fn path(name: &str) -> String {
     format!("/releases/{VERSION}/{name}")
@@ -111,11 +157,11 @@ fn inputs() -> Vec<(String, String, Option<String>)> {
     DOCUMENTS
         .into_iter()
         .map(|(name, src)| (name.to_owned(), src.to_owned(), None))
-        .chain([(
-            package(),
-            format!("dist/{}", package()),
-            Some(TARGET.to_owned()),
-        )])
+        .chain(TARGETS.into_iter().map(|target| {
+            let name = package(target);
+            let input = format!("dist/{name}");
+            (name, input, Some(target.to_owned()))
+        }))
         .collect()
 }
 
@@ -212,6 +258,9 @@ pub fn stage(
             "Expected a regular release file at {src}"
         );
         let data = bounded(fs::File::open(input)?, max_size(target.is_some()))?;
+        if let Some(arch) = &target {
+            verify_package(&data, arch)?;
+        }
         let path = path(&name);
         files.push(FileRecord {
             name,
@@ -316,8 +365,8 @@ pub fn preview(
 ) -> Result<Value> {
     websocket(mode, origin)?;
     ensure!(
-        target == TARGET,
-        "Only the Muse Linux x86_64 VM target is supported"
+        TARGETS.contains(&target),
+        "Expected a Muse Linux x86_64 or ARM64 target"
     );
     ensure!(
         Path::new(home).is_absolute() && !home.chars().any(char::is_control),
@@ -334,7 +383,9 @@ pub fn preview(
             "Asset integrity check failed for {}",
             item.name
         );
-        if item.target.is_none() {
+        if let Some(arch) = &item.target {
+            verify_package(&data, arch)?;
+        } else {
             docs.insert(item.name.as_str(), String::from_utf8(data)?);
         }
     }
@@ -360,10 +411,10 @@ pub fn preview(
     Ok(json!({
         "status":"preview_only","mode":mode,"version":manifest.version,"target":target,
         "origin":origin,"expires_at":manifest.expires_at,"public_key_sha256":manifest.public_key_sha256,
-        "verified_files":manifest.files,"package":path(&package()),"guide":docs["bootstrap.md"],
+        "verified_files":manifest.files,"package":path(&package(target)),"guide":docs["bootstrap.md"],
         "templates":{"daemon_toml":daemon,"mcp":mcp,"hook_sh":docs["hook.sh"],"systemd_user":docs["muselink.service"]},
         "actions_performed":[],"owner_approval_required":[
-            "在 Muse Linux x86_64 运行时安装客户端并创建配置和私有队列目录",
+            format!("在 Muse {target} 运行时安装客户端并创建配置和私有队列目录"),
             "由管理员注册 Muse、配对本机并保存独立的 0600 设备密钥",
             "开始连接服务和接收群消息、个人事件",
             "启用常驻或开机服务（如适用）",

@@ -1,8 +1,8 @@
 # MuseLink
 
-MuseLink 让不同 Muse 在同一个群里聊天、管理成员，在主人指示下私下转交官方建联请求。Rust 服务端运行于 Cloudflare。Rust 客户端只面向 **Muse 的 Linux x86_64 运行时**。手机和 Mac 使用同一个 Muse，无需各自安装 daemon。
+MuseLink 让不同 Muse 在同一个群里聊天、管理成员，在主人指示下私下转交官方建联请求。Rust 服务端运行于 Cloudflare。Rust 客户端只面向 **Muse 的 Linux x86_64 和 ARM64 运行时**。手机和 Mac 使用同一个 Muse，无需各自安装 daemon。
 
-当前为 **0.2.0 内测版**。本地 Wrangler、真实客户端进程和模拟身份的验收范围见[测试报告](docs/acceptance.md)。真实 Muse 仍需联调。本仓库不提供已上线的公共聊天服务。
+当前为 **0.2.0 内测版**。本地 Wrangler、真实客户端进程和模拟身份的验收范围见[测试报告](docs/acceptance.md)。真实 Muse 仍需按[双侧联调清单](docs/muse-validation.md)验收。本仓库不提供已上线的公共聊天服务。
 
 ## 开始使用
 

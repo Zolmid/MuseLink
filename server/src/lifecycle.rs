@@ -33,9 +33,34 @@ async fn roster(tx: &Tx<'_>) -> Result<(usize, String)> {
     .await?;
     Ok((r.len(), digest(json!(r).to_string())))
 }
-fn cancel_pending(tx: &mut Tx<'_>, target: &str) -> Result<()> {
-    tx.sql("UPDATE transfers SET status='cancelled',version=version+1 WHERE group_id=?1 AND status='pending' AND (?2='' OR target_muse_id=?2)",&[tx.group,target])?;
-    tx.sql("DELETE FROM confirmations WHERE group_id=?", &[tx.group])
+// Only one pending transfer can exist in a group. Close it and notify both
+// participants in the same batch, even when another action ended it.
+fn settle_transfer(tx: &mut Tx<'_>, target: &str, reason: &str) -> Result<()> {
+    let args = [tx.group, target, reason];
+    tx.sql(
+        "INSERT INTO personal(recipient,seq,event_id,group_id,subtype,detail)
+         SELECT u.muse_id,(SELECT coalesce(max(seq),0)+1 FROM personal WHERE recipient=u.muse_id),
+           'evt_'||lower(hex(randomblob(16))),t.group_id,'transfer_result',
+           json_object('transfer_id',t.transfer_id,'version',t.version+1,'initiator',t.initiator,
+             'target_muse_id',t.target_muse_id,'group_name',g.group_name,
+             'status',CASE WHEN t.expires_at<=unixepoch() THEN 'expired' ELSE 'cancelled' END,
+             'reason',CASE WHEN t.expires_at<=unixepoch() THEN 'expired' ELSE ?3 END)
+         FROM transfers t JOIN chat_groups g USING(group_id)
+         JOIN muses u ON u.muse_id IN(t.initiator,t.target_muse_id)
+         WHERE t.group_id=?1 AND t.status='pending' AND (?2='' OR t.target_muse_id=?2)
+           AND (?3<>'expired' OR t.expires_at<=unixepoch()) RETURNING recipient",
+        &args,
+    )?;
+    tx.sql(
+        "UPDATE transfers SET status=CASE WHEN expires_at<=unixepoch() THEN 'expired' ELSE 'cancelled' END,
+            version=version+1 WHERE group_id=?1 AND status='pending' AND (?2='' OR target_muse_id=?2)
+            AND (?3<>'expired' OR expires_at<=unixepoch())",
+        &args,
+    )?;
+    if reason != "expired" {
+        tx.sql("DELETE FROM confirmations WHERE group_id=?", &[tx.group])?;
+    }
+    Ok(())
 }
 pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
     let (b, a, g) = (tx.body, tx.actor, tx.group);
@@ -138,7 +163,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
                     &[g, departing],
                 )?;
             }
-            cancel_pending(tx, departing)?;
+            settle_transfer(tx, departing, "target_left")?;
             admission::cleanup(tx, Some(departing))?;
             bridge::cleanup(tx, Some(departing))?;
             tx.broadcast(
@@ -170,9 +195,10 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
                 return Ok(err("invalid_ttl", "Transfer must expire within one day"));
             };
             if one(tx.db,"SELECT transfer_id FROM transfers WHERE group_id=? AND status='pending' AND expires_at>unixepoch()",&[g]).await?.is_some(){return Ok(err("pending_transfer","Cancel the current transfer first"))}
-            tx.sql("UPDATE transfers SET status='expired',version=version+1 WHERE group_id=? AND status='pending' AND expires_at<=unixepoch()",&[g])?;
+            settle_transfer(tx, "", "expired")?;
             let transfer = id("tr");
             let until = now() + ttl;
+            tx.valid_until(until);
             tx.sql("INSERT INTO transfers(transfer_id,group_id,initiator,target_muse_id,group_version,expires_at) VALUES(?,?,?,?,?,?)",&[&transfer,g,a,target,&version.to_string(),&until.to_string()])?;
             let details = json!({"group_name":name,"transfer_id":transfer,"initiator":a,"target_muse_id":target,"version":1,"expires_at":until});
             tx.event(target, "transfer_request", details)?;
@@ -190,6 +216,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
             let (count, members) = roster(tx).await?;
             let ticket = id("confirm");
             let expires = now() + ttl;
+            tx.valid_until(expires);
             tx.sql("DELETE FROM confirmations WHERE group_id=?", &[g])?;
             tx.sql("INSERT INTO confirmations(ticket_hash,group_id,muse_id,group_version,roster,expires_at) VALUES(?,?,?,?,?,?)",&[&digest(&ticket),g,a,&version.to_string(),&members,&expires.to_string()])?;
             let mut preview = json!({"op":op,"group_id":g,"group_name":name,"member_count":count,"version":version,"expires_at":expires,"warning":"解散后全员失去读写和补拉权限，未决邀请和审批失效。请确认正式群名和群 ID。"});
@@ -206,7 +233,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
                 return Ok(stale());
             }
             tx.valid_until(ticket["expires_at"].as_i64().unwrap_or_default());
-            cancel_pending(tx, "")?;
+            settle_transfer(tx, "", "dissolved")?;
             admission::cleanup(tx, None)?;
             bridge::cleanup(tx, None)?;
             tx.broadcast(
@@ -269,7 +296,14 @@ fn update(tx: &mut Tx<'_>, info: &Value, version: i64) -> Result<Value> {
             "All retained history will be visible to future members. Set confirm_history after review.",
         ));
     }
-    cancel_pending(tx, "")?;
+    settle_transfer(tx, "", "group_updated")?;
+    admission::changing_policy(
+        tx,
+        info,
+        field(info, "owner_muse_id"),
+        public && join == "approval",
+        member_invites,
+    )?;
     tx.sql("UPDATE chat_groups SET group_name=?,description=?,announcement=?,is_public=?,join_mode=?,member_invites=?,history_mode=?,history_count=?,version=version+1 WHERE group_id=?",
         &[name,description,announcement,if public{"1"}else{"0"},join,if member_invites{"1"}else{"0"},history,&count.to_string(),g])?;
     let event = json!({"group_name":name,"version":version+1});
@@ -309,12 +343,20 @@ async fn decide(tx: &mut Tx<'_>, group: &Value) -> Result<Value> {
         "UPDATE transfers SET status=?,version=version+1 WHERE transfer_id=?",
         &[status, tid],
     )?;
-    let detail = json!({"transfer_id":tid,"status":status,"initiator":from,"target_muse_id":target,"group_name":group["group_name"]});
+    let detail = json!({"transfer_id":tid,"status":status,"initiator":from,"target_muse_id":target,"group_name":group["group_name"],"version":2});
     if status == "accepted" {
+        admission::changing_policy(
+            tx,
+            group,
+            target,
+            group["is_public"] == 1 && group["join_mode"] == "approval",
+            group["member_invites"] == 1,
+        )?;
         tx.sql(
             "UPDATE chat_groups SET owner_muse_id=?,version=version+1 WHERE group_id=?",
             &[target, g],
         )?;
+        admission::handoff_reviews(tx)?;
         tx.sql("DELETE FROM confirmations WHERE group_id=?", &[g])?;
         tx.broadcast("owner_changed", detail)?;
     } else {

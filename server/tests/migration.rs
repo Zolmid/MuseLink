@@ -6,7 +6,7 @@ use rusqlite::{Connection, Result, params};
 use std::{fs, path::PathBuf};
 use uuid::Uuid;
 
-const MIGRATIONS: [(&str, &str); 5] = [
+const MIGRATIONS: [(&str, &str); 6] = [
     (
         "0001_directory.sql",
         include_str!("../migrations/0001_directory.sql"),
@@ -27,10 +27,14 @@ const MIGRATIONS: [(&str, &str); 5] = [
         "0005_admission.sql",
         include_str!("../migrations/0005_admission.sql"),
     ),
+    (
+        "0006_connection_reports.sql",
+        include_str!("../migrations/0006_connection_reports.sql"),
+    ),
 ];
 const OWNER: &str = include_str!("../rollback/confirm-legacy-owner.sql");
 const CHECK_ROOM: &str = include_str!("../rollback/verify-room.sql");
-const RESTORE: &str = include_str!("../rollback/0005-0004_to_0003.sql");
+const RESTORE: &str = include_str!("../rollback/0006-0004_to_0003.sql");
 
 fn apply(db: &Connection, from: usize, to: usize) -> Result<()> {
     db.execute_batch(
@@ -78,7 +82,7 @@ fn scalar(db: &Connection, sql: &str) -> Result<i64> {
 fn migration_preserves_legacy_users_and_never_guesses_an_owner() -> Result<()> {
     let db = Connection::open_in_memory()?;
     legacy(&db)?;
-    apply(&db, 3, 5)?;
+    apply(&db, 3, MIGRATIONS.len())?;
     assert_eq!(
         scalar(
             &db,
@@ -125,7 +129,7 @@ fn migration_preserves_legacy_users_and_never_guesses_an_owner() -> Result<()> {
 fn verified_owner_is_distinct_from_creator_and_sibling_muses() -> Result<()> {
     let db = Connection::open_in_memory()?;
     legacy(&db)?;
-    apply(&db, 3, 5)?;
+    apply(&db, 3, MIGRATIONS.len())?;
     let assign = |target: &str, version: i64, creator: Option<&str>| {
         db.execute(OWNER, params!["g", target, version, creator])
     };
@@ -181,7 +185,7 @@ impl Exports {
             legacy(&db)?;
         }
         fs::copy(f.0.join("before"), f.0.join("current")).unwrap();
-        apply(&f.open("current")?, 3, 5)?;
+        apply(&f.open("current")?, 3, MIGRATIONS.len())?;
         f.open("room_before")?.execute_batch(r#"
             CREATE TABLE messages(seq INTEGER PRIMARY KEY, muse_id TEXT NOT NULL, origin TEXT NOT NULL,
                client_msg_id TEXT NOT NULL, payload_hash TEXT NOT NULL, msg_id TEXT NOT NULL UNIQUE,
@@ -225,7 +229,7 @@ fn no_change_rebuilds_an_isolated_v1_copy_and_allows_reupgrade() -> Result<()> {
     out.execute_batch(CHECK_ROOM)?;
     out.execute_batch(RESTORE)?;
     assert_eq!(scalar(&out, "SELECT count(*) FROM main.d1_migrations")?, 3);
-    assert_eq!(scalar(&out, "SELECT count(*) FROM v2.d1_migrations")?, 5);
+    assert_eq!(scalar(&out, "SELECT count(*) FROM v2.d1_migrations")?, 6);
     for table in [
         "people",
         "muses",
@@ -258,7 +262,7 @@ fn no_change_rebuilds_an_isolated_v1_copy_and_allows_reupgrade() -> Result<()> {
         out.execute("UPDATE v2.people SET person_name='blocked'", [])
             .is_err()
     );
-    apply(&out, 3, 5)?;
+    apply(&out, 3, MIGRATIONS.len())?;
     assert_eq!(
         scalar(
             &out,
@@ -332,5 +336,37 @@ fn downgrade_cannot_ignore_missing_changed_or_misidentified_rooms() -> Result<()
         assert!(out.execute_batch(CHECK_ROOM).is_err());
         refused(&out)?;
     }
+    Ok(())
+}
+
+#[test]
+fn old_official_reports_keep_private_ids_without_guessing() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    legacy(&db)?;
+    apply(&db, 3, 5)?;
+    db.execute_batch("INSERT INTO connections(request_id,group_id,initiator,target_muse_id,status,a_official_id,c_official_id,expires_at)
+        VALUES('one','g','ma','mb','official','id-a',NULL,200),
+              ('two','g','ma','mc','verified','own-a','own-c',300),
+              ('new','g','mb','mc','pending',NULL,NULL,400);")?;
+    apply(&db, 5, MIGRATIONS.len())?;
+    for (id, own, peer) in [
+        ("one", "connected", "unknown"),
+        ("two", "connected", "connected"),
+        ("new", "unreported", "unreported"),
+    ] {
+        let n: i64 = db.query_row(
+            "SELECT count(*) FROM connections WHERE request_id=? AND a_state=? AND c_state=?",
+            [id, own, peer],
+            |row| row.get(0),
+        )?;
+        assert_eq!(n, 1);
+    }
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM connections WHERE status='verified' AND a_official_id='own-a' AND c_official_id='own-c'"
+        )?,
+        1
+    );
     Ok(())
 }

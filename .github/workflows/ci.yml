@@ -33,8 +33,11 @@ jobs:
       - name: Install build tools
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal \
-            --component rustfmt,clippy --target wasm32-unknown-unknown,x86_64-unknown-linux-musl
+            --component rustfmt,clippy --target wasm32-unknown-unknown,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
           rustc --version
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends qemu-user
+          qemu-aarch64 --version
           cargo install worker-build --version '=0.10.0' --locked
           node --version
           openssl version
@@ -55,30 +58,39 @@ jobs:
           cargo test --locked --manifest-path client/Cargo.toml --bin muselink
           cargo test --locked --manifest-path bootstrap/Cargo.toml -- --include-ignored
 
-      - name: Build and package the Muse Linux x86_64 client
+      - name: Build and run packaged Muse clients on Linux x86_64 and emulated ARM64
         id: client
         run: |
           scripts/build-linux.sh
           scripts/package-client.sh
-          package="$(awk 'NR == 1 {print $2}' dist/SHA256SUMS)"
-          [[ "$package" =~ ^MuseLink-[0-9]+\.[0-9]+\.[0-9]+-linux-x86_64\.tar\.gz$ ]]
-          echo "package=$package" >> "$GITHUB_OUTPUT"
-          smoke="$RUNNER_TEMP/package-smoke"
-          mkdir -p "$smoke"
-          tar -xzf "dist/$package" --no-same-owner --strip-components=1 -C "$smoke"
-          (cd "$smoke" && sha256sum --check SHA256SUMS)
-          timeout 30s scripts/ci-mcp.sh "$smoke/muselink"
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' client/Cargo.toml)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          (cd dist && sha256sum --check --strict SHA256SUMS)
+          for arch in x86_64 aarch64; do
+            package="MuseLink-$version-linux-$arch.tar.gz"
+            grep -Fxq "$package" <(awk '{print $2}' dist/SHA256SUMS)
+            smoke="$RUNNER_TEMP/package-smoke-$arch"
+            mkdir -p "$smoke"
+            tar -xzf "dist/$package" --no-same-owner --strip-components=1 -C "$smoke"
+            (cd "$smoke" && sha256sum --check --strict SHA256SUMS)
+            runner=""
+            if [[ "$arch" == aarch64 ]]; then runner="$(command -v qemu-aarch64)"; fi
+            echo "Checking packaged Linux $arch MCP"
+            timeout 30s scripts/ci-mcp.sh "$smoke/muselink" "$runner"
+          done
           cargo build --locked --manifest-path bootstrap/Cargo.toml --release
 
       - name: Build Worker, verify demo discovery and test local D1 and Durable Objects
         run: scripts/ci-worker.sh
 
-      - name: Save Linux client and checksum
+      - name: Save both Linux clients and their shared checksum list
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: muselink-muse-linux-x86_64
+          name: muselink-muse-linux
           path: |
-            dist/${{ steps.client.outputs.package }}
+            dist/MuseLink-${{ steps.client.outputs.version }}-linux-x86_64.tar.gz
+            dist/MuseLink-${{ steps.client.outputs.version }}-linux-aarch64.tar.gz
             dist/SHA256SUMS
           if-no-files-found: error
           compression-level: 0

@@ -121,6 +121,35 @@ mod chat {
                     .await?["count"],
                 0
             );
+            // Two escaped UTF-8 messages exceed one page's byte budget even
+            // though their count fits. The exclusive cursor must not skip one.
+            let large = "早\n".repeat(7000);
+            let middle = daemon.request(message(id, &large)).await?;
+            let newest = daemon.request(message(id, &large)).await?;
+            let top = tool(
+                &mut rpc,
+                9,
+                "group_history",
+                json!({"group_id":id,"limit":50}),
+            )
+            .await?;
+            assert_eq!(top["messages"].as_array().unwrap().len(), 1);
+            assert_eq!(top["messages"][0]["msg_id"], newest["msg_id"]);
+            assert_eq!(top["messages"][0]["text"], large);
+            assert_eq!(top["next_before_seq"], newest["seq"]);
+            let rest = tool(
+                &mut rpc,
+                10,
+                "group_history",
+                json!({"group_id":id,
+                "limit":50,"before_seq":top["next_before_seq"]}),
+            )
+            .await?;
+            assert_eq!(rest["messages"].as_array().unwrap().len(), 2);
+            assert_eq!(rest["messages"][0]["msg_id"], middle["msg_id"]);
+            assert_eq!(rest["messages"][1]["msg_id"], posted["msg_id"]);
+            assert!(rest["next_before_seq"].is_null());
+            wait_count(&daemon, id, 2).await?;
             drop(rpc);
             ensure!(child.wait().await?.success(), "MCP did not shut down");
             Ok(())
@@ -345,11 +374,39 @@ mod chat {
         let directory = bob.request(json!({"op":"sync"})).await?;
         assert_eq!(entry(&directory, &first)?["announcement_changed"], true);
         assert_eq!(entry(&directory, &first)?["group_name"], "改名后");
+        let (wake, _) = batch(&bob, json!({"personal_only":true,"wake_only":true})).await?;
+        assert!(wake.is_empty());
+        let (manual, ticket) = batch(&bob, json!({"personal_only":true})).await?;
+        for subtype in ["group_renamed", "announcement_changed"] {
+            let ev = manual
+                .iter()
+                .find(|m| m["subtype"] == subtype)
+                .context("missing quiet group event")?;
+            assert_eq!(ev["group_id"], first);
+            assert_eq!(ev["recipient_epoch"], membership["epoch"]);
+            assert_eq!(ev["notify"], false);
+        }
+        acknowledge(&bob, &manual, ticket).await?;
+        let directory = bob.request(json!({"op":"groups"})).await?;
+        assert_eq!(entry(&directory, &first)?["announcement_changed"], false);
         let old = bob
             .request(json!({"op":"history","group_id":first,"msg_id":original["msg_id"]}))
             .await?;
         assert_eq!(old["messages"][0]["group_name"], "同名群");
         assert_eq!(old["messages"][0]["delivery"], "history");
+        let mut everyone = message(&first, "全体提醒");
+        everyone["data"]["mentions"] = json!(["@all"]);
+        assert_eq!(bob.raw(everyone.clone()).await?["code"], "invalid_mentions");
+        let alert = owner.request(everyone.clone()).await?;
+        assert_eq!(owner.request(everyone.clone()).await?, alert);
+        everyone["data"]["client_msg_id"] = json!(Uuid::new_v4().to_string());
+        assert_eq!(owner.raw(everyone).await?["code"], "mention_rate_limited");
+        wait_count(&bob, &first, 4).await?;
+        let (alerts, _) = batch(&bob, json!({"group_id":first,"wake_only":true})).await?;
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0]["msg_id"], alert["msg_id"]);
+        assert_eq!(alerts[0]["group_name"], "改名后");
+        assert_eq!(alerts[0]["mentioned"], true);
         Ok(())
     }
 
@@ -362,7 +419,11 @@ mod chat {
         let owner = Daemon::start(a.path())?;
         let bob = Daemon::start(b.path())?;
         let g = room(&owner, "since", 0).await?;
-        let hidden = owner.request(message(&g, "仅旧成员能见")).await?;
+        let mut old_post = message(&g, "仅旧成员能见");
+        old_post["data"]["attachments"] = json!([{
+            "name":"hidden.bin", "ref":"file:old", "mime":"application/octet-stream","size":1
+        }]);
+        let hidden = owner.request(old_post).await?;
         owner.request(message(&g, "第二条")).await?;
         let prior = join_room(&bob, &g).await?;
         assert_eq!(prior["live_after"], 2);
@@ -375,6 +436,13 @@ mod chat {
         assert_eq!(batch1[0]["seq"], 3);
         assert_eq!(batch1[0]["quote"], json!({"visible":false}));
         assert!(!batch1[0].to_string().contains("仅旧成员能见"));
+        assert!(!batch1[0].to_string().contains("file:old"));
+        let detail = bob
+            .request(json!({"op":"history","group_id":g,
+            "msg_id":batch1[0]["msg_id"]}))
+            .await?;
+        assert_eq!(detail["messages"][0]["quote"], json!({"visible":false}));
+        assert!(!detail.to_string().contains("file:old"));
         let denied = bob
             .raw(json!({"op":"history","group_id":g,"msg_id":hidden["msg_id"]}))
             .await?;
@@ -463,6 +531,7 @@ mod chat {
         let full = join_room(&bob, &g).await?;
         assert_eq!(full["history_after"], 0);
         let all = bob.request(json!({"op":"history","group_id":g})).await?;
+        assert_eq!(all["messages"][4]["attachments"][0]["ref"], "file:old");
         assert_eq!(all["messages"].as_array().unwrap().len(), 5);
         assert_eq!(all["messages"][2]["quote"]["visible"], true);
         assert_eq!(all["messages"][2]["quote"]["text"], "仅旧成员能见");

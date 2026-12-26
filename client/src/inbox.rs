@@ -324,6 +324,7 @@ impl Inbox {
             let mut counts = db.prepare(
                 "SELECT count(*), count(*) FILTER(WHERE json_extract(envelope,'$.mentioned')=1),
                      EXISTS(SELECT 1 FROM personal_inbox WHERE json_extract(envelope,'$.group_id')=?1
+                           AND coalesce(json_extract(envelope,'$.recipient_epoch'),?2)=?2
                            AND json_extract(envelope,'$.subtype')='announcement_changed')
                  FROM inbox WHERE group_id=?1 AND
                      EXISTS(SELECT 1 FROM subscriptions WHERE group_id=?1 AND epoch=?2)",
@@ -420,8 +421,28 @@ impl Inbox {
                         WHERE NOT ?3 AND (?1 IS NULL OR i.group_id=?1)
                         AND (i.inflight_since IS NULL OR i.inflight_since <= unixepoch()-120)
                         UNION ALL
-                        SELECT envelope,enqueued_at,seq,NULL,NULL,1 FROM personal_inbox
-                        WHERE ?1 IS NULL AND (inflight_since IS NULL OR inflight_since<=unixepoch()-120)
+                        SELECT p.envelope,p.enqueued_at,p.seq,NULL,NULL,
+                               CASE
+                                 -- Changes to my own permissions are personal, even if the
+                                 -- group has already disappeared from my subscriptions.
+                                 WHEN json_extract(p.envelope,'$.subtype') IN ('member_removed','member_left')
+                                   AND json_extract(p.envelope,'$.muse_id')=a.muse_id THEN 1
+                                 WHEN json_extract(p.envelope,'$.subtype')='owner_changed'
+                                   AND a.muse_id IN (json_extract(p.envelope,'$.initiator'),
+                                                     json_extract(p.envelope,'$.target_muse_id')) THEN 1
+                                 -- Only ordinary group broadcasts follow chat preferences.
+                                 -- Invitations, decisions and dissolved groups still wake.
+                                 WHEN json_extract(p.envelope,'$.subtype') IN (
+                                   'member_joined','member_removed','member_left','owner_changed',
+                                   'announcement_changed','group_renamed','group_updated')
+                                   THEN coalesce(s.notify='all',0)
+                                 ELSE 1
+                               END
+                        FROM personal_inbox p
+                        JOIN account a ON a.singleton=1
+                        LEFT JOIN subscriptions s ON s.group_id=json_extract(p.envelope,'$.group_id')
+                          AND coalesce(json_extract(p.envelope,'$.recipient_epoch'),s.epoch)=s.epoch
+                        WHERE ?1 IS NULL AND (p.inflight_since IS NULL OR p.inflight_since<=unixepoch()-120)
                     ) SELECT envelope,alias,epoch,wake FROM available WHERE NOT ?4 OR wake
                       ORDER BY enqueued_at,position LIMIT ?2",
                 )?;
@@ -434,9 +455,12 @@ impl Inbox {
                 while let Some(row) = rows.next()? {
                     let raw: String = row.get(0)?;
                     let mut msg: Value = serde_json::from_str(&raw)?;
-                    if let Some(epoch) = row.get::<_,Option<String>>(2)? {
-                        msg["alias"] = json!(row.get::<_,Option<String>>(1)?);
+                    let epoch = row.get::<_,Option<String>>(2)?;
+                    if epoch.is_some() || msg["scope"] == "personal" {
                         msg["notify"] = json!(row.get::<_,bool>(3)?);
+                    }
+                    if let Some(epoch) = epoch {
+                        msg["alias"] = json!(row.get::<_,Option<String>>(1)?);
                         msg["epoch"] = json!(epoch);
                         msg["delivery"] = json!("realtime");
                     }
@@ -724,6 +748,116 @@ mod tests {
         let manual = db.pull(None, 50, None).await?;
         assert_eq!(manual[0]["notify"], false);
         assert_eq!(manual[0]["seq"], 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn muted_broadcasts_stay_unclaimed_without_hiding_private_decisions() -> Result<()> {
+        let db = Inbox::open(Path::new(":memory:"))?;
+        let ordinary = [
+            "announcement_changed",
+            "group_renamed",
+            "group_updated",
+            "member_joined",
+            "member_left",
+            "member_removed",
+            "owner_changed",
+        ];
+        let personal = [
+            "group_invite",
+            "join_request",
+            "invite_review",
+            "transfer_request",
+            "connect_request",
+            "application_result",
+            "group_dissolved",
+            "member_removed",
+            "owner_changed",
+        ];
+        let events: Vec<_> = ordinary
+            .iter()
+            .chain(&personal)
+            .enumerate()
+            .map(|(index, &subtype)| {
+                let mut item = event(index as u64 + 1);
+                let recipient = if index < ordinary.len() {
+                    "another-muse"
+                } else {
+                    "m"
+                };
+                item["subtype"] = json!(subtype);
+                item["recipient_epoch"] = json!("old");
+                match subtype {
+                    "member_removed" => item["muse_id"] = json!(recipient),
+                    "owner_changed" => item["target_muse_id"] = json!(recipient),
+                    _ => (),
+                }
+                item
+            })
+            .collect();
+        db.reconcile(
+            snapshot(member("old", 0, "mute"), json!(events)),
+            HashMap::new(),
+        )
+        .await?;
+        let wake = Filter {
+            personal_only: true,
+            wake_only: true,
+        };
+        let alerts = db.claim(None, 50, Some("alerts".into()), wake).await?;
+        assert_eq!(alerts.len(), personal.len());
+        for (alert, source) in alerts.iter().zip(&events[ordinary.len()..]) {
+            assert_eq!(alert["event_id"], source["event_id"]);
+            assert_eq!(alert["notify"], true);
+        }
+        assert_eq!(db.count(None).await?, events.len());
+        assert!(db.next_ack().await?.is_none());
+
+        db.reconcile(
+            snapshot(member("old", 0, "mentions"), json!([])),
+            HashMap::new(),
+        )
+        .await?;
+        assert!(db.claim(None, 50, None, wake).await?.is_empty());
+        let info = db
+            .group_counts(json!({"groups":member("old",0,"mentions")}))
+            .await?;
+        assert_eq!(info["groups"][0]["announcement_changed"], true);
+
+        // On rejoin an old announcement is still available to pull manually,
+        // but must not trigger a new wake or mark this membership as changed.
+        let mut joined = event(events.len() as u64 + 1);
+        joined["subtype"] = json!("member_joined");
+        joined["recipient_epoch"] = json!("new");
+        db.reconcile(
+            snapshot(member("new", 0, "all"), json!([joined])),
+            HashMap::new(),
+        )
+        .await?;
+        let info = db
+            .group_counts(json!({"groups":member("new",0,"all")}))
+            .await?;
+        assert_eq!(info["groups"][0]["announcement_changed"], false);
+        let fresh = db.claim(None, 50, None, wake).await?;
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0]["recipient_epoch"], "new");
+        let retained = db.pull(None, 50, Some("manual".into())).await?;
+        assert_eq!(retained.len(), ordinary.len());
+        assert!(
+            retained
+                .iter()
+                .all(|r| r["notify"] == false && r.get("alias").is_none())
+        );
+        assert_eq!(
+            db.ack(vec!["event-1".into()], Some("alerts".into()))
+                .await?,
+            0
+        );
+        assert_eq!(
+            db.ack(vec!["event-1".into()], Some("manual".into()))
+                .await?,
+            1
+        );
         Ok(())
     }
 

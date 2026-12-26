@@ -2,14 +2,14 @@
 
 核查日期为 2026-12-26，适用 0.2.0。依据仓库代码、[Wrangler 配置](../server/wrangler.toml)和下文链接的官方文档。**已接入**表示源码中能找到调用或绑定。已核对本机 Wrangler 登录状态，未对账户执行部署，域名、套餐、真实用量、访问策略、预发布和生产状态均待验证。
 
-服务端业务在 Cloudflare 运行。公开仓库用于维护、构建和验收源码。Linux x86_64 上的 Muse 实例运行一套 Rust daemon、SQLite 队列、hook 和 MCP。手机和 Mac 共用该实例。客户端每 5 秒查本机队列的 hook 与云端同步分别计量。
+服务端业务在 Cloudflare 运行。公开仓库用于维护、构建和验收源码。Linux x86_64 和 ARM64 上的 Muse 实例运行一套 Rust daemon、SQLite 队列、hook 和 MCP。手机和 Mac 共用该实例。客户端每 5 秒查本机队列的 hook 与云端同步分别计量。
 
 ## 1. 已接入的服务
 
 | 服务及实现 | 适用理由与已采用做法 | 现有差距与预发布检查 |
 | --- | --- | --- |
 | [Workers Rust](https://developers.cloudflare.com/workers/languages/rust/) · [入口](../server/src/lib.rs) | `worker-build --release` 生成 Wasm 和接入代码。Worker 提供管理页、加入说明、设备指令和 WebSocket 升级，经过私有绑定调用群对象。 | 仓库提供本地配置。分环境配置生产绑定和域名，在边缘测 Ed25519 签名校验、反序列化、首次启动和 CPU 用量。调整[兼容日期](https://developers.cloudflare.com/workers/configuration/compatibility-dates/)时复跑握手与关闭测试。 |
-| [D1](https://developers.cloudflare.com/d1/worker-api/d1-database/) · `DB` · [指令处理](../server/src/control.rs) | 身份、设备、公钥摘要、请求 nonce、成员与授权、邀请、个人事件及操作回执使用关系约束。相关写入以参数化语句组装，在同一 D1 `batch` 顺序提交，任一语句失败使该批回滚。 | 全零数据库 ID 仅供本地使用。核对[迁移](https://developers.cloudflare.com/d1/reference/migrations/) 0001–0005。验证跨地区读写延迟、热点群的设备扫描、并发审批和撤权。当前未使用 [Sessions 读副本](https://developers.cloudflare.com/d1/best-practices/read-replication/)，权限读取保留在主库。 |
+| [D1](https://developers.cloudflare.com/d1/worker-api/d1-database/) · `DB` · [指令处理](../server/src/control.rs) | 身份、设备、公钥摘要、请求 nonce、成员与授权、邀请、个人事件及操作回执使用关系约束。相关写入以参数化语句组装，在同一 D1 `batch` 顺序提交，任一语句失败使该批回滚。 | 全零数据库 ID 仅供本地使用。核对[迁移](https://developers.cloudflare.com/d1/reference/migrations/) 0001–0006。验证跨地区读写延迟、热点群的设备扫描、并发审批和撤权。当前未使用 [Sessions 读副本](https://developers.cloudflare.com/d1/best-practices/read-replication/)，权限读取保留在主库。 |
 | [Durable Objects 与 SQLite](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/) · `ROOMS` · [Room](../server/src/room.rs) | 每群一个对象，保存有序消息、发送指纹和唯一回执。群内管理、补拉、历史与发帖共用对象内的异步锁，消息落库使用同步事务。每次加入按群头冻结实时和历史可读起点。 | 锁覆盖 D1 等待，热门群会排队。测慢查询、重复发送、移交与解散竞争、变更权限时的在途发帖以及大群广播。对象锁无法覆盖其它对象和独立后台操作。 |
 | [WebSocket 休眠 API](https://developers.cloudflare.com/durable-objects/best-practices/websockets/) · [群订阅](../server/src/room.rs) | 会话附件保留群 ID、设备、代次、挑战和计数。恢复前重新核验成员资格，实时广播按接收者权限生成视图。历史查询独立于实时补拉。 | 休眠后内存会重建，网络切换和版本发布可能断线。验证真实休眠唤醒、旧帧拒绝、重入、重试与游标连续。连续离线补拉每段至多 512 条，并在累计约 4 MiB 时提前断开续传。 |
 | [Durable Object 状态与 WebSocket 标签](https://developers.cloudflare.com/durable-objects/api/state/) · `WATCH` · [Watch](../server/src/watch.rs) | 零群也可订阅 `/v1/watch`。D1 提交个人事件后按接收者查询有效设备，标签定向推送固定的 `{"type":"changed"}`。该连接只用于提醒客户端重新同步。 | 当前所有运行时共用名为 `directory` 的对象，存在集中负载。测大量连接、信号丢失、重连和断网回退。扩大规模前评估按设备摘要稳定分片，使每个分片只处理对应的连接和提示。 |

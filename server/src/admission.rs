@@ -95,6 +95,52 @@ pub fn cleanup(tx: &mut Tx<'_>, departing: Option<&str>) -> Result<()> {
     )
 }
 
+// Notify applicants before migration 0005's close_unauthorized_invites
+// trigger invalidates their rows. Public applications have no invite row,
+// so close them explicitly when the public review path is switched off.
+pub fn changing_policy(
+    tx: &mut Tx<'_>,
+    previous: &Value,
+    next_owner: &str,
+    public_review: bool,
+    member_invites: bool,
+) -> Result<()> {
+    let was_public_review = previous["is_public"] == 1 && previous["join_mode"] == "approval";
+    if public_review != was_public_review {
+        notify_applicants(tx, "a.invite_id IS NULL", &[tx.group])?;
+        tx.sql(
+            "UPDATE join_applications SET status='invalid',version=version+1
+             WHERE group_id=? AND status='pending' AND invite_id IS NULL",
+            &[tx.group],
+        )?;
+    }
+    if !member_invites
+        && (previous["member_invites"] == 1 || previous["owner_muse_id"] != next_owner)
+    {
+        notify_applicants(
+            tx,
+            "i.status='active' AND i.inviter_id IS NOT ?2 AND i.approved_by IS NOT ?2",
+            &[tx.group, next_owner],
+        )?;
+    }
+    Ok(())
+}
+
+// The same Muse can regain ownership later. A decision prepared during
+// its previous term must not apply to a review inherited from a successor.
+pub fn handoff_reviews(tx: &mut Tx<'_>) -> Result<()> {
+    tx.sql(
+        "UPDATE invitations SET version=version+1
+         WHERE group_id=? AND status='pending' AND expires_at>unixepoch()",
+        &[tx.group],
+    )?;
+    tx.sql(
+        "UPDATE join_applications SET version=version+1
+         WHERE group_id=? AND status='pending' AND expires_at>unixepoch()",
+        &[tx.group],
+    )
+}
+
 // Keep codes, delivery channels and unbound invite IDs out of other people's
 // pending views. Only the applicant and current owner may read the reason.
 const PENDING:&str="SELECT 'invite' AS kind, i.invite_id AS item_id, i.group_id,g.group_name,i.invite_id,i.inviter_id,u.muse_name AS inviter_name,
@@ -379,16 +425,24 @@ async fn create(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
 // A cancellation, code rotation or another successful claimant closes all
 // remaining applications. Each applicant has at most one pending row per group.
 fn notify_closed(tx: &mut Tx<'_>, invite: &str, departing: &str) -> Result<()> {
-    tx.sql("INSERT INTO personal(recipient,seq,event_id,group_id,subtype,detail)
+    notify_applicants(
+        tx,
+        "(?2='' OR a.invite_id=?2)
+         AND (?3='' OR a.applicant_id=?3 OR i.inviter_id=?3 OR i.target_id=?3)",
+        &[tx.group, invite, departing],
+    )
+}
+
+fn notify_applicants(tx: &mut Tx<'_>, predicate: &'static str, params: &[&str]) -> Result<()> {
+    tx.sql(&format!("INSERT INTO personal(recipient,seq,event_id,group_id,subtype,detail)
             SELECT a.applicant_id,
               (SELECT coalesce(max(seq),0)+1 FROM personal p WHERE p.recipient=a.applicant_id),
               'evt_'||lower(hex(randomblob(16))),a.group_id,'application_result',
               json_object('application_id',a.application_id,'status','invalid','version',a.version+1)
             FROM join_applications a LEFT JOIN invitations i ON i.invite_id=a.invite_id
-            WHERE a.group_id=?1 AND (?2='' OR a.invite_id=?2)
-              AND (?3='' OR a.applicant_id=?3 OR i.inviter_id=?3 OR i.target_id=?3)
-              AND a.status='pending' AND a.expires_at>unixepoch() RETURNING recipient",
-        &[tx.group,invite,departing])
+            WHERE a.group_id=?1 AND ({predicate})
+              AND a.status='pending' AND a.expires_at>unixepoch() RETURNING recipient"),
+        params)
 }
 
 async fn update(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
@@ -570,7 +624,7 @@ async fn join(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
         tx.valid_until(deadline)
     }
     if direct {
-        return admit(tx, tx.actor, invitation, "");
+        return admit(tx, tx.actor, invitation, None);
     }
     let reason = field(tx.body, "reason").trim();
     if tx.body.get("reason").is_some_and(|v| !v.is_string())
@@ -653,7 +707,7 @@ async fn decide_application(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
                      WHERE group_id=?1 AND invite_id=?2 AND (target_id IS NULL OR target_id=?3)
                      AND NOT EXISTS(SELECT 1 FROM invite_blocks WHERE recipient_id=?3 AND source_id=inviter_id)",
                         &[tx.group,invite,applicant]).await?.is_none() {return Ok(invalid())}
-                return admit(tx, applicant, invite, app);
+                return admit(tx, applicant, invite, Some((app, version)));
             }
             Some(false) => "rejected",
             None => return Ok(err("invalid_decision", "请明确批准或拒绝")),
@@ -675,21 +729,32 @@ async fn decide_application(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
     Ok(result)
 }
 
-fn admit(tx: &mut Tx<'_>, candidate: &str, invite: &str, app: &str) -> Result<Value> {
+fn admit(
+    tx: &mut Tx<'_>,
+    candidate: &str,
+    invite: &str,
+    application: Option<(&str, i64)>,
+) -> Result<Value> {
     // check_admission in migration 0005 validates this first statement at
     // commit, before any slot is consumed or a new membership is created.
-    audit(tx, "joined", candidate, invite, app)?;
+    audit(
+        tx,
+        "joined",
+        candidate,
+        invite,
+        application.map_or("", |(id, _)| id),
+    )?;
     let mut result =
         json!({"op":field(tx.body,"op"),"group_id":tx.group,"status":"joined","muse_id":candidate});
-    if !app.is_empty() {
+    if let Some((app, version)) = application {
         tx.sql("UPDATE join_applications SET status='approved',version=version+1 WHERE application_id=?",&[app])?;
         tx.event(
             candidate,
             "application_result",
-            json!({"application_id":app,"status":"approved","version":2}),
+            json!({"application_id":app,"status":"approved","version":version+1}),
         )?;
         result["application_id"] = json!(app);
-        result["version"] = json!(2);
+        result["version"] = json!(version + 1);
     }
     if !invite.is_empty() {
         notify_closed(tx, invite, "")?;

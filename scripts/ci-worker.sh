@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local-only integration runner. Requires the packaged Linux client in dist/
+# Local-only integration runner. Requires the both packaged Linux clients in dist/
 # and the compiled bootstrap utility, plus worker-build and npm on PATH.
 set -euo pipefail
 umask 077
@@ -68,7 +68,10 @@ PY
 # Keep the random local administrator credential out of argv, artifacts and
 # Wrangler logs. The demo signing seed only exists in the bootstrap process.
 "$tool" stage-demo "$origin" "$tmp/server/public" > "$tmp/muse-demo.pub"
-"$tool" preview-local "$origin" "$tmp/muse-demo.pub" "$tmp/server/public" linux-x86_64 > "$tmp/disk.json"
+targets=(linux-x86_64 linux-aarch64)
+for target in "${targets[@]}"; do
+    "$tool" preview-local "$origin" "$tmp/muse-demo.pub" "$tmp/server/public" "$target" > "$tmp/disk-$target.json"
+done
 # A matching static file must never shadow a dynamic Worker route.
 printf 'shadow' > "$tmp/server/public/health"
 admin="$(openssl rand -hex 32)"
@@ -93,11 +96,17 @@ for attempt in {1..90}; do
     sleep 1
 done
 # Check the ephemeral signature before sending any fixture credentials.
-"$tool" preview-demo "$origin" "$tmp/muse-demo.pub" > "$tmp/online.json"
-cmp "$tmp/disk.json" "$tmp/online.json"
-jq -e '.status=="preview_only" and .target=="linux-x86_64" and
-       (.verified_files|length)==6 and .actions_performed==[]' "$tmp/online.json" >/dev/null
-echo 'Signed loopback discovery and all six files verified.'
+for target in "${targets[@]}"; do
+    "$tool" preview-demo "$origin" "$tmp/muse-demo.pub" "$target" > "$tmp/online-$target.json"
+    cmp "$tmp/disk-$target.json" "$tmp/online-$target.json"
+    jq -e --arg target "$target" '
+        .status=="preview_only" and .target==$target and .actions_performed==[] and
+        (.verified_files|length)==7 and
+        [.verified_files[] | select(.target!=null) | .target]==["linux-x86_64","linux-aarch64"] and
+        .package==("/releases/"+.version+"/MuseLink-"+.version+"-"+$target+".tar.gz")
+    ' "$tmp/online-$target.json" >/dev/null
+    echo "Signed loopback discovery and seven files verified for $target."
+done
 check_cache() {
     local path="$1" expected="$2"
     curl -q --noproxy '*' --fail --silent --show-error --max-time 10 -D - -o /dev/null "$origin$path" |
@@ -105,13 +114,15 @@ check_cache() {
 }
 check_cache /.well-known/muselink.json 'no-cache, no-transform'
 check_cache /.well-known/muselink.json.sig 'no-cache, no-transform'
-package_path="$(cd "$tmp/server/public" && find releases -name '*.tar.gz' -type f)"
-check_cache "/${package_path}" 'public, max-age=300, must-revalidate, no-transform'
+for target in "${targets[@]}"; do
+    package_path="$(jq -er .package "$tmp/online-$target.json")"
+    check_cache "$package_path" 'public, max-age=300, must-revalidate, no-transform'
+done
 check_cache /join no-store
 tests=(cargo test --locked --manifest-path client/Cargo.toml --test local_cloudflare)
 "${tests[@]}" -- --list > "$tmp/scenarios"
-[[ "$(grep -c ': test$' "$tmp/scenarios")" -ge 14 ]]
-for scenario in interrupted_worker_redelivery v2_all_writes v2_watch_zero_group_gets_private_hint_and_automatic_delivery; do
+[[ "$(grep -c ': test$' "$tmp/scenarios")" -ge 15 ]]
+for scenario in governance::v2_governance_handoff_refreshes_reviews_and_closes_invalid_requests interrupted_worker_redelivery v2_all_writes v2_watch_zero_group_gets_private_hint_and_automatic_delivery; do
     grep -Fxq "$scenario: test" "$tmp/scenarios" || {
         echo "Required integration scenario missing: $scenario" >&2
         exit 1

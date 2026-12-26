@@ -13,7 +13,7 @@
 
 ## 2. 升级目录和 Room
 
-使用与目标环境匹配的配置，先核对 `wrangler d1 migrations list` 输出。已到 0003 的实例只应补 [0004_self_service.sql](../server/migrations/0004_self_service.sql) 与 [0005_admission.sql](../server/migrations/0005_admission.sql)。新建空库从 0001 起按序应用。回环环境完整命令见[运维文档](operations.md)。生产变更需另行安排。
+使用与目标环境匹配的配置，先核对 `wrangler d1 migrations list` 输出。已到 0003 的实例只应补 [0004_self_service.sql](../server/migrations/0004_self_service.sql)、[0005_admission.sql](../server/migrations/0005_admission.sql) 和 [0006_connection_reports.sql](../server/migrations/0006_connection_reports.sql)。已到 0005 的库只补 0006。原有官方 ID 只保留在所属一方。已进入官方流程但缺少本方 ID 时迁移为 unknown，不推断拒绝或到期。新建空库从 0001 起按序应用。回环环境完整命令见[运维文档](operations.md)。生产变更需另行安排。
 
 | 数据 | 升级后的预期 |
 | --- | --- |
@@ -58,7 +58,7 @@ PRAGMA foreign_key_check;
 
 ## 4. 离线 SQL 阻断检查
 
-[核对 Room](../server/rollback/verify-room.sql) 和 [重建 0003 副本](../server/rollback/0005-0004_to_0003.sql) 是本机 SQLite 演练脚本。**禁止提交到 D1、放入正向 migrations 目录或直接在运行时状态目录操作。** 以下示意需要隔离的已核验 SQLite 导出文件、采用现行 Wrangler 默认表名和文件名的迁移记录、完整群对象清单与支持 URI 只读附加的 SQLite。此项目没有替生产环境导出或还原 Room 的工具。
+[核对 Room](../server/rollback/verify-room.sql) 和 [重建 0003 副本](../server/rollback/0006-0004_to_0003.sql) 是本机 SQLite 演练脚本。**禁止提交到 D1、放入正向 migrations 目录或直接在运行时状态目录操作。** 以下示意需要隔离的已核验 SQLite 导出文件、采用现行 Wrangler 默认表名和文件名的迁移记录、完整群对象清单与支持 URI 只读附加的 SQLite。此项目没有替生产环境导出或还原 Room 的工具。
 
 在仓库根目录开启全新 `sqlite3 -bail :memory:` 会话。用 0001–0003 生成不含用户数据的目标，模拟默认迁移清单。下方使用演示路径，实际用受保护的离线副本。任何 SQL 错误都立即退出并丢弃临时输出。
 
@@ -86,7 +86,7 @@ DETACH DATABASE old_room;
 DETACH DATABASE current_room;
 
 -- 全部群验证完成后，在同一个连接中执行一次
-.read server/rollback/0005-0004_to_0003.sql
+.read server/rollback/0006-0004_to_0003.sql
 SELECT count(*) FROM main.memberships;
 PRAGMA main.foreign_key_check;
 ```
@@ -108,4 +108,4 @@ cargo test --manifest-path client/Cargo.toml --locked --offline migrate_a_bound_
 cargo test --manifest-path client/Cargo.toml --locked --offline trusted_recovery_keeps_cursor
 ```
 
-本机 5 项独立目录与 Room 样本测试通过。覆盖旧成员和未知归属保留、同一主人多个同名 Muse 的权限与别名隔离、核定现任群主、空变化回退再升级、16 类目录变化和缺失或有变化的群日志阻断。最后两条的本地客户端 SQLite 测试也通过，已包含在客户端单测总数内。用户本机真实队列、生产密钥、当前 Wrangler 状态、真实 Cloudflare 恢复与 Muse 运行时未被这组测试使用。
+本机 6 项独立目录与 Room 样本测试通过。覆盖旧成员和未知归属保留、同一主人多个同名 Muse 的权限与别名隔离、核定现任群主、空变化回退再升级、16 类目录变化和缺失或有变化的群日志阻断。最后两条的本地客户端 SQLite 测试也通过，已包含在客户端单测总数内。用户本机真实队列、生产密钥、当前 Wrangler 状态、真实 Cloudflare 恢复与 Muse 运行时未被这组测试使用。

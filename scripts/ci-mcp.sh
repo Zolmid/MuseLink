@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Run the exact packaged executable using a fresh HOME and no credentials.
+# Pass an absolute emulator path as the second argument for cross-architecture CI.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-python3 - "${1:-dist/muselink-linux-x86_64}" <<'PY'
+python3 - "${1:-dist/muselink-linux-x86_64}" "${2:-}" <<'PY'
 import json
 from pathlib import Path
 import os
@@ -11,9 +12,10 @@ import sys
 import tempfile
 
 exe = Path(sys.argv[1]).resolve(strict=True)
+runner = [Path(sys.argv[2]).resolve(strict=True)] if sys.argv[2] else []
 with tempfile.TemporaryDirectory() as home:
     child = subprocess.Popen(
-        [exe, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        [*runner, exe, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         text=True, cwd=home, env={"HOME": home, "PATH": os.defpath}
     )
     def call(method, params, ident=None):

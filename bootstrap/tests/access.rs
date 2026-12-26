@@ -14,6 +14,23 @@ use tempfile::{TempDir, tempdir};
 const ORIGIN: &str = "http://127.0.0.1:18876";
 const TOOL: &str = env!("CARGO_BIN_EXE_muselink-bootstrap");
 
+fn package_fixture(root: &Path, target: &str, machine: u16) -> Result<()> {
+    let prefix = format!("MuseLink-0.2.0-{target}");
+    let output = fs::File::create(root.join(format!("dist/{prefix}.tar.gz")))?;
+    let gzip = flate2::write::GzEncoder::new(output, flate2::Compression::fast());
+    let mut tar = tar::Builder::new(gzip);
+    let mut header = tar::Header::new_gnu();
+    let mut bytes = [0u8; 64];
+    bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+    header.set_size(bytes.len() as u64);
+    header.set_mode(0o755);
+    header.set_cksum();
+    tar.append_data(&mut header, format!("{prefix}/muselink"), &bytes[..])?;
+    tar.into_inner()?.finish()?;
+    Ok(())
+}
+
 struct Fixture {
     project: TempDir,
     public: PathBuf,
@@ -42,10 +59,8 @@ impl Fixture {
             real.join("../docs/bootstrap.md"),
             root.join("docs/bootstrap.md"),
         )?;
-        fs::write(
-            root.join("dist/MuseLink-0.2.0-linux-x86_64.tar.gz"),
-            "fixture for Muse Linux x86_64",
-        )?;
+        package_fixture(root, "linux-x86_64", 62)?;
+        package_fixture(root, "linux-aarch64", 183)?;
         let output = Command::new(TOOL)
             .current_dir(root)
             .args(["stage-demo", ORIGIN])
@@ -99,7 +114,16 @@ impl Fixture {
 #[test]
 fn fresh_runtime_verifies_every_asset_and_never_installs() -> Result<()> {
     let f = Fixture::create()?;
-    for args in [&[][..], &["linux-x86_64"][..]] {
+    let default = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        "linux-aarch64"
+    } else {
+        "linux-x86_64"
+    };
+    for (args, target) in [
+        (&[][..], default),
+        (&["linux-x86_64"][..], "linux-x86_64"),
+        (&["linux-aarch64"][..], "linux-aarch64"),
+    ] {
         let output = f.run(args)?;
         ensure!(
             output.status.success(),
@@ -109,12 +133,12 @@ fn fresh_runtime_verifies_every_asset_and_never_installs() -> Result<()> {
         let report: Value = serde_json::from_slice(&output.stdout)?;
         assert_eq!(report["status"], "preview_only");
         assert_eq!(report["mode"], "demo");
-        assert_eq!(report["target"], "linux-x86_64");
+        assert_eq!(report["target"], target);
         assert_eq!(
             report["package"],
-            "/releases/0.2.0/MuseLink-0.2.0-linux-x86_64.tar.gz"
+            format!("/releases/0.2.0/MuseLink-0.2.0-{target}.tar.gz")
         );
-        assert_eq!(report["verified_files"].as_array().unwrap().len(), 6);
+        assert_eq!(report["verified_files"].as_array().unwrap().len(), 7);
         assert_eq!(report["actions_performed"], json!([]));
         assert!(report["owner_approval_required"].as_array().unwrap().len() >= 5);
         let templates = &report["templates"];
@@ -123,7 +147,10 @@ fn fresh_runtime_verifies_every_asset_and_never_installs() -> Result<()> {
         assert!(config.get("groups").is_none());
         assert_eq!(
             templates["mcp"]["mcpServers"]["muselink"]["command"],
-            if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            if cfg!(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )) {
                 f.home.join(".local/bin/muselink")
             } else {
                 PathBuf::from("/home/muse/.local/bin/muselink")
@@ -150,7 +177,10 @@ fn fresh_runtime_verifies_every_asset_and_never_installs() -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 #[test]
 fn production_preview_stops_before_network_on_non_muse_platform() -> Result<()> {
     let out = Command::new(TOOL)
@@ -158,7 +188,35 @@ fn production_preview_stops_before_network_on_non_muse_platform() -> Result<()> 
         .output()?;
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
-    assert!(String::from_utf8(out.stderr)?.contains("Muse Linux x86_64 VM"));
+    assert!(String::from_utf8(out.stderr)?.contains("Muse Linux x86_64 or ARM64 VM"));
+    Ok(())
+}
+
+#[test]
+fn missing_or_wrong_architecture_cannot_be_signed() -> Result<()> {
+    let f = Fixture::create()?;
+    let root = f.project.path();
+    for (target, machine) in [("linux-aarch64", 62), ("linux-x86_64", 183)] {
+        let dest = root.join("must-stay-empty");
+        let reject = || -> Result<()> {
+            let output = Command::new(TOOL)
+                .current_dir(root)
+                .args(["stage-demo", ORIGIN])
+                .arg(&dest)
+                .output()?;
+            ensure!(
+                !output.status.success() && output.stdout.is_empty() && !dest.exists(),
+                "Invalid release was staged"
+            );
+            Ok(())
+        };
+        let archive = root.join(format!("dist/MuseLink-0.2.0-{target}.tar.gz"));
+        fs::remove_file(archive)?;
+        reject()?;
+        package_fixture(root, target, machine)?;
+        reject()?;
+        package_fixture(root, target, if machine == 62 { 183 } else { 62 })?;
+    }
     Ok(())
 }
 
@@ -216,6 +274,11 @@ fn even_valid_signatures_cannot_override_origin_lifetime_or_compatibility() -> R
         ("/files/0/path", json!("https://other.example/guide")),
         ("/files/1/path", json!("/../outside")),
         ("/files/5/target", json!("macos-arm64")),
+        ("/files/6/target", json!("linux-x86_64")),
+        (
+            "/files/6/path",
+            json!("/releases/0.2.0/MuseLink-0.2.0-linux-x86_64.tar.gz"),
+        ),
         ("/capabilities/0", json!("unsupported")),
         ("/mode", json!("release")),
     ] {

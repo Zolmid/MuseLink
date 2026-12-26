@@ -212,6 +212,119 @@ mod governance {
 
     #[tokio::test]
     #[ignore = "local Wrangler only"]
+    async fn v2_governance_handoff_refreshes_reviews_and_closes_invalid_requests() -> Result<()> {
+        let port = local_port()?;
+        let a = register(port, "", "A").await?;
+        let b = register(port, "", "B").await?;
+        let c = register(port, "", "C").await?;
+        let d = register(port, "", "D").await?;
+        let group = create(port, &a, &b).await?;
+        let gid = &group["group_id"];
+        let aid = identity(port, &a).await?;
+        let bid = identity(port, &b).await?;
+        let transfer = |version: u64, target: &Value| json!({"op":"transfer","group_id":gid,"version":version,"target_muse_id":target});
+        let accept = |t: &Value| json!({"op":"transfer_accept","group_id":gid,"transfer_id":t["transfer_id"],"version":t["version"]});
+        let policy = |version: u64, public: bool| json!({"op":"update","group_id":gid,"is_public":public,"join_mode":"approval","version":version});
+        let apply = || json!({"op":"apply","group_id":gid});
+        let decide = |app: &Value, version: u64| {
+            json!({"op":"application_decide","group_id":gid,"approve":true,
+                "application_id":app["application_id"],"version":version})
+        };
+        let cancelled = run(port, &a, transfer(3, &bid)).await?;
+        run(port, &a, policy(3, true)).await?;
+        forbidden(port, &b, accept(&cancelled)).await?;
+        for side in [&a, &b] {
+            let inbox = command(port, side, json!({"op":"sync"})).await?;
+            assert_eq!(
+                inbox["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e["subtype"] == "transfer_result"
+                        && e["transfer_id"] == cancelled["transfer_id"]
+                        && e["status"] == "cancelled"
+                        && e["reason"] == "group_updated")
+                    .count(),
+                1
+            );
+        }
+        let issue = || json!({"op":"invite_create","group_id":gid});
+        let proposal = run(port, &b, issue()).await?;
+        let review = |version: u64| {
+            json!({"op":"invite_decide","group_id":gid,"invite_id":proposal["invite_id"],
+                "version":version,"approve":true})
+        };
+        let issued = run(port, &a, issue()).await?;
+        let via_code = run(
+            port,
+            &d,
+            json!({"op":"apply","group_id":gid,"code":issued["code"]}),
+        )
+        .await?;
+        let public = run(port, &c, apply()).await?;
+        let first = run(port, &a, transfer(4, &bid)).await?;
+        run(port, &b, accept(&first)).await?;
+        forbidden(port, &a, decide(&public, 1)).await?;
+        forbidden(port, &b, decide(&via_code, 1)).await?;
+        let inbox = command(port, &d, json!({"op":"sync"})).await?;
+        assert!(
+            inbox["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["subtype"] == "application_result"
+                    && e["application_id"] == via_code["application_id"]
+                    && e["status"] == "invalid")
+        );
+        let second = run(port, &b, transfer(5, &aid)).await?;
+        run(port, &a, accept(&second)).await?;
+        forbidden(port, &a, decide(&public, 1)).await?;
+        forbidden(port, &a, review(1)).await?;
+        let pending = command(port, &a, json!({"op":"pending"})).await?;
+        for id in [&public["application_id"], &proposal["invite_id"]] {
+            assert!(
+                pending["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|x| x["item_id"] == *id && x["version"] == 3)
+            );
+        }
+        assert_eq!(run(port, &a, review(3)).await?["status"], "active");
+        let result = run(port, &a, decide(&public, 3)).await?;
+        assert_eq!(result["version"], 4);
+        let inbox = command(port, &c, json!({"op":"sync"})).await?;
+        assert!(
+            inbox["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["application_id"] == public["application_id"]
+                    && e["version"] == 4
+                    && e["status"] == "approved")
+        );
+
+        // Closing and reopening a public application path never reactivates
+        // a decision prepared for that earlier public period.
+        let previous = run(port, &d, apply()).await?;
+        run(port, &a, policy(6, false)).await?;
+        assert_eq!(
+            command(port, &d, json!({"op":"pending"})).await?["items"],
+            json!([])
+        );
+        run(port, &a, policy(7, true)).await?;
+        forbidden(port, &a, decide(&previous, 1)).await?;
+        let renewed = run(port, &d, apply()).await?;
+        assert_ne!(renewed["application_id"], previous["application_id"]);
+        assert_eq!(
+            run(port, &a, decide(&renewed, 1)).await?["status"],
+            "joined"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "local Wrangler only"]
     async fn v2_governance_race_and_removed_target() -> Result<()> {
         let port = local_port()?;
         let a = register(port, "", "Alice").await?;

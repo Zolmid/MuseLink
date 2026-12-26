@@ -264,12 +264,40 @@ async fn v2_all_writes() -> Result<()> {
         "peer_muse_id":peer,"identity_verified":true,"official_state":"connected",
         "official_connection_id":reference})
     };
+    let mut observed = official;
+    for state in ["pending", "unknown"] {
+        observed = matrix
+            .verify(
+                &b,
+                json!({"op":"connect_report","group_id":g,"request_id":rid,
+           "version":observed["version"],"official_state":state}),
+            )
+            .await?;
+        let check = json!({"op":"connect_status","group_id":g,"request_id":rid});
+        let own = command(port, &b, check.clone()).await?;
+        let other = command(port, &a, check).await?;
+        ensure!(
+            own["my_report"] == state
+                && own["official_status"] == "unverified"
+                && own["status"] == "official",
+            "Lost observation or inferred an official decision"
+        );
+        ensure!(
+            other["my_report"] == "unreported",
+            "Official report leaked or replaced peer observation"
+        );
+    }
     let single = matrix
-        .verify(&b, report(&official["version"], a_id, "b-fixture"))
+        .verify(&b, report(&observed["version"], a_id, "b-fixture"))
         .await?;
     ensure!(
         single["status"] == "official",
         "single report marked established"
+    );
+    let history = json!({"op":"connect_history"});
+    ensure!(
+        command(port, &b, history.clone()).await?["items"] == json!([]),
+        "Single-party association listed"
     );
     let both = matrix
         .verify(&a, report(&single["version"], &b_id, "a-fixture"))
@@ -302,6 +330,35 @@ async fn v2_all_writes() -> Result<()> {
     matrix.verify(&b,json!({"op":"dissolve","group_id":g,"confirmation":preview["confirmation"],"confirmed":true})).await?;
     let settled = command(port, &b, json!({"op":"sync","after":0})).await?;
     ensure!(settled["groups"] == json!([]), "group still active");
+    // After dissolution the original notification and the group directory are
+    // unnecessary. A new runtime can recover just its side of the association.
+    for (dir, peer, own, hidden) in [
+        (&a, &b_id, "a-fixture", "b-fixture"),
+        (&b, a_id, "b-fixture", "a-fixture"),
+    ] {
+        let found = command(
+            port,
+            dir,
+            json!({"op":"connect_history","peer_muse_id":peer}),
+        )
+        .await?;
+        ensure!(
+            found["items"]
+                == json!([{"group_id":g,"request_id":rid,"peer_muse_id":peer,"official_connection_id":own}])
+                && found["requires_official_recheck"] == true
+                && !found.to_string().contains(hidden),
+            "Private connection history mixed identities or inferred a live connection"
+        );
+        ensure!(
+            command(port, dir, json!({"op":"connect_history","after_id":rid})).await?["items"]
+                == json!([]),
+            "Invalid connection cursor"
+        );
+    }
+    ensure!(
+        command(port, &c, history).await?["items"] == json!([]),
+        "Unrelated Muse can see association"
+    );
     let feed = settled["events"]
         .as_array()
         .context("missing final events")?;

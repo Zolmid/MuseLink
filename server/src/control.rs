@@ -69,7 +69,8 @@ impl Tx<'_> {
         self.sql(
             "INSERT INTO personal(recipient,seq,event_id,group_id,subtype,detail)
         SELECT m.muse_id,coalesce((SELECT max(seq) FROM personal WHERE recipient=m.muse_id),0)+1,
-        'evt_'||lower(hex(randomblob(16))),m.group_id,?2,?3 FROM memberships m WHERE m.group_id=?1 RETURNING recipient",
+        'evt_'||lower(hex(randomblob(16))),m.group_id,?2,json_set(?3,'$.recipient_epoch',m.epoch)
+        FROM memberships m WHERE m.group_id=?1 RETURNING recipient",
             &[self.group, subtype, &detail.to_string()],
         )
     }
@@ -139,7 +140,7 @@ pub async fn command(mut req: Request, env: &Env) -> Result<Response> {
     let group = field(&body, "group_id");
     let answer = match op {
         "recovery_check" | "sync" | "groups" | "pending" | "discover" | "create" | "event_ack"
-        | "invite_preview" => in_room(env, "", &hash, &body, 0).await?,
+        | "connect_history" | "invite_preview" => in_room(env, "", &hash, &body, 0).await?,
         _ if !valid_group(group) => err("invalid_group", "A stable group_id is required"),
         _ => {
             let mut init = RequestInit::new();
@@ -212,6 +213,7 @@ pub async fn in_room(env: &Env, group: &str, hash: &str, body: &Value, head: i64
     match op {
         "recovery_check" | "sync" | "groups" | "discover" | "pending" => return read(&tx).await,
         "invite_preview" | "invite_audit" => return admission::handle(&mut tx).await,
+        "connect_history" => return bridge::history(&tx).await,
         "connect_status" | "connect_link" => return bridge::handle(&mut tx).await,
         _ => {}
     }

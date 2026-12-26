@@ -18,6 +18,7 @@ pub enum Op {
     InvitePreview,
     InviteAudit,
     ConnectStatus,
+    ConnectHistory,
     ConnectLink,
     Create,
     Update,
@@ -62,6 +63,7 @@ impl Op {
                 | Self::InvitePreview
                 | Self::InviteAudit
                 | Self::ConnectStatus
+                | Self::ConnectHistory
                 | Self::ConnectLink
         )
     }

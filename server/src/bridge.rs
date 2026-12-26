@@ -1,6 +1,6 @@
 //! The Muse runtime owns the official tools. A notification never carries
 //! a pairing URL. Only the selected recipient may retrieve the private handoff.
-use crate::control::{Tx, err, field, id, now, one};
+use crate::control::{Tx, err, field, id, now, one, rows};
 use serde_json::{Value, json};
 use worker::{Result, Url};
 
@@ -40,6 +40,13 @@ fn view(row: &Value, actor: &str) -> Value {
     let mut value = json!({"request_id":row["request_id"],"group_id":row["group_id"],"version":row["version"],"status":status,
         "peer_muse_id":row[if initiator{"target_muse_id"}else{"initiator"}],"expires_at":row["expires_at"],
         "official_status":"unverified","message":"请在官方渠道核实"});
+    value["my_report"] = row[if initiator { "a_state" } else { "c_state" }].clone();
+    if status == "official" {
+        value["next_tool"] = json!("connection.list");
+        if value["my_report"] == "pending" {
+            value["message"] = json!("本人上次查询时官方邀请仍在等待，需在官方渠道重新核对");
+        }
+    }
     if status == "verified" {
         value["official_status"] = json!("both_reported_connected");
         value["official_connection_id"] = row[if initiator {
@@ -52,6 +59,46 @@ fn view(row: &Value, actor: &str) -> Value {
     }
     value
 }
+// Restore only the caller's own previously matched IDs after a VM change.
+// Verified records outlive group membership. They are not live presence data.
+pub async fn history(tx: &Tx<'_>) -> Result<Value> {
+    let after = field(tx.body, "after_id");
+    let peer = field(tx.body, "peer_muse_id");
+    if ["after_id", "peer_muse_id"].iter().any(|k| {
+        tx.body
+            .get(*k)
+            .is_some_and(|v| !v.as_str().is_some_and(crate::valid_group))
+    }) {
+        return Ok(err(
+            "invalid_query",
+            "Expected stable non-empty identifiers",
+        ));
+    }
+    let mut items = rows(
+        tx.db,
+        "SELECT request_id,group_id,
+          CASE WHEN initiator=?1 THEN target_muse_id ELSE initiator END AS peer_muse_id,
+          CASE WHEN initiator=?1 THEN a_official_id ELSE c_official_id END AS official_connection_id
+        FROM connections WHERE status='verified' AND a_state='connected' AND c_state='connected'
+          AND ((initiator=?1 AND (?2='' OR target_muse_id=?2))
+            OR (target_muse_id=?1 AND (?2='' OR initiator=?2))) AND request_id>?3
+        ORDER BY request_id LIMIT 41",
+        &[tx.actor, peer, after],
+    )
+    .await?;
+    let next = if items.len() > 40 {
+        items[39]["request_id"].clone()
+    } else {
+        Value::Null
+    };
+    items.truncate(40);
+    Ok(
+        json!({"op":"connect_history","items":items,"next_after_id":next,
+        "requires_official_recheck":true, "next_tool":"connection.list",
+        "message":"历史核对记录，当前联系状态请在官方渠道核实"}),
+    )
+}
+
 pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
     let (b, a, g) = (tx.body, tx.actor, tx.group);
     let op = field(b, "op");
@@ -143,10 +190,20 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
             } else {
                 "a_official_id"
             };
+            let state_col = if sender { "a_state" } else { "c_state" };
+            let reported = field(b, "official_state");
             tx.sql(
-                &format!("UPDATE connections SET {own}=nullif(?,'') WHERE request_id=?"),
-                &[if established { connection } else { "" }, rid],
+                &format!(
+                    "UPDATE connections SET {own}=nullif(?,''),{state_col}=? WHERE request_id=?"
+                ),
+                &[if established { connection } else { "" }, reported, rid],
             )?;
+            result["my_report"] = json!(reported);
+            result["message"] = if reported == "pending" {
+                json!("本人上次查询时官方邀请仍在等待，需在官方渠道重新核对")
+            } else {
+                json!("请在官方渠道核实")
+            };
             if established && row[their].is_string() {
                 "verified"
             } else {
@@ -165,6 +222,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
     result["version"] = json!(next);
     if status == "verified" {
         result["official_status"] = json!("both_reported_connected");
+        result["next_tool"] = json!("connection.get");
         result["message"] = json!("双方已核对，使用 connect_status 读取自己的连接 ID");
     }
     Ok(result)
