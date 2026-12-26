@@ -17,7 +17,7 @@
 | **合计** | **63** | **0** |
 
 ```text
-local_cloudflare  14 passed, 0 failed, 0 ignored, finished in 136.24s
+local_cloudflare  14 passed, 0 failed, 0 ignored, finished in 130.93s
 watch to personal queue including write 345 ms
 preview_only  linux-x86_64  verified_files=6  actions_performed=[]
 ```
@@ -42,6 +42,6 @@ preview_only  linux-x86_64  verified_files=6  actions_performed=[]
 | L | 同一 daemon 的 CLI、socket、stdio MCP，进程重启、复制停机快照、密钥轮换、旧端请求及旧回执拒绝 | 手机与 Mac 共享真实 Muse VM、实际换机 |
 | M | 仅 Linux x86_64 发行。构建、校验、旧版升级与静态快照回退演练 | 目标 VM 实际运行、systemd 登录前启动和云端快照恢复 |
 | N | Linux 包与模板、独立公钥、错误签名、文件篡改、过期、跨源、不兼容和无授权只读预览 | 实际主人的逐项确认、安装和撤销，正式发布密钥 |
-| O | 公开仓库的自动构建工作流已编写，Cloudflare 官方建议与差距已记录 | 远程状态以 [Actions 记录](https://github.com/Zolmid/MuseLink/actions)为准。无自动生产发布 |
+| O | 公开仓库推送已触发构建，Wrangler 压缩、同名动态路由、四组缓存响应头和六个签名文件在本机通过 | 远程状态以 [Actions 记录](https://github.com/Zolmid/MuseLink/actions)为准。无自动生产发布 |
 
 **未通过与修正。** 首轮共享出口连续测试触发 429，现已拆分入口和设备计数并复测通过。空资产目录启动 Wrangler 后才暂存清单曾返回 404，先暂存再启动已验证通过。最终本机套件没有未通过项。标准回退只覆盖停写期间可证明一致的快照，存在新版写入时拒绝降级。

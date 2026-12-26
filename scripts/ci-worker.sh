@@ -53,19 +53,17 @@ wrangler="$tmp/server/node_modules/.bin/wrangler"
 artifacts="${MUSELINK_CI_ARTIFACTS:-$root/dist/worker-dry-run}"
 mkdir -p "$artifacts"
 install -m 644 "$tmp"/bundle/*.js "$tmp"/bundle/*.wasm "$artifacts/"
-python3 - "$artifacts" <<'PY'
+python3 - "$tmp/bundle" <<'PY'
 from pathlib import Path
-import hashlib, sys
+import sys
 root = Path(sys.argv[1])
-files = sorted(root.glob('*.wasm')) + sorted(root.glob('*.js'))
-if not any(p.suffix == '.wasm' and p.read_bytes().startswith(b'\0asm') for p in files):
+if not any(p.read_bytes().startswith(b'\0asm') for p in root.glob('*.wasm')):
     sys.exit('Worker Wasm module missing')
-if not any(p.suffix == '.js' and p.stat().st_size for p in files):
+if not any(p.stat().st_size for p in root.glob('*.js')):
     sys.exit('Worker JS loader missing')
-with (root / 'SHA256SUMS').open('w') as output:
-    for p in files:
-        print(hashlib.sha256(p.read_bytes()).hexdigest(), ' ', p.name, sep='', file=output)
 PY
+(cd "$tmp/bundle" && shasum -a 256 ./*.js ./*.wasm) > "$artifacts/SHA256SUMS"
+(cd "$artifacts" && shasum -a 256 -c SHA256SUMS)
 
 # Keep the random local administrator credential out of argv, artifacts and
 # Wrangler logs. The demo signing seed only exists in the bootstrap process.
