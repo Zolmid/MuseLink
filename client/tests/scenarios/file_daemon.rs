@@ -144,10 +144,13 @@ mod file_daemon {
         ensure!(!sent.to_string().contains("sender-only"));
         let retry = call(&sender, "group_upload_file", upload.clone()).await?;
         ensure!(retry["task_id"] == first["task_id"] && retry["file_ref"] == reference);
-        let mut changed = upload;
-        changed["op"] = json!("file_upload");
-        changed["waiting"] = json!(true);
-        ensure!(sender.raw(changed).await?["code"] == "operation_conflict");
+        // A direct retry omits MCP's default waiting flag. Both entry points
+        // must recover the same completed task, including after a restart.
+        let mut direct = upload;
+        direct["op"] = json!("file_upload");
+        ensure!(sender.request(direct.clone()).await? == retry);
+        direct["waiting"] = json!(true);
+        ensure!(sender.raw(direct).await?["code"] == "operation_conflict");
         ensure!(call(&sender, "group_pull", json!({"wake_only":true})).await?["count"] == 0);
         ensure!(call(&sender, "group_unread_count", json!({})).await?["count"] == 0);
 
@@ -209,8 +212,13 @@ mod file_daemon {
         ensure!(mcp_ack(&reader.1, id, &batch["receipt"]).await?["count"] == 0);
         ensure!(mcp_ack(&reader.1, id, &wake["receipt"]).await?["count"] == 1);
         ensure!(mcp_ack(&reader.1, id, &wake["receipt"]).await?["count"] == 0);
-        let replay = call(&reader, "group_download_file", download).await?;
+        let replay = call(&reader, "group_download_file", download.clone()).await?;
         ensure!(replay["task_id"] == queued["task_id"] && replay["path"] == received["path"]);
+        let mut direct = download;
+        direct["op"] = json!("file_download");
+        ensure!(reader.request(direct.clone()).await? == replay);
+        direct["waiting"] = json!(false);
+        ensure!(reader.raw(direct).await?["code"] == "operation_conflict");
         ensure!(call(&reader, "group_unread_count", json!({})).await?["count"] == 0);
         for daemon in [&sender, &reader] {
             let list = call(daemon, "group_file_status", json!({})).await?;

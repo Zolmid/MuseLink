@@ -66,6 +66,55 @@ mod governance {
 
     #[tokio::test]
     #[ignore = "requires disposable local Wrangler D1 and Room"]
+    async fn exact_group_lookup_separates_membership_from_discovery() -> Result<()> {
+        let port = local_port()?;
+        let owner = register(port, "", "Creator").await?;
+        let guest = register(port, "", "Guest").await?;
+        let private = run(port, &owner, json!({"op":"create","group_name":"Weekend"})).await?;
+        let private_id = &private["group_id"];
+        // A public title can equal a private ID. Only the title search may match.
+        let public = run(
+            port,
+            &owner,
+            json!({"op":"create","group_name":private_id,"is_public":true}),
+        )
+        .await?;
+        let public_id = &public["group_id"];
+        for req in [
+            json!({"op":"groups","group_id":private_id}),
+            json!({"op":"groups","group_number":private["group_number"]}),
+            json!({"op":"groups","query":"week"}),
+        ] {
+            let mine = command(port, &owner, req.clone()).await?;
+            assert_eq!(mine["groups"].as_array().unwrap().len(), 1);
+            assert_eq!(mine["groups"][0]["group_id"], *private_id);
+            assert_eq!(command(port, &guest, req).await?["groups"], json!([]));
+        }
+        for actor in [&owner, &guest] {
+            let hidden =
+                command(port, actor, json!({"op":"discover","group_id":private_id})).await?;
+            assert_eq!(hidden["groups"], json!([]));
+            for req in [
+                json!({"op":"discover","group_id":public_id}),
+                json!({"op":"discover","query":private_id}),
+            ] {
+                let found = command(port, actor, req).await?;
+                assert_eq!(found["groups"].as_array().unwrap().len(), 1);
+                assert_eq!(found["groups"][0]["group_id"], *public_id);
+                assert!(found["groups"][0].get("alias").is_none());
+            }
+        }
+        for op in ["groups", "discover"] {
+            let bad = json!({"op":op,"group_id":private_id,"group_number":public["group_number"]});
+            assert_eq!(command(port, &owner, bad).await?["code"], "invalid_group");
+        }
+        let snapshot = command(port, &owner, json!({"op":"sync","group_id":private_id})).await?;
+        assert_eq!(snapshot["groups"].as_array().unwrap().len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable local Wrangler D1 and Room"]
     async fn group_numbers_follow_visibility_and_survive_policy_changes() -> Result<()> {
         let port = local_port()?;
         let owner = register(port, "", "Creator").await?;

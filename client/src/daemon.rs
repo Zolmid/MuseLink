@@ -34,6 +34,20 @@ pub(crate) struct Config {
     socket_path: Option<PathBuf>,
 }
 
+pub(crate) const DEFAULT_SOCKET: &str = "~/.local/share/muselink/bridge.sock";
+
+impl Config {
+    pub(crate) fn socket_path(&self) -> Result<PathBuf> {
+        let path = expand(
+            self.socket_path
+                .as_deref()
+                .unwrap_or(Path::new(DEFAULT_SOCKET)),
+        )?;
+        ensure!(path.is_absolute(), Msg::SocketAbsolute.text());
+        Ok(path)
+    }
+}
+
 pub(crate) fn expand(path: &Path) -> Result<PathBuf> {
     match path.strip_prefix("~") {
         Ok(rest) => Ok(
@@ -251,7 +265,7 @@ impl Bridge {
     }
 }
 
-pub(crate) fn read_config(config: &str) -> Result<Config> {
+pub(crate) fn read_config(config: impl AsRef<Path>) -> Result<Config> {
     let contents = fs::read_to_string(config).context(Msg::ConfigRead.text())?;
     let mut cfg: Config =
         toml::from_str(&contents).map_err(|_| anyhow::anyhow!(Msg::ConfigInvalid.text()))?;
@@ -263,11 +277,7 @@ fn settings(config: &str) -> Result<(String, String, PathBuf)> {
     let cfg = read_config(config)?;
     let token = read_token(&cfg.token_file).context(Msg::DeviceKeyRead.text())?;
     crate::enroll::check_binding(&cfg.token_file, &cfg.server, &token)?;
-    let path = expand(
-        cfg.socket_path
-            .as_deref()
-            .unwrap_or(Path::new("~/.local/share/muselink/bridge.sock")),
-    )?;
+    let path = cfg.socket_path()?;
     Ok((cfg.server, token, path))
 }
 

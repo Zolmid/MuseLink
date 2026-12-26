@@ -96,6 +96,7 @@ catalog! {
     MissingOperationId => "Writes require an operation_id. Reuse it only on retry.", "写入缺少 operation_id，重试时沿用原 ID";
     RetryCommand => "Retry with the same operation_id and request", "操作未确认，可使用相同的 operation_id 和请求重试";
     ServiceUnavailable => "Service unavailable", "服务暂不可用";
+    GroupLookup => "Use one valid group_id, group_number or query.", "请提供有效的群 ID、群号或查询文字，三选一。";
     GroupInvalid => "invalid group", "群 ID 无效";
     PostInvalid => "Expected group_id, client_msg_id and text", "群消息需要有效的 group_id、client_msg_id 和 text";
     Offline => "Group is not connected", "群聊尚未连接";

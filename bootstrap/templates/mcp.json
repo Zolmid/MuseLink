@@ -3,7 +3,7 @@
     "muselink": {
       "command": "{{home}}/.local/bin/muselink",
       "args": ["mcp"],
-      "env": { "MUSELINK_SOCKET": "{{home}}/.local/share/muselink/bridge.sock" }
+      "env": { "MUSELINK_CONFIG": "~/.config/muselink/config.toml" }
     }
   }
 }

@@ -643,7 +643,8 @@ async fn update(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
     let op = field(tx.body, "op");
     let invite = field(tx.body, "invite_id");
     let Some(i)=one(tx.db,
-        "SELECT i.inviter_id,i.target_id,i.status,i.version,i.expires_at,i.owner_delivery,i.official_delivery,i.code_hash,
+        "SELECT i.inviter_id,i.target_id,i.status,i.version,i.expires_at,i.expires_at<=unixepoch() AS expired,
+                i.owner_delivery,i.official_delivery,i.code_hash,
                 m.epoch=i.inviter_epoch AS current_member,u.muse_name AS inviter_name,
                 EXISTS(SELECT 1 FROM live_invitations l WHERE l.invite_id=i.invite_id) AS live
          FROM invitations i JOIN muses u ON u.muse_id=i.inviter_id
@@ -654,6 +655,7 @@ async fn update(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
     let owner = field(g, "owner_muse_id");
     let version = number(&i, "version");
     let expires = number(&i, "expires_at");
+    let expired = number(&i, "expired") == 1;
     let status = field(&i, "status");
     if !match op {
         "invite_decide" => tx.actor == owner,
@@ -706,13 +708,18 @@ async fn update(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
             &[channel, outcome, &version.to_string(), invite],
         )?;
         audit(tx, &format!("{channel}_{outcome}"), target, invite, "")?;
+        // A late receipt records delivery of the original text. Expiry is
+        // derived at read time, just as in the issuer's preview.
+        if status == "active" && expired {
+            result["status"] = json!("expired");
+        }
         result["delivery"] = json!(outcome);
         result["channel"] = json!(channel);
         result["issuance_id"] = json!(issuance);
         return Ok(result);
     }
     if number(&i, "current_member") != 1
-        || expires <= number(g, "now")
+        || expired
         || !(status == "pending" || number(&i, "live") == 1)
     {
         return Ok(stale());

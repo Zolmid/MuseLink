@@ -316,6 +316,28 @@ impl Daemon {
         Ok(serde_json::from_slice(&out.stdout)?)
     }
 
+    // Exercise an ordinary write through MCP, then retry the same operation
+    // over the flat socket API. One-time secrets have distinct retry rules.
+    async fn mcp_receipt(&self, body: Value) -> Result<Value> {
+        let request = write_op(body);
+        let mut args = request.as_object().context("command fields")?.clone();
+        let op = args.remove("op").context("command op")?;
+        let id = args.remove("operation_id").context("operation ID")?;
+        let receipt = mcp_tool(
+            Path::new(env!("CARGO_BIN_EXE_muselink")),
+            &self.1,
+            "group_command",
+            json!({"op":op,"operation_id":id,"args":args}),
+        )
+        .await?;
+        ensure!(receipt["op"] == op, "{op} rejected via MCP");
+        ensure!(
+            self.request(request).await? == receipt,
+            "{op} retry changed its result"
+        );
+        Ok(receipt)
+    }
+
     async fn receive(&self, posted: &Value, via_mcp: bool) -> Result<Value> {
         let frame = self.request(json!({"op":"pull","limit":50})).await?;
         let msg = &frame["data"];
@@ -351,10 +373,16 @@ async fn mcp_ack(socket: &Path, id: &Value, receipt: &Value) -> Result<Value> {
 }
 
 async fn mcp_tool(executable: &Path, socket: &Path, name: &str, args: Value) -> Result<Value> {
-    let mut child = tokio::process::Command::new(executable)
+    let mut cmd = tokio::process::Command::new(executable);
+    cmd.env_remove("MUSELINK_CONFIG")
+        .env("MUSELINK_SOCKET", socket);
+    mcp_with_env(cmd, name, args).await
+}
+
+async fn mcp_with_env(mut cmd: tokio::process::Command, name: &str, args: Value) -> Result<Value> {
+    let mut child = cmd
         .arg("mcp")
         .env_remove("MUSELINK_TEST_ADMIN")
-        .env("MUSELINK_SOCKET", socket)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
@@ -946,6 +974,21 @@ include!("scenarios/governance.rs");
 #[tokio::test]
 #[ignore = "local Wrangler only, copies an isolated, stopped test daemon"]
 async fn v2_runtime_rotation_keeps_progress_and_expires_the_old_device() -> Result<()> {
+    async fn invitation(port: u16, guest: &TempDir, target: &Value) -> Result<Value> {
+        let group = admission_write(
+            port,
+            guest,
+            json!({"op":"create","group_name":"未决","join_mode":"open"}),
+        )
+        .await?;
+        admission_write(
+            port,
+            guest,
+            json!({"op":"invite_create","group_id":group["group_id"],"target_muse_id":target}),
+        )
+        .await
+    }
+
     let port = local_port()?;
     let old = register(port, "", "VM1").await?;
     let guest = register(port, "", "Guest").await?;
@@ -954,23 +997,64 @@ async fn v2_runtime_rotation_keeps_progress_and_expires_the_old_device() -> Resu
     let group = owner
         .request(write_op(json!({"op":"create","group_name":"换机"})))
         .await?;
-    let grant = command(
-        port,
-        &guest,
-        write_op(json!({"op":"create","group_name":"未决"})),
+    let first = invitation(port, &guest, &account["muse_id"]).await?;
+    let second = invitation(port, &guest, &account["muse_id"]).await?;
+    owner.request(json!({"op":"sync"})).await?;
+    let send = |id: &str| {
+        json!({"op":"post","data":{"group_id":group["group_id"],
+        "text":"resume","client_msg_id":id}})
+    };
+    let done = owner.request(send("processed")).await?;
+    let unfinished = owner.request(send("unfinished")).await?;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let count = owner.request(json!({"op":"unread_count"})).await?["count"]
+                .as_u64()
+                .context("missing count")?;
+            if count >= 4 {
+                ensure!(count == 4, "unexpected duplicate before migration");
+                return Ok::<_, anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await??;
+    // One hook batch spans two independent rooms' invitations and two chat
+    // messages. A second caller acknowledges only the processed subset.
+    let before = owner
+        .cli_request(json!({"op":"pull","wake_only":true}))
+        .await?;
+    let rows = before["messages"].as_array().context("mixed delivery")?;
+    assert_eq!(rows.len(), 4);
+    let notice = |invite: &Value| rows.iter().find(|m| m["invite_id"] == invite["invite_id"]);
+    let handled = notice(&first).context("first invitation")?;
+    let unhandled = notice(&second).context("second invitation")?;
+    let client = Path::new(env!("CARGO_BIN_EXE_muselink"));
+    let ack = mcp_tool(
+        client,
+        &owner.1,
+        "group_ack",
+        json!({
+            "msg_ids":[handled["msg_id"],done["msg_id"]],"receipt":before["receipt"]
+        }),
     )
     .await?;
-    let invitation=command(port,&guest,write_op(json!({"op":"invite_create","group_id":grant["group_id"],"target_muse_id":account["muse_id"]}))).await?;
-    owner.request(json!({"op":"sync"})).await?;
-    let notice = owner.hook_pull().await?;
-    let event = &notice["messages"][0]["msg_id"];
-    assert_eq!(notice["messages"][0]["invite_id"], invitation["invite_id"]);
-    owner
-        .request(json!({"op":"ack","msg_ids":[event],"receipt":notice["receipt"]}))
-        .await?;
-    let sent=owner.request(json!({"op":"post","data":{"group_id":group["group_id"],"text":"resume","client_msg_id":"checkpoint"}})).await?;
-    let before = owner.hook_pull().await?;
-    assert_eq!(before["messages"][0]["msg_id"], sent["msg_id"]);
+    assert_eq!(ack["count"], 2);
+    assert_eq!(
+        owner.request(json!({"op":"unread_count"})).await?["count"],
+        2
+    );
+    assert_eq!(owner.cli_request(json!({"op":"pull"})).await?["count"], 0);
+
+    // Keep a signed but unsent old decision to simulate a delayed request.
+    let late_decision = signed(
+        port,
+        &old,
+        &write_op(json!({
+            "op":"invite_decline","group_id":first["group_id"],
+            "invite_id":first["invite_id"],"version":first["version"]
+        })),
+    )?;
     drop(owner);
     let target = rotate(port, account["muse_id"].as_str().unwrap()).await?;
     let expired = signed(
@@ -993,25 +1077,64 @@ async fn v2_runtime_rotation_keeps_progress_and_expires_the_old_device() -> Resu
     ensure!(out.status.success(), "recover failed");
     let recovered = Daemon::start(target.path())?;
     recovered.request(json!({"op":"sync"})).await?;
-    let after = recovered.hook_pull().await?;
-    assert_eq!(after["messages"], before["messages"]);
+    let after = recovered
+        .cli_request(json!({"op":"pull","with_receipt":false}))
+        .await?;
+    let remaining = after["messages"].as_array().context("recovered messages")?;
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining.contains(unhandled));
+    let chat = rows
+        .iter()
+        .find(|m| m["msg_id"] == unfinished["msg_id"])
+        .context("unfinished chat")?;
+    assert!(remaining.contains(chat));
+    assert!(after["receipt"].is_string());
     assert_ne!(after["receipt"], before["receipt"]);
-    for (r, n) in [(&before, 0), (&after, 1)] {
+    for (r, n) in [(&Value::Null, 0), (&before, 0), (&after, 2), (&after, 0)] {
         assert_eq!(
             recovered
-                .request(json!({"op":"ack","msg_ids":[sent["msg_id"]],"receipt":r["receipt"]}))
+                .request(json!({"op":"ack","msg_ids":[unhandled["msg_id"],unfinished["msg_id"]],"receipt":r["receipt"]}))
                 .await?["count"],
             n
         );
     }
-    assert_eq!(
-        recovered.request(json!({"op":"pending"})).await?["items"][0]["invite_id"],
-        invitation["invite_id"]
-    );
+    let pending = recovered.request(json!({"op":"pending"})).await?;
+    let items = pending["items"].as_array().context("recovered decisions")?;
+    assert_eq!(items.len(), 2);
+    for invite in [&first, &second] {
+        assert!(
+            items
+                .iter()
+                .any(|item| item["invite_id"] == invite["invite_id"])
+        );
+    }
     assert_eq!(
         recovered.request(json!({"op":"unread_count"})).await?["count"],
         0
     );
+
+    // Concurrent socket and MCP requests share the new daemon. Only one
+    // acceptance is committed even when both callers submit it together.
+    let accept = write_op(json!({"op":"invite_accept","group_id":first["group_id"],
+        "invite_id":first["invite_id"]}));
+    let mcp = json!({"op":"invite_accept","operation_id":accept["operation_id"],
+        "args":{"group_id":first["group_id"],"invite_id":first["invite_id"]}});
+    let (wire, tool) = tokio::try_join!(
+        recovered.request(accept),
+        mcp_tool(client, &recovered.1, "group_command", mcp)
+    )?;
+    assert_eq!(wire, tool);
+    assert_eq!(wire["status"], "joined");
+    assert_eq!(
+        late_decision.send().await?.status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+    let pending = recovered.request(json!({"op":"pending"})).await?;
+    assert_eq!(pending["items"].as_array().unwrap().len(), 1);
+    assert_eq!(pending["items"][0]["invite_id"], second["invite_id"]);
+    let joined = recovered.hook_pull().await?;
+    assert_eq!(joined["messages"][0]["subtype"], "member_joined");
+    assert_eq!(joined["messages"][0]["group_id"], first["group_id"]);
     Ok(())
 }
 

@@ -14,6 +14,20 @@ import tempfile
 exe = Path(sys.argv[1]).resolve(strict=True)
 runner = [Path(sys.argv[2]).resolve(strict=True)] if sys.argv[2] else []
 with tempfile.TemporaryDirectory() as home:
+    # Validate the packaged user unit against an isolated installation layout.
+    # No user manager is started and no system files are changed.
+    if sys.platform == "linux" and exe.name == "muselink":
+        binary = Path(home) / ".local/bin/muselink"
+        binary.parent.mkdir(parents=True)
+        binary.symlink_to(exe)
+        runtime = Path(home) / "run"
+        runtime.mkdir(mode=0o700)
+        subprocess.run(
+            ["systemd-analyze", "--user", "--man=no", "verify", exe.with_name("muselink.service")],
+            env={"HOME": home, "XDG_RUNTIME_DIR": str(runtime), "PATH": os.defpath},
+            check=True, timeout=10,
+        )
+        print("Verified packaged systemd user unit.")
     child = subprocess.Popen(
         [*runner, exe, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         text=True, cwd=home, env={"HOME": home, "PATH": os.defpath}

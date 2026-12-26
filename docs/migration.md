@@ -2,6 +2,12 @@
 
 [English](migration.md) · [简体中文](migration.zh-CN.md)
 
+## From 0.2.4 to 0.2.5
+
+Keep D1 at 0012. Room storage, inbox tables, device keys and membership epochs are unchanged. Update the Worker before using exact public ID lookup. After an approved client upgrade, refresh the user unit and MCP entry as shown in [the upgrade guide](bootstrap.md). Compare `groups` and `pending` with the pre-upgrade snapshot, including any custom socket path.
+
+To revert the Worker, restore its matching signed assets and keep the databases in place. Older Workers can ignore exact ID filters. Check the returned `group_id` before acting on a result. If a client needs reverting, restore the previous installed client and matching MCP and service configuration from the stopped runtime backup. Keep the latest queue and receipts. The 0.2.4 hook sets a fixed default socket. For a custom path, keep the 0.2.5 client or use a local copy of the older hook configured for that path and set the same `MUSELINK_SOCKET` in MCP.
+
 ## Prepare a consistent backup
 
 1. Pause hooks and stop daemons. Close registration and write traffic, drain pending writes and disconnect WebSockets.

@@ -172,8 +172,12 @@ done
 
 tests=(cargo test --locked --manifest-path client/Cargo.toml --test local_cloudflare)
 "${tests[@]}" -- --list > "$tmp/scenarios"
-[[ "$(grep -c ': test$' "$tmp/scenarios")" -ge 28 ]]
+[[ "$(grep -c ': test$' "$tmp/scenarios")" -ge 29 ]]
 required_scenarios=(
+    governance::exact_group_lookup_separates_membership_from_discovery
+    chat::v2_chat_sources_aliases_mentions_and_same_group_replies
+    v2_runtime_rotation_keeps_progress_and_expires_the_old_device
+    v2_invite_forward_preview_decisions_and_one_place
     small_groups::warning_recovery_and_automatic_dissolution
     file_posts::file_access_follows_messages_membership_and_forwarding
     file_daemon::multipart_mcp_transfers_wake_only_when_requested

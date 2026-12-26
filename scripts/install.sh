@@ -71,7 +71,7 @@ version="$(jq -er --arg origin "$service" --arg fp "$fp" '
         .command_protocol=="/v1/command" and (.client_min|semver)<=$n and $n<(.client_max_exclusive|semver) and
         .issued_at<=now and now<.expires_at and (.expires_at-.issued_at)<=2592000 and
         (.capabilities | type == "array" and
-          (["groups","personal_inbox","receipt_ack","owner_approved_enrollment"] - . | length == 0)) and
+          (["groups","personal_inbox","receipt_ack","owner_approved_enrollment","owner_approved_setup"] - . | length == 0)) and
         (if (.capabilities | index("file_transfers")) then
             .file_limits | .resumable == true and
             all(.max_upload_concurrency, .max_download_concurrency, .max_parts,
@@ -141,7 +141,9 @@ tar -xzf "$archive" --no-same-owner
 jq -e 'now < .expires_at' manifest.json >/dev/null || fail "Expired release" "发行版本已过期"
 sed "s|{{websocket}}|$(jq -er .websocket manifest.json)|g" "$bundle/daemon.toml" > config.toml
 jq --arg home "$HOME" '.mcpServers.muselink |=
-    (.command=($home+"/.local/bin/muselink") | .env.MUSELINK_SOCKET=($home+"/.local/share/muselink/bridge.sock"))' "$bundle/mcp.json" > mcp.local.json
+    (.command=($home+"/.local/bin/muselink") |
+     if .env.MUSELINK_SOCKET then .env.MUSELINK_SOCKET=($home+"/.local/share/muselink/bridge.sock") else . end)' \
+    "$bundle/mcp.json" > mcp.local.json
 if [[ "$action" == --preview ]]; then
     jq -c --arg sha "$manifest_sha" --arg target "linux-$arch" \
         --rawfile guide "$bundle/bootstrap.md" --rawfile daemon config.toml --slurpfile mcp mcp.local.json \

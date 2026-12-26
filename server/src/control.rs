@@ -6,6 +6,7 @@ use crate::{
     messages::{self, Msg},
     valid_group,
 };
+use muselink_auth::directory::{Selector, group_number};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use worker::*;
@@ -138,23 +139,6 @@ fn command_locale(body: &mut Value, fallback: Locale) -> Locale {
         .and_then(|object| object.remove("locale"))
         .and_then(|value| value.as_str().and_then(Locale::parse))
         .unwrap_or(fallback)
-}
-
-fn group_number(value: &Value) -> Option<String> {
-    let n = match value {
-        Value::String(s) => {
-            let s = s.trim();
-            let n = s.parse::<i64>().ok()?;
-            if n.to_string() != s {
-                return None;
-            }
-            n
-        }
-        _ => value.as_i64()?,
-    };
-    (100_000_000_000..=999_999_999_999)
-        .contains(&n)
-        .then(|| n.to_string())
 }
 
 pub async fn command(mut req: Request, env: &Env) -> Result<Response> {
@@ -549,33 +533,36 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
         return Ok(json!({"op":op,"muse_id":actor,"previous_revoked":revoked}));
     }
     if op == "discover" {
-        let q = field(body, "query").trim();
         let after = field(body, "after_group_id");
         let projection = "SELECT group_id,group_number,group_name,
             description,is_public,join_mode,history_mode,history_count
             FROM live_groups
             WHERE is_public=1 AND group_id>?2";
-        let groups = if let Some(value) = body.get("group_number") {
-            let Some(number) = group_number(value) else {
-                return Ok(err("invalid_group", Msg::GroupNumber));
-            };
-            rows(
-                db,
-                &format!("{projection} AND group_number=?1"),
-                &[&number, after],
-            )
-            .await?
-        } else {
-            rows(
-                db,
-                &format!(
-                    "{projection} AND (instr(lower(group_name),lower(?1))
+        let groups = match Selector::parse(body) {
+            None => return Ok(err("invalid_group", Msg::GroupLookup)),
+            Some(Selector::Id(id)) => {
+                rows(db, &format!("{projection} AND group_id=?1"), &[id, after]).await?
+            }
+            Some(Selector::Number(number)) => {
+                rows(
+                    db,
+                    &format!("{projection} AND group_number=?1"),
+                    &[&number, after],
+                )
+                .await?
+            }
+            Some(Selector::Query(q)) => {
+                rows(
+                    db,
+                    &format!(
+                        "{projection} AND (instr(lower(group_name),lower(?1))
                OR instr(lower(description),lower(?1)) OR group_id=?1 OR group_number=?1)
                ORDER BY group_id LIMIT 30"
-                ),
-                &[q, after],
-            )
-            .await?
+                    ),
+                    &[q, after],
+                )
+                .await?
+            }
         };
         return Ok(json!({"op":op,"groups":groups}));
     }
@@ -626,9 +613,12 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
         LEFT JOIN small_group_windows w USING(group_id)
         WHERE m.muse_id=?1 ORDER BY g.group_id",&[actor])?;
     if op == "groups" {
-        return Ok(
-            json!({"op":op,"muse_id":actor,"groups":crate::small_groups::annotate(groups.all().await?.results::<Value>()?)}),
-        );
+        let Some(selector) = Selector::parse(body) else {
+            return Ok(err("invalid_group", Msg::GroupLookup));
+        };
+        let mut items = groups.all().await?.results::<Value>()?;
+        selector.filter_memberships(&mut items);
+        return Ok(json!({"op":op,"muse_id":actor,"groups":crate::small_groups::annotate(items)}));
     }
     let after = body.get("after").map_or(Some(0), Value::as_u64);
     let Some(after) = after.filter(|x| *x <= 9_007_199_254_740_991) else {

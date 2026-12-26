@@ -214,6 +214,10 @@ fn fresh_runtime_verifies_every_asset_and_never_installs() -> Result<()> {
             .to_str()
             .unwrap()
         );
+        assert_eq!(
+            templates["mcp"]["mcpServers"]["muselink"]["env"],
+            json!({"MUSELINK_CONFIG":"~/.config/muselink/config.toml"})
+        );
         assert!(templates["systemd_user"].is_string());
         assert!(templates["hook_sh"].as_str().unwrap().contains("wake_only"));
         assert!(fs::read_dir(&f.home)?.next().is_none());
@@ -549,6 +553,23 @@ fn installer_checks_signed_updates_and_preserves_existing_state() -> Result<()> 
     let pin = String::from_utf8(stage.stdout)?;
     let prior = f.project.path().join("prior");
     previous_release(&release, &prior, &SigningKey::from_bytes(&bytes))?;
+    // A valid signature alone does not make a guide from before owner-approved
+    // setup usable. Reject that manifest before downloading its archive.
+    let incompatible = f.project.path().join("incompatible");
+    fs::create_dir_all(incompatible.join(".well-known"))?;
+    let mut legacy: Value =
+        serde_json::from_slice(&fs::read(prior.join(".well-known/muselink.json"))?)?;
+    legacy["capabilities"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|c| c != "owner_approved_setup");
+    let raw = serde_json::to_vec(&legacy)?;
+    let incompatible_digest = hex::encode(Sha256::digest(&raw));
+    fs::write(
+        incompatible.join(".well-known/muselink.json.sig"),
+        SigningKey::from_bytes(&bytes).sign(&raw).to_bytes(),
+    )?;
+    fs::write(incompatible.join(".well-known/muselink.json"), raw)?;
     let installer = f.project.path().join("install.sh");
     fs::write(&installer, offline_installer()?)?;
     let version = env!("CARGO_PKG_VERSION");
@@ -589,6 +610,17 @@ fn installer_checks_signed_updates_and_preserves_existing_state() -> Result<()> 
             Ok(())
         };
         let check = ["--check"];
+        for args in [
+            &check[..],
+            &["--preview"],
+            &["--owner-approved", &incompatible_digest],
+        ] {
+            reject(
+                run(&incompatible, &installer, args)?,
+                "incompatible release",
+            )?;
+        }
+        assert!(fs::read_dir(&home)?.next().is_none());
         let initial = report(run(&prior, &installer, &check)?)?;
         assert_eq!(
             initial,
@@ -649,6 +681,10 @@ fn installer_checks_signed_updates_and_preserves_existing_state() -> Result<()> 
         );
         let rendered = root.join("current/mcp.local.json");
         assert_eq!(mcp, plan["templates"]["mcp"]);
+        assert_eq!(
+            mcp["mcpServers"]["muselink"]["env"],
+            json!({"MUSELINK_CONFIG":"~/.config/muselink/config.toml"})
+        );
         fs::remove_file(&rendered)?;
         let repair = report(run(&prior, &update, &["--preview"])?)?;
         assert!(!rendered.exists());
@@ -662,7 +698,7 @@ fn installer_checks_signed_updates_and_preserves_existing_state() -> Result<()> 
         let state = [
             (
                 config,
-                "server = 'wss://chat.example.org'\n# local settings\n",
+                "server = 'wss://chat.example.org'\ntoken_file = '~/.config/muselink/device.token'\nsocket_path = '~/.local/share/muselink/custom socket.sock'\n",
             ),
             (home.join(".config/muselink/device.token"), "device"),
             (home.join(".config/muselink/device.token.enroll"), "binding"),
@@ -696,6 +732,7 @@ fn installer_checks_signed_updates_and_preserves_existing_state() -> Result<()> 
 
         let preview = report(run(&release, &update, &["--preview"])?)?;
         assert_eq!(preview["status"], "preview_only");
+        assert_eq!(preview["templates"]["mcp"], mcp);
         assert_eq!(preview["version"], version);
         assert_eq!(preview["file_limits"]["resumable"], true);
         assert_eq!(fs::read(&bin)?, old_binary);
@@ -716,6 +753,7 @@ fn installer_checks_signed_updates_and_preserves_existing_state() -> Result<()> 
             reject(run(&prior, &update, args)?, "Older release 0.2.0")?;
         }
         assert_eq!(fs::read_link(root.join("current"))?, Path::new(version));
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(&rendered)?)?, mcp);
         assert_eq!(fs::read(root.join("0.2.0/muselink"))?, old_binary);
         let new_binary = fs::read(&bin)?;
         assert_eq!(new_binary, old_binary[..old_binary.len() - 1]);

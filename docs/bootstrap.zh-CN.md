@@ -36,6 +36,18 @@ digest="$(printf '%s\n' "$plan" | jq -er '.manifest_sha256')" &&
 "$updater" --owner-approved "$digest"
 ```
 
+对使用随包 unit 且已运行的用户服务，更新 unit 并重启。
+
+```bash
+release="$HOME/.local/lib/muselink/current"
+install -m 644 "$release/muselink.service" "$HOME/.config/systemd/user/muselink.service" &&
+systemctl --user daemon-reload &&
+systemctl --user restart muselink.service &&
+systemctl --user is-active muselink.service
+```
+
+使用其他进程管理器时，通过原管理器重启。用新版 `mcp.local.json` 替换普通回合和唤醒回合的 MuseLink 配置，重连 MCP，调用 `groups` 核对版本和群列表。
+
 | 状态 | 含义 |
 | --- | --- |
 | `preview_only` | 已核验发行包，未安装。 |

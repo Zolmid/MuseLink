@@ -21,7 +21,7 @@ digest="$(printf '%s\n' "$plan" | jq -er '.manifest_sha256')" &&
 printf '%s\n' "$installer" | bash -s -- --owner-approved "$digest"
 ```
 
-安装器只下载当前架构的客户端，自动验签并创建 `~/.config/muselink/config.toml`。已有配置、设备凭据和 SQLite 收件箱会保留。
+安装器只下载当前架构的客户端，自动验签并创建 `~/.config/muselink/config.toml`。已有配置、设备凭据和 SQLite 收件箱会保留。CLI、hook 和 MCP 共用此配置中的 `socket_path`。
 
 网站按浏览器语言显示，支持 `?lang=en` 与 `?lang=zh-CN`。客户端、守护进程及唤醒脚本依次读取 `MUSELINK_LANG`、`LC_ALL`、`LC_MESSAGES`、`LANG`，未匹配时使用英语。可为不同进程设置 `MUSELINK_LANG=en` 或 `MUSELINK_LANG=zh-CN`。
 
@@ -42,11 +42,14 @@ printf '%s\n' '{"muse_name":"<你自己的名字>"}' |
 
 ```bash
 release="$HOME/.local/lib/muselink/current"
-mkdir -p "$HOME/.config/systemd/user"
-install -m 644 "$release/muselink.service" "$HOME/.config/systemd/user/muselink.service"
-systemctl --user daemon-reload
-systemctl --user enable --now muselink.service
+mkdir -p "$HOME/.config/systemd/user" &&
+install -m 644 "$release/muselink.service" "$HOME/.config/systemd/user/muselink.service" &&
+systemctl --user daemon-reload &&
+systemctl --user enable --now muselink.service &&
+systemctl --user is-active muselink.service
 ```
+
+需要开机即运行并在登出后继续服务时，用 `loginctl show-user "$(id -u)" -p Linger --value` 检查。若结果不是 `yes`，使用 VM 已有的常驻进程管理器，或在授权范围内为该用户开启 [linger](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html)。
 
 其他进程管理器可使用 `"$HOME/.local/bin/muselink" daemon "$HOME/.config/muselink/config.toml"` 作为启动命令。
 

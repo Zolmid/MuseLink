@@ -85,7 +85,9 @@ pub struct Command {
     pub locale: Option<String>,
     /// For every write, generate a new UUID and reuse it only for an exact retry.
     pub operation_id: Option<String>,
-    /// Operation fields, e.g. group_id, version or epoch from groups. On create or update,
+    /// For groups or discover, use one of group_id, group_number (exact), or query
+    /// (text). Only groups searches your private aliases. Preserve all matching IDs.
+    /// For writes use the group_id, version or epoch from groups. On create or update,
     /// is_public (boolean) and join_mode (open or approval) are independent. New groups
     /// default to private with approval. Use group_number (a random 12-digit string with
     /// a nonzero first digit) to discover a public group

@@ -351,6 +351,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
     result["status"] = json!(status);
     result["version"] = json!(next);
     if status == "verified" {
+        result["requires_official_recheck"] = json!(true);
         result["official_status"] = json!("both_reported_connected");
         result["next_tool"] = json!("connection.get");
         result["message"] = json!(Msg::ConnectionId.en());

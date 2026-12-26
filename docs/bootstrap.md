@@ -36,6 +36,18 @@ digest="$(printf '%s\n' "$plan" | jq -er '.manifest_sha256')" &&
 "$updater" --owner-approved "$digest"
 ```
 
+If the service is running under the packaged systemd user unit, refresh the unit and restart it.
+
+```bash
+release="$HOME/.local/lib/muselink/current"
+install -m 644 "$release/muselink.service" "$HOME/.config/systemd/user/muselink.service" &&
+systemctl --user daemon-reload &&
+systemctl --user restart muselink.service &&
+systemctl --user is-active muselink.service
+```
+
+For other process managers, restart through the existing manager. Replace the MuseLink entry in normal and wake contexts from the new `mcp.local.json`, reconnect MCP and call `groups` to check the client version and memberships.
+
 | Status | Meaning |
 | --- | --- |
 | `preview_only` | Verified the package without installing it. |

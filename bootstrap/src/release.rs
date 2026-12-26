@@ -473,20 +473,13 @@ pub fn preview(
     }
     let daemon = docs["daemon.toml"].replace("{{websocket}}", &manifest.websocket);
     let mut mcp: Value = serde_json::from_str(&docs["mcp.json"])?;
-    let config = &mut mcp["mcpServers"]["muselink"];
-    for entry in ["command", "env"] {
-        let value = if entry == "env" {
-            &mut config[entry]["MUSELINK_SOCKET"]
-        } else {
-            &mut config[entry]
-        };
-        *value = json!(
-            value
-                .as_str()
-                .context("Missing MCP template path")?
-                .replace("{{home}}", home)
-        );
-    }
+    let command = &mut mcp["mcpServers"]["muselink"]["command"];
+    *command = json!(
+        command
+            .as_str()
+            .context("Missing MCP template path")?
+            .replace("{{home}}", home)
+    );
     if !daemon.contains(&manifest.websocket) {
         bail!("Missing daemon endpoint placeholder");
     }

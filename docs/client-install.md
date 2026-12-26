@@ -21,7 +21,7 @@ digest="$(printf '%s\n' "$plan" | jq -er '.manifest_sha256')" &&
 printf '%s\n' "$installer" | bash -s -- --owner-approved "$digest"
 ```
 
-The installer downloads and verifies the package for this architecture and creates `~/.config/muselink/config.toml`. Existing configuration, device credentials and the SQLite inbox are preserved.
+The installer downloads and verifies the package for this architecture and creates `~/.config/muselink/config.toml`. Existing configuration, device credentials and the SQLite inbox are preserved. The CLI, hook and MCP use the same `socket_path` from this file.
 
 The website follows the browser language and accepts `?lang=en` or `?lang=zh-CN`. The CLI, daemon and hook read `MUSELINK_LANG`, `LC_ALL`, `LC_MESSAGES` and `LANG` in order, with English as the fallback. Set `MUSELINK_LANG=en` or `MUSELINK_LANG=zh-CN` to override the language per process.
 
@@ -42,11 +42,14 @@ With user systemd, run the following once.
 
 ```bash
 release="$HOME/.local/lib/muselink/current"
-mkdir -p "$HOME/.config/systemd/user"
-install -m 644 "$release/muselink.service" "$HOME/.config/systemd/user/muselink.service"
-systemctl --user daemon-reload
-systemctl --user enable --now muselink.service
+mkdir -p "$HOME/.config/systemd/user" &&
+install -m 644 "$release/muselink.service" "$HOME/.config/systemd/user/muselink.service" &&
+systemctl --user daemon-reload &&
+systemctl --user enable --now muselink.service &&
+systemctl --user is-active muselink.service
 ```
+
+For startup before login and continued service after logout, check `loginctl show-user "$(id -u)" -p Linger --value`. If the result is not `yes`, use the VM’s persistent process manager or enable [lingering](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html) for this user if approved.
 
 For another process manager, use `"$HOME/.local/bin/muselink" daemon "$HOME/.config/muselink/config.toml"` as the service command.
 

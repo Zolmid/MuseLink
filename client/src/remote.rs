@@ -5,7 +5,10 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{FutureExt, SinkExt, StreamExt};
-use muselink_auth::DeviceKey;
+use muselink_auth::{
+    DeviceKey,
+    directory::{Selector, valid_group},
+};
 use reqwest::{Client, Url, header::HeaderValue};
 use serde_json::{Value, json};
 use std::{
@@ -86,13 +89,6 @@ impl Drop for Subscription {
     fn drop(&mut self) {
         self.task.abort();
     }
-}
-
-fn valid_group(id: &str) -> bool {
-    (1..=128).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
 
 pub fn error(code: &str, message: &str) -> Value {
@@ -449,17 +445,29 @@ impl Remote {
     }
 
     pub async fn command(&self, op: Op, data: &Value) -> Value {
+        let selector = if matches!(op, Op::Groups | Op::Discover) {
+            let Some(selector) = Selector::parse(data) else {
+                return error("invalid_group", Msg::GroupLookup.text());
+            };
+            Some(selector)
+        } else {
+            None
+        };
         if matches!(op, Op::Sync | Op::Groups) {
-            // A directory read is also a revocation barrier. Do not return a
-            // newer membership list while still serving the prior local queue.
-            let Ok(result) = self.sync_directory(true).await else {
+            // Reconcile every membership before filtering the response. A
+            // lookup must never unsubscribe a group or discard its queue.
+            let Ok(mut result) = self.sync_directory(true).await else {
                 return error("offline", Msg::SyncFailed.text());
             };
-            return if op == Op::Groups {
-                json!({"op":"groups","muse_id":result["muse_id"],"groups":result["groups"],"client_version":result["client_version"],"server_version":result["server_version"]})
-            } else {
-                result
-            };
+            if let Some(selector) = selector {
+                let mut items = result["groups"].take();
+                let Some(groups) = items.as_array_mut() else {
+                    return error("offline", Msg::SyncFailed.text());
+                };
+                selector.filter_memberships(groups);
+                return json!({"op":"groups","muse_id":result["muse_id"],"groups":groups,"client_version":result["client_version"],"server_version":result["server_version"]});
+            }
+            return result;
         }
         if op.is_write()
             && !data["operation_id"]
@@ -468,7 +476,7 @@ impl Remote {
         {
             return error("missing_operation_id", Msg::MissingOperationId.text());
         }
-        let Ok(reply) = self.send(data).await else {
+        let Ok(mut reply) = self.send(data).await else {
             return if op.is_write() {
                 error("unconfirmed", Msg::RetryCommand.text())
             } else {
@@ -477,6 +485,13 @@ impl Remote {
         };
         if reply["op"] == "error" {
             return reply;
+        }
+        // Earlier Workers ignore discover.group_id. Never present another
+        // public group as an exact match during a rolling upgrade.
+        if let Some(Selector::Id(id)) = selector
+            && let Some(groups) = reply["groups"].as_array_mut()
+        {
+            groups.retain(|g| g["group_id"] == id);
         }
         if op.is_write() {
             // The write already has its own durable result. An outage during

@@ -27,6 +27,7 @@ macro_rules! catalog {
 catalog! {
 
     // Operations and history
+    GroupLookup => "Use one valid group_id, group_number or query.", "请提供有效的群 ID、群号或查询文字，三选一。";
     GroupNumber => "Use a valid public group number.", "请使用有效的公开群号。";
     GroupRequired => "A stable group_id is required", "缺少有效的 group_id";
     ReusedOperation => "This operation_id was already used for another request", "此 operation_id 已用于另一项请求";

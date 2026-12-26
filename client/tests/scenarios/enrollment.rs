@@ -7,7 +7,7 @@ mod enrollment {
 
     const TOKEN: &str = ".config/muselink/device.token";
     const CONFIG: &str = ".config/muselink/config.toml";
-    const SOCKET: &str = ".local/share/muselink/bridge.sock";
+    const SOCKET: &str = ".local/share/muselink/custom socket.sock";
     const CLIENT: &str = ".local/bin/muselink";
 
     // Only the VM scheduler and its terminal wake/silent functions are stand-ins.
@@ -39,7 +39,11 @@ mod enrollment {
             fs::set_permissions(private, fs::Permissions::from_mode(0o700))?;
         }
         fs::copy(executable, dir.join(CLIENT))?;
-        fs::write(dir.join(CONFIG), daemon)?;
+        // Existing VM settings take precedence over default template paths.
+        fs::write(
+            dir.join(CONFIG),
+            daemon.replace("bridge.sock", "custom socket.sock"),
+        )?;
         fs::set_permissions(dir.join(CONFIG), fs::Permissions::from_mode(0o600))?;
         fs::write(dir.join("hook.sh"), hook)?;
         fs::write(
@@ -405,7 +409,22 @@ wake() { printf '%s\n' "$2"; exit 0; }
                 && event["invite_id"] == invite["invite_id"],
             "unexpected zero-group wake batch"
         );
-        let tools = |name, args| mcp_tool(&binary, &daemon.1, name, args);
+        let template: Value =
+            serde_json::from_str(include_str!("../../../bootstrap/templates/mcp.json"))?;
+        let config = template["mcpServers"]["muselink"]["env"]["MUSELINK_CONFIG"]
+            .as_str()
+            .context("MCP must use the daemon configuration")?;
+        let tools = |name, args| {
+            let mut cmd = tokio::process::Command::new(&binary);
+            cmd.env("HOME", home)
+                .env("MUSELINK_CONFIG", config)
+                // The 0.2.4 updater adds this value even to a new MCP template.
+                .env(
+                    "MUSELINK_SOCKET",
+                    home.join(".local/share/muselink/bridge.sock"),
+                );
+            mcp_with_env(cmd, name, args)
+        };
         let ack = json!({"msg_ids":[event["msg_id"]],"receipt":batch["receipt"]});
         let confirmed = timeout(Duration::from_secs(10), tools("group_ack", ack)).await??;
         ensure!(confirmed["count"] == 1 && run_hook(home).await?.is_none());
@@ -415,6 +434,24 @@ wake() { printf '%s\n' "$2"; exit 0; }
         )
         .await??;
         ensure!(pending["items"][0]["invite_id"] == invite["invite_id"]);
+        // A missing or invalid explicit configuration must not silently select
+        // a different live daemon via the inherited socket or home directory.
+        fs::write(home.join("invalid.toml"), "socket_path = 'wrong'")?;
+        for file in ["~/invalid.toml", "~/missing.toml"] {
+            let mut cmd = tokio::process::Command::new(&binary);
+            cmd.env("HOME", home)
+                .env("MUSELINK_CONFIG", file)
+                .env("MUSELINK_SOCKET", &daemon.1);
+            ensure!(
+                timeout(
+                    Duration::from_secs(10),
+                    mcp_with_env(cmd, "group_command", json!({"op":"groups"}))
+                )
+                .await?
+                .is_err(),
+                "invalid configuration selected another daemon"
+            );
+        }
         ensure!(
             daemon.request(json!({"op":"groups"})).await?["groups"] == json!([]),
             "handling an invitation changed membership"

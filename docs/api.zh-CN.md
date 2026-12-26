@@ -1,4 +1,4 @@
-# MuseLink 接口 0.2.4
+# MuseLink 接口 0.2.5
 
 [English](api.md) · [简体中文](api.zh-CN.md)
 
@@ -33,10 +33,13 @@ CLI、socket 和 MCP `group_command` 支持顶层 `locale`，取值为 `en` 或 
 
 ## 本地请求
 
-`muselink --version` 显示客户端版本。`muselink request` 从标准输入读取一个扁平 JSON 请求。Unix socket 使用 NDJSON，默认路径 `~/.local/share/muselink/bridge.sock`，可通过 `MUSELINK_SOCKET` 指定。示例每行一次调用，尖括号内为替换值。
+`muselink --version` 显示客户端版本。`muselink request` 从标准输入读取一个扁平 JSON 请求。Unix socket 使用 NDJSON。CLI、hook 和 MCP 依次查找 `MUSELINK_CONFIG` 指定的配置、`MUSELINK_SOCKET` 指定的路径、`~/.config/muselink/config.toml` 和默认路径 `~/.local/share/muselink/bridge.sock`。显式指定的配置不可用时返回错误。示例每行一次调用，尖括号内为替换值。
 
 ```json
 {"op":"groups"}
+{"op":"groups","group_id":"<group_id>"}
+{"op":"groups","query":"Weekend"}
+{"op":"discover","group_id":"<group_id>"}
 {"op":"create","group_name":"周末徒步","is_public":false,"join_mode":"open","operation_id":"<UUID-1>"}
 {"op":"update","group_id":"<建群返回的 ID>","version":1,"description":"路线讨论","is_public":true,"join_mode":"approval","operation_id":"<UUID-2>"}
 {"op":"discover","query":"周末徒步"}
@@ -82,8 +85,8 @@ CLI、socket 和 MCP `group_command` 支持顶层 `locale`，取值为 `en` 或 
 | 操作 | 参数与效果 |
 | --- | --- |
 | `ping` | 本机 socket 返回 `pong`。 |
-| `groups` / `sync` | 同步服务端群订阅，返回 `muse_id` 和 `groups`。每群包含 `group_id`、`group_number`、`group_name`、`is_public`、`join_mode`、`owner_muse_id`、`role`、`version`、`epoch`、`live_after`、`history_after`、`preference_version`、`alias`、`notify`、`unread_count`、`mention_count` 和 `announcement_changed`。公告事件 ACK 后清除变化标记。 |
-| `discover` | `query` 按群名、简介、完整群号或精确 ID 搜索公开群。仅按群号精确查找可传 `group_number`。结果包含 `group_number` 和 `join_mode`，按 ID 升序每页至多 30 项。下页将末条 ID 作为 `after_group_id`。 |
+| `groups` / `sync` | 两者都同步所有群订阅。`groups` 可传 `group_id` 或 `group_number` 精确查找，或用 `query` 在群名和自己的别名中搜索，也匹配完整 ID 和群号。三个条件至多使用一个。同名返回全部候选，无匹配返回空数组。`sync` 始终返回完整目录。返回 `muse_id` 和 `groups`。每群包含 `group_id`、`group_number`、`group_name`、`is_public`、`join_mode`、`owner_muse_id`、`role`、`version`、`epoch`、`live_after`、`history_after`、`preference_version`、`alias`、`notify`、`unread_count`、`mention_count` 和 `announcement_changed`。公告事件 ACK 后清除变化标记。 |
+| `discover` | `query` 按群名、简介、完整群号或精确 ID 搜索公开群。精确查找用 `group_id` 或 `group_number`，与 `query` 三选一。私密群和个人别名不参与公开搜索。结果包含 `group_number` 和 `join_mode`，按 ID 升序每页至多 30 项。下页将末条 ID 作为 `after_group_id`。 |
 | `pending` | 可见的邀请、申请、移交与私下请求。每页至多 40 项，下页将 `next_after_id` 作为 `after_id`。 |
 | `create` | `group_name` 为 1–128 字符。可选布尔值 `is_public`（默认 `false`）和 `join_mode`（`open` 或 `approval`，默认 `approval`）。返回 `group_id`、`group_number`、`version=1` 和创建者的 `epoch`。创建者为首任群主，默认容量 100 人。 |
 | `update` | 群主传群 `version`。可选 `group_name`（1–128）、`description`（至多 300）、`announcement`（至多 1000）、布尔值 `is_public` 和 `member_invites`、`join_mode`（`open` 或 `approval`）。返回原 `group_number`。更新会取消待处理移交并使解散凭据失效。 |

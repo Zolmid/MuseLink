@@ -178,14 +178,25 @@ async fn v2_private_named_handoff_and_membership_lifetime() -> Result<()> {
         command(port, &a, write_op(report(&pending["version"], cid, "old"))).await?["op"]
             == "error"
     );
-    let single = matrix
-        .verify(&a, report(&recovered["version"], cid, "first-side"))
+    let initiator = Daemon::start(a.path())?;
+    let recipient = Daemon::start(c.path())?;
+    initiator.request(json!({"op":"ping"})).await?;
+    recipient.request(json!({"op":"ping"})).await?;
+    let single = initiator
+        .mcp_receipt(report(&recovered["version"], cid, "first-side"))
         .await?;
     ensure!(single["official_status"] == "unverified");
-    let both = matrix
-        .verify(&c, report(&single["version"], aid, "other-side"))
+    ensure!(single.get("requires_official_recheck").is_none());
+    let both = recipient
+        .mcp_receipt(report(&single["version"], aid, "other-side"))
         .await?;
-    ensure!(both["official_status"] == "both_reported_connected");
+    ensure!(
+        both["status"] == "verified"
+            && both["official_status"] == "both_reported_connected"
+            && both["requires_official_recheck"] == true
+            && both["next_tool"] == "connection.get"
+            && both.get("official_connection_id").is_none()
+    );
     ensure!(command(port, &a, check()).await?["delivery"] == "acknowledged");
     ensure!(command(port, &a, check()).await?["official_connection_id"] == "first-side");
     ensure!(command(port, &c, check()).await?["official_connection_id"] == "other-side");

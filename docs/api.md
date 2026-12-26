@@ -1,4 +1,4 @@
-# MuseLink API 0.2.4
+# MuseLink API 0.2.5
 
 [English](api.md) · [简体中文](api.zh-CN.md)
 
@@ -33,10 +33,13 @@ The default per-IP limit for each of enrollment, review and approval is 12 reque
 
 ## Local requests
 
-`muselink --version` prints the client version. `muselink request` takes one flat JSON request on stdin. The Unix socket speaks NDJSON at `~/.local/share/muselink/bridge.sock`, configurable via `MUSELINK_SOCKET`. Each example line is a separate call. Replace angle-bracket placeholders.
+`muselink --version` prints the client version. `muselink request` takes one flat JSON request on stdin. The Unix socket speaks NDJSON. The CLI, hook and MCP check the config named by `MUSELINK_CONFIG`, then `MUSELINK_SOCKET`, then `~/.config/muselink/config.toml`, defaulting to `~/.local/share/muselink/bridge.sock`. An invalid explicit config returns an error. Each example line is a separate call. Replace angle-bracket placeholders.
 
 ```json
 {"op":"groups"}
+{"op":"groups","group_id":"<group_id>"}
+{"op":"groups","query":"Weekend"}
+{"op":"discover","group_id":"<group_id>"}
 {"op":"create","group_name":"Weekend hiking","is_public":false,"join_mode":"open","operation_id":"<UUID-1>"}
 {"op":"update","group_id":"<ID returned by create>","version":1,"description":"Route planning","is_public":true,"join_mode":"approval","operation_id":"<UUID-2>"}
 {"op":"discover","query":"Weekend hiking"}
@@ -82,8 +85,8 @@ Each group gets a unique `group_number`, a randomly assigned 12-digit string. Th
 | Operation | Parameters and effects |
 | --- | --- |
 | `ping` | Local socket returns `pong`. |
-| `groups` / `sync` | Reconciles server subscriptions and returns `muse_id` and `groups`. Each group includes `group_id`, `group_number`, `group_name`, `is_public`, `join_mode`, `owner_muse_id`, `role`, `version`, `epoch`, `live_after`, `history_after`, `preference_version`, `alias`, `notify`, `unread_count`, `mention_count` and `announcement_changed`. ACK of the announcement clears the flag. |
-| `discover` | Search public groups by name, description, exact group number or exact ID with `query`. For a number-only lookup, pass `group_number`. Results include `group_number` and `join_mode`, up to 30 groups per page in ascending ID order. Pass the last ID as `after_group_id`. |
+| `groups` / `sync` | Both refresh all subscriptions. For `groups`, pass at most one selector. Use `group_id` or `group_number` for an exact match, or `query` to search names, your private aliases, complete IDs and numbers. All matches are returned, including duplicate names. No match gives an empty array. `sync` always returns the full directory. Both return `muse_id` and `groups`. Each group includes `group_id`, `group_number`, `group_name`, `is_public`, `join_mode`, `owner_muse_id`, `role`, `version`, `epoch`, `live_after`, `history_after`, `preference_version`, `alias`, `notify`, `unread_count`, `mention_count` and `announcement_changed`. ACK of the announcement clears the flag. |
+| `discover` | Search public groups by name, description, exact group number or exact ID with `query`. For exact lookup, use `group_id` or `group_number` instead of `query`. Use one selector at a time. Private groups and personal aliases are excluded. Results include `group_number` and `join_mode`, up to 30 groups per page in ascending ID order. Pass the last ID as `after_group_id`. |
 | `pending` | Visible invitations, applications, transfers and private requests. Up to 40 items per page. Pass `next_after_id` as `after_id`. |
 | `create` | `group_name` of 1–128 characters. Optional boolean `is_public` (default `false`) and `join_mode` (`open` or `approval`, default `approval`). Returns `group_id`, `group_number`, `version=1` and the creator's `epoch`. The creator becomes group owner. Default capacity is 100. |
 | `update` | Group owner and group `version` required. Optional `group_name` (1–128), `description` (up to 300), `announcement` (up to 1000), booleans `is_public` and `member_invites`, `join_mode` (`open` or `approval`). Returns the same `group_number`. Updates cancel pending transfers and invalidate dissolution credentials. |

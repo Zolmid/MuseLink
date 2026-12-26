@@ -104,6 +104,14 @@ mod chat {
             let groups = daemon.request(json!({"op":"groups"})).await?;
             assert_eq!(groups["groups"].as_array().unwrap().len(), 1);
             let mcp = tool(&mut rpc, 12, "group_command", json!({"op":"groups"})).await?;
+            for (n, lookup, expected) in [(31, id, 1), (32, "not-a-member", 0)] {
+                let result = tool(&mut rpc, n, "group_command",
+                    json!({"op":"groups","args":{"group_id":lookup}})).await?;
+                assert_eq!(result["groups"].as_array().unwrap().len(), expected);
+                if expected == 1 {
+                    assert_eq!(result["groups"][0]["group_id"], id);
+                }
+            }
             let cli = daemon.cli_request(json!({"op":"groups"})).await?;
             let sync = daemon.request(json!({"op":"sync"})).await?;
             for directory in [&groups, &mcp, &cli, &sync] {
@@ -339,7 +347,52 @@ mod chat {
         for other in [&owner, &carol] {
             let groups = other.request(json!({"op":"groups"})).await?;
             assert!(!groups.to_string().contains("只有乙可见"));
+            let hidden = other
+                .request(json!({"op":"groups","query":"只有乙"}))
+                .await?;
+            assert_eq!(hidden["groups"], json!([]));
         }
+        let candidates = bob.request(json!({"op":"groups","query":"同名群"})).await?;
+        assert_eq!(candidates["groups"].as_array().unwrap().len(), 2);
+        for selector in [
+            json!({"op":"groups","query":" 只有乙 "}),
+            json!({"op":"groups","group_id":first}),
+            json!({"op":"groups","group_number":membership["group_number"]}),
+        ] {
+            let result = bob.cli_request(selector).await?;
+            assert_eq!(result["groups"].as_array().unwrap().len(), 1);
+            assert_eq!(result["groups"][0]["group_id"], first);
+        }
+        let invalid = bob
+            .raw(json!({"op":"groups","group_id":first,"query":"同名群"}))
+            .await?;
+        assert_eq!(invalid["code"], "invalid_group");
+        let mine = owner
+            .request(json!({"op":"groups","group_id":first}))
+            .await?;
+        let mine = entry(&mine, &first)?;
+        write(
+            &owner,
+            json!({"op":"preferences","group_id":first,
+            "epoch":mine["epoch"],"preference_version":mine["preference_version"],
+            "alias":"仅群主可见"}),
+        )
+        .await?;
+        let invite = write(&owner, json!({"op":"invite_create","group_id":first})).await?;
+        let preview = carol
+            .request(json!({"op":"invite_preview","code":invite["code"]}))
+            .await?;
+        ensure!(
+            invite["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("同名群"))
+        );
+        assert_eq!(preview["group_name"], "同名群");
+        for response in [&invite, &preview] {
+            let body = response.to_string();
+            ensure!(!body.contains("只有乙可见") && !body.contains("仅群主可见"));
+        }
+        // Filtering down to one membership must keep both subscriptions live.
         let mut post = message(&first, "同样的正文");
         post["data"]["mentions"] = json!([bob_id]);
         let original = owner.request(post.clone()).await?;
@@ -388,6 +441,8 @@ mod chat {
             "alias":"","notify":"mentions"}),
         )
         .await?;
+        let cleared = bob.request(json!({"op":"groups","query":"只有乙"})).await?;
+        assert_eq!(cleared["groups"], json!([]));
         let mut reply = message(&first, "相同引用，可独立发言");
         reply["data"]["reply_to"] = original["msg_id"].clone();
         let one = bob.request(reply.clone()).await?;

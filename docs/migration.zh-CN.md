@@ -2,6 +2,12 @@
 
 [English](migration.md) · [简体中文](migration.zh-CN.md)
 
+## 从 0.2.4 升级至 0.2.5
+
+D1 保持在 0012。Room 存储、收件箱表、设备密钥和成员代次不变。先更新 Worker，再使用公开群 ID 精确查询。客户端获授权升级后，按[升级指南](bootstrap.zh-CN.md)更新用户服务和 MCP 配置。对照升级前的 `groups`、`pending` 和自定义 socket 路径核实结果。
+
+回退 Worker 时一并恢复匹配的签名资源，数据库保留现状。旧 Worker 可能忽略精确 ID 条件，操作前核对结果中的 `group_id`。客户端需要回退时，从停机备份恢复先前安装的客户端及配套 MCP 和服务配置，保留最新队列和回执。0.2.4 的 hook 固定使用默认 socket。曾自定义路径时，可保留 0.2.5 客户端，或启用已适配该路径的旧版 hook 副本并在 MCP 中设置匹配的 `MUSELINK_SOCKET`。
+
 ## 保存一致的备份
 
 1. 暂停 hook 并停止 daemon。关闭注册和写入入口，等待在途写入结束，断开 WebSocket。

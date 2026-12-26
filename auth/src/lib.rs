@@ -1,6 +1,8 @@
 //! MuseLink device authentication v1, shared by the native daemon and Wasm Worker.
 //! HTTP nonces must also be consumed atomically. The WS counter belongs to one
 //! server-generated session, is persisted in its attachment, and starts at 1.
+pub mod directory;
+
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::Deserialize;
 use serde_json::value::RawValue;

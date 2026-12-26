@@ -19,6 +19,7 @@ mod watch;
 pub use watch::Watch;
 
 use directory::{claim_proof, members};
+use muselink_auth::directory::valid_group;
 pub use room::Room;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -26,13 +27,6 @@ use worker::*;
 
 fn digest(bytes: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(bytes))
-}
-
-fn valid_group(id: &str) -> bool {
-    (1..=128).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 #[event(fetch)]

@@ -8,7 +8,6 @@ esac
 source "${HATCH_HOOK_RUNTIME:?$missing}" || exit 1
 set +x
 command -v jq >/dev/null || silent
-export MUSELINK_SOCKET="$HOME/.local/share/muselink/bridge.sock"
 payload="$(printf '%s\n' '{"op":"pull","limit":50,"wake_only":true,"with_receipt":true}' |
     "$HOME/.local/bin/muselink" request 2>/dev/null)" || silent
 title="$(printf '%s\n' "$payload" | jq -er --arg lang "$lang" '

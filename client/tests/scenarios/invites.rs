@@ -635,21 +635,45 @@ async fn v2_invite_forward_preview_decisions_and_one_place() -> Result<()> {
         .await?["op"],
         "error"
     );
+    let sender = Daemon::start(a.path())?;
+    sender.request(json!({"op":"ping"})).await?;
     let expiring = admission_write(
         port,
         &a,
         json!({"op":"invite_create","group_id":gid,"ttl_seconds":2}),
     )
     .await?;
+    let report = |status: &str, version: &Value| {
+        json!({"op":"invite_delivery","group_id":gid,"invite_id":expiring["invite_id"],
+            "issuance_id":expiring["issuance_id"],"channel":"owner","status":status,"version":version})
+    };
+    let queued = sender
+        .mcp_receipt(report("queued", &expiring["version"]))
+        .await?;
+    assert_eq!(queued["delivery"], "queued");
     sleep(Duration::from_secs(3)).await;
+    let inspect = || json!({"op":"invite_preview","invite_id":expiring["invite_id"]});
+    let before = sender.request(inspect()).await?;
+    assert!(before["status"] == "expired" && before["version"] == queued["version"]);
+    let late = sender
+        .mcp_receipt(report("delivered", &before["version"]))
+        .await?;
+    assert!(late["status"] == "expired" && late["delivery"] == "delivered");
+    let after = sender.request(inspect()).await?;
+    assert!(
+        after["status"] == late["status"]
+            && after["version"] == late["version"]
+            && after["owner_delivery"] == late["delivery"]
+            && after["issuance_id"] == expiring["issuance_id"]
+    );
     assert_eq!(
         command(
             port,
             loser,
             write_op(apply(expiring["code"].as_str().unwrap()))
         )
-        .await?["op"],
-        "error"
+        .await?["code"],
+        "invite_expired"
     );
     Ok(())
 }

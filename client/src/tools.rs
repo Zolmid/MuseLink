@@ -1,8 +1,12 @@
 //! A short-lived CLI for hooks and a stdio MCP server for active Muse turns.
 //! Both use the exact same socket and durable delivery state as the daemon.
-use std::{path::PathBuf, time::Duration};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
-use crate::{command::Command, messages::Msg};
+use crate::{command::Command, daemon, messages::Msg};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use rmcp::{ServiceExt, handler::server::wrapper::Parameters, tool, tool_router};
@@ -13,13 +17,22 @@ use tokio::{io::AsyncReadExt, net::UnixStream, time::timeout};
 use tokio_util::codec::{Framed, LinesCodec};
 
 fn socket_path() -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("MUSELINK_SOCKET") {
-        return Ok(path.into());
+    // Earlier updaters set MUSELINK_SOCKET even when the MCP template selects
+    // a specific daemon configuration. Honor that configuration first.
+    if let Some(config) = env::var_os("MUSELINK_CONFIG") {
+        return daemon::read_config(daemon::expand(Path::new(&config))?)?.socket_path();
     }
-    Ok(
-        PathBuf::from(std::env::var_os("HOME").context(Msg::HomeMissing.text())?)
-            .join(".local/share/muselink/bridge.sock"),
-    )
+    if let Some(path) = env::var_os("MUSELINK_SOCKET") {
+        return daemon::expand(Path::new(&path));
+    }
+    let config = daemon::expand(Path::new("~/.config/muselink/config.toml"))?;
+    match config.symlink_metadata() {
+        Ok(_) => daemon::read_config(config)?.socket_path(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            daemon::expand(Path::new(daemon::DEFAULT_SOCKET))
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 async fn exchange(request: &Value) -> Result<Value> {
