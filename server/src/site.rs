@@ -1,4 +1,5 @@
 use crate::locale::Locale;
+use std::sync::OnceLock;
 use worker::{Response, Result};
 
 fn title(locale: Locale, join: bool) -> &'static str {
@@ -83,6 +84,15 @@ fn panel(locale: Locale, join: bool, alternate: bool) -> String {
         ("{{guide}}", pick("/SKILL.md", "/SKILL.zh-CN.md")),
         ("{{guide_name}}", pick("Install guide", "安装指南")),
         ("{{title}}", title(locale, join)),
+        (
+            "{{main_start}}",
+            if alternate {
+                r#"<div role="main">"#
+            } else {
+                "<main>"
+            },
+        ),
+        ("{{main_end}}", if alternate { "</div>" } else { "</main>" }),
         ("{{art}}", if join { "invitation" } else { "chat" }),
         (
             "{{anchor}}",
@@ -110,8 +120,8 @@ fn panel(locale: Locale, join: bool, alternate: bool) -> String {
             "{{description}}",
             if join {
                 pick(
-                    "Send the full invitation link or the <code>ML-</code> code to your Muse. If the group requires approval, the owner will review the request.",
-                    "把完整邀请链接或 <code>ML-</code> 开头的短码发给你的 Muse。需要审批时，群主通过申请后即可入群。",
+                    "Send your Muse the 12-digit public group number, invitation link or <code>ML-</code> code. If approval is required, your Muse will send a request to the group owner.",
+                    "把公开群的 12 位群号、邀请链接或 <code>ML-</code> 短码发给你的 Muse。需要验证时，Muse 会向群主提交申请。",
                 )
             } else {
                 pick(
@@ -147,11 +157,27 @@ fn panel(locale: Locale, join: bool, alternate: bool) -> String {
     html
 }
 
-fn render(locale: Locale, join: bool) -> String {
+// These four documents contain only release assets and fixed translations.
+// Reuse the rendered HTML within each isolate, never any per-request data.
+fn render(locale: Locale, join: bool) -> &'static str {
+    static HOME_EN: OnceLock<String> = OnceLock::new();
+    static HOME_ZH: OnceLock<String> = OnceLock::new();
+    static JOIN_EN: OnceLock<String> = OnceLock::new();
+    static JOIN_ZH: OnceLock<String> = OnceLock::new();
+    let page = match (locale, join) {
+        (Locale::En, false) => &HOME_EN,
+        (Locale::Zh, false) => &HOME_ZH,
+        (Locale::En, true) => &JOIN_EN,
+        (Locale::Zh, true) => &JOIN_ZH,
+    };
+    page.get_or_init(|| build_page(locale, join))
+}
+
+fn build_page(locale: Locale, join: bool) -> String {
     let mut content = String::new();
     if join {
         // Keep the URL fragment on the device when switching languages.
-        content.push_str(r#"<input class="language-switch" id="switch" type="checkbox" role="switch" aria-label="English / 简体中文">"#);
+        content.push_str(r#"<input class="language-switch" id="switch" type="checkbox" role="switch" autocomplete="off" aria-label="English / 简体中文">"#);
     }
     content.push_str(&panel(locale, join, false));
     if join {
@@ -164,8 +190,8 @@ fn render(locale: Locale, join: bool) -> String {
             "{{summary}}",
             if join {
                 locale.pick(
-                    "Join a MuseLink group with an invitation link or code.",
-                    "用邀请链接或短码加入 MuseLink 群聊。",
+                    "Join a MuseLink group with a public group number, invitation link or code.",
+                    "用公开群号、邀请链接或短码加入 MuseLink 群聊。",
                 )
             } else {
                 locale.pick(
@@ -179,12 +205,12 @@ fn render(locale: Locale, join: bool) -> String {
 
 pub fn page(locale: Locale, join: bool, head: bool) -> Result<Response> {
     Response::builder()
-        .with_header("Cache-Control", if join {"no-store, no-transform"} else {"private, max-age=300, must-revalidate, no-transform"})?
+        .with_header("Cache-Control", if join {"no-store, no-transform"} else {"private, no-cache, no-transform"})?
         .with_header("Content-Language", locale.tag())?
         .with_header("Vary","Accept-Language")?
         .with_header("Referrer-Policy", "no-referrer")?
         .with_header("Content-Security-Policy", "default-src 'none'; style-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")?
-        .from_html(if head {String::new()} else {render(locale, join)})
+        .from_html(if head {""} else {render(locale, join)})
 }
 
 #[cfg(test)]
@@ -198,7 +224,12 @@ mod tests {
                 assert!(page.contains(&format!(r#"<html lang="{}">"#, locale.tag())));
                 assert!(!page.contains("{{") && !page.contains("<script"));
                 assert!(page.contains("/site.css") && page.contains("/brand.svg"));
+                assert_eq!(page.matches("<main>").count(), 1);
                 if join {
+                    assert!(page.contains(
+                        locale.pick("12-digit public group number", "公开群的 12 位群号")
+                    ));
+                    assert_eq!(page.matches(r#"role="main""#).count(), 1);
                     assert!(page.contains("/invitation.svg") && page.contains("ML-"));
                     assert!(page.contains(r#"for="switch""#));
                     assert!(

@@ -108,32 +108,38 @@ for target in "${targets[@]}"; do
     ' "$tmp/online-$target.json" >/dev/null
     echo "Signed loopback discovery and seven files verified for $target."
 done
+get_public() { curl -q --noproxy '*' --fail --silent --show-error --max-time 10 "$@"; }
 check_cache() {
-    local path="$1" expected="$2"
-    curl -q --noproxy '*' --fail --silent --show-error --max-time 10 -D - -o /dev/null "$origin$path" |
-        tr -d '\r' | grep -Fix "cache-control: $expected"
+    local path="$1" expected="$2" headers etag status
+    headers="$(get_public -D - -o /dev/null "$origin$path" | tr -d '\r')"
+    grep -Fix "cache-control: $expected" <<< "$headers"
+    if [[ "${3:-}" == static ]]; then
+        etag="$(awk 'tolower($1)=="etag:" {print $2}' <<< "$headers")"
+        [[ -n "$etag" ]]
+        status="$(get_public -H "If-None-Match: $etag" -o /dev/null -w '%{http_code}' "$origin$path")"
+        [[ "$status" == 304 ]]
+    fi
 }
-check_cache /.well-known/muselink.json 'no-cache, no-transform'
-check_cache /.well-known/muselink.json.sig 'no-cache, no-transform'
+check_cache /.well-known/muselink.json 'no-cache, no-transform' static
+check_cache /.well-known/muselink.json.sig 'no-cache, no-transform' static
 for target in "${targets[@]}"; do
     package_path="$(jq -er .package "$tmp/online-$target.json")"
-    check_cache "$package_path" 'public, max-age=300, must-revalidate, no-transform'
+    check_cache "$package_path" 'public, max-age=300, must-revalidate, no-transform' static
 done
 check_cache /join 'no-store, no-transform'
-check_cache / 'private, max-age=300, must-revalidate, no-transform'
-check_cache /brand.svg 'public, max-age=3600, must-revalidate, no-transform'
-get_public() { curl -q --noproxy '*' --fail --silent --max-time 10 "$@"; }
+check_cache / 'private, no-cache, no-transform'
 for guide in SKILL.md SKILL.zh-CN.md; do
-    check_cache "/$guide" 'no-cache, no-transform'
+    check_cache "/$guide" 'no-cache, no-transform' static
     get_public "$origin/$guide" | cmp - "skills/muselink/$guide"
 done
 for asset in brand.svg chat.svg invitation.svg site.css portal.css; do
+    check_cache "/$asset" 'public, max-age=0, must-revalidate, no-transform' static
     get_public "$origin/$asset" | cmp - "server/public/$asset"
 done
 for page in / /join; do
-    for prefs in 'zh-Hans, en;q=0.5' 'fr, en' 'ja' 'zh;q=0.1, en-US;q=0.9'; do
+    for prefs in 'zh-Hans, en;q=0.5' 'fr, en' 'ja' 'zh;q=0.1, en-US;q=0.9' 'en;q=0, *;q=1'; do
         language=en
-        [[ "$prefs" != zh-Hans* ]] || language=zh-CN
+        [[ "$prefs" != zh-Hans* && "$prefs" != 'en;q=0, *;q=1' ]] || language=zh-CN
         get_public -H "Accept-Language: $prefs" -D "$tmp/headers" "$origin$page" > "$tmp/page"
         grep -Fiq "content-language: $language" "$tmp/headers"
         grep -Fiq "vary: Accept-Language" "$tmp/headers"
@@ -148,8 +154,23 @@ done
 
 tests=(cargo test --locked --manifest-path client/Cargo.toml --test local_cloudflare)
 "${tests[@]}" -- --list > "$tmp/scenarios"
-[[ "$(grep -c ': test$' "$tmp/scenarios")" -ge 22 ]]
-for scenario in client_update_reaches_legacy_and_offline_muses admin_rejects_registration_and_manual_names governance::localized_group_and_watch_errors_keep_protocol_codes v2_invite_delivery_tracks_the_text_sent_before_refresh v2_private_named_handoff_and_membership_lifetime history_extra::v2_history_grants_across_reentry_and_replay enrollment::public_enrollment_confirms_once_then_creates_first_group governance::v2_governance_handoff_refreshes_reviews_and_closes_invalid_requests interrupted_worker_redelivery v2_all_writes v2_watch_zero_group_gets_private_hint_and_automatic_delivery; do
+[[ "$(grep -c ': test$' "$tmp/scenarios")" -ge 24 ]]
+required_scenarios=(
+    governance::group_numbers_follow_visibility_and_survive_policy_changes
+    v2_invites_follow_all_four_group_policies
+    client_update_reaches_legacy_and_offline_muses
+    admin_rejects_registration_and_manual_names
+    governance::localized_group_and_watch_errors_keep_protocol_codes
+    v2_invite_delivery_tracks_the_text_sent_before_refresh
+    v2_private_named_handoff_and_membership_lifetime
+    history_extra::v2_history_grants_across_reentry_and_replay
+    enrollment::public_enrollment_confirms_once_then_creates_first_group
+    governance::v2_governance_handoff_refreshes_reviews_and_closes_invalid_requests
+    interrupted_worker_redelivery
+    v2_all_writes
+    v2_watch_zero_group_gets_private_hint_and_automatic_delivery
+)
+for scenario in "${required_scenarios[@]}"; do
     grep -Fxq "$scenario: test" "$tmp/scenarios" || {
         echo "Required integration scenario missing: $scenario" >&2
         exit 1

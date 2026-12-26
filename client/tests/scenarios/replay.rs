@@ -97,7 +97,6 @@ async fn v2_all_writes() -> Result<()> {
     let g = &group["group_id"];
     let a_id = &group["owner_muse_id"];
     let updated=matrix.verify(&a,json!({"op":"update","group_id":g,"version":group["version"],"is_public":true,"join_mode":"open"})).await?;
-    let v = &updated["version"];
     matrix
         .verify(&b, json!({"op":"join","group_id":g,"confirmed":true}))
         .await?;
@@ -129,6 +128,12 @@ async fn v2_all_writes() -> Result<()> {
         )
         .await?;
 
+    let review = matrix
+        .verify(
+            &a,
+            json!({"op":"update","group_id":g,"version":updated["version"],"join_mode":"approval"}),
+        )
+        .await?;
     let issue = || json!({"op":"invite_create","group_id":g});
     let invite = matrix.verify(&a, issue()).await?;
     let forward = matrix
@@ -171,6 +176,13 @@ async fn v2_all_writes() -> Result<()> {
         )
         .await?;
 
+    let opened = matrix
+        .verify(
+            &a,
+            json!({"op":"update","group_id":g,"version":review["version"],"join_mode":"open"}),
+        )
+        .await?;
+    let v = &opened["version"];
     let target = || json!({"op":"invite_create","group_id":g,"target_muse_id":c_id});
     let refusal = matrix.verify(&a, target()).await?;
     matrix

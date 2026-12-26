@@ -63,6 +63,118 @@ mod governance {
     async fn identity(port: u16, d: &TempDir) -> Result<Value> {
         Ok(command(port, d, json!({"op":"groups"})).await?["muse_id"].clone())
     }
+
+    #[tokio::test]
+    #[ignore = "requires disposable local Wrangler D1 and Room"]
+    async fn group_numbers_follow_visibility_and_survive_policy_changes() -> Result<()> {
+        let port = local_port()?;
+        let owner = register(port, "", "Creator").await?;
+        let guest = register(port, "", "Guest").await?;
+        let create = || json!({"op":"create","group_name":"Weekend"});
+        let group = run(port, &owner, create()).await?;
+        let gid = &group["group_id"];
+        let number = group_number(&group)?;
+        for op in ["groups", "sync"] {
+            let snapshot = command(port, &owner, json!({"op":op})).await?;
+            let item = &snapshot["groups"][0];
+            assert_eq!(item["group_number"], number);
+            assert_eq!(item["join_mode"], "approval");
+            assert_eq!(item["is_public"], 0);
+        }
+        let exact = || json!({"op":"discover","group_number":number});
+        let search = || json!({"op":"discover","query":number});
+        let join = || json!({"op":"join","group_number":number,"confirmed":true});
+        let apply = || json!({"op":"apply","group_number":number});
+        for req in [exact(), search()] {
+            assert_eq!(command(port, &guest, req).await?["groups"], json!([]));
+        }
+        forbidden(port, &guest, join()).await?;
+        forbidden(port, &guest, apply()).await?;
+
+        let public = run(
+            port,
+            &owner,
+            json!({"op":"update","group_id":gid,"version":group["version"],
+                "group_name":"Renamed","is_public":true,"join_mode":"invite"}),
+        )
+        .await?;
+        assert_eq!(public["group_number"], number);
+        for invalid in ["100000", "012345678901", "1234567890123", "12345678901x"] {
+            let bad = json!({"op":"discover","group_number":invalid});
+            assert_eq!(command(port, &guest, bad).await?["op"], "error");
+        }
+        for req in [exact(), search()] {
+            let result = command(port, &guest, req).await?;
+            let groups = result["groups"].as_array().context("discover results")?;
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0]["group_number"], number);
+            assert_eq!(groups[0]["group_id"], *gid);
+            assert_eq!(groups[0]["group_name"], "Renamed");
+            assert_eq!(groups[0]["join_mode"], "approval");
+        }
+        forbidden(port, &guest, join()).await?;
+        let request = write_op(apply());
+        let pending = command(port, &guest, request.clone()).await?;
+        assert_eq!(pending["status"], "pending");
+        assert_eq!(pending["group_id"], *gid);
+        assert_eq!(command(port, &guest, request).await?, pending);
+        let opened = run(
+            port,
+            &owner,
+            json!({"op":"update","group_id":gid,"version":public["version"],"join_mode":"open"}),
+        )
+        .await?;
+        assert_eq!(opened["group_number"], number);
+        for dir in [&owner, &guest] {
+            assert_eq!(
+                command(port, dir, json!({"op":"pending"})).await?["items"],
+                json!([])
+            );
+        }
+        forbidden(port, &owner, json!({"op":"application_decide","group_id":gid,
+            "application_id":pending["application_id"],"version":pending["version"],"approve":true})).await?;
+        forbidden(port, &guest, apply()).await?;
+        forbidden(port, &guest, json!({"op":"join","group_number":number})).await?;
+        let request = write_op(join());
+        let joined = command(port, &guest, request.clone()).await?;
+        assert_eq!(joined["status"], "joined");
+        assert_eq!(joined["group_id"], *gid);
+        assert_eq!(command(port, &guest, request.clone()).await?, joined);
+        let hidden = run(
+            port,
+            &owner,
+            json!({"op":"update","group_id":gid,"version":opened["version"],"is_public":false}),
+        )
+        .await?;
+        assert_eq!(hidden["group_number"], number);
+        assert_eq!(command(port, &guest, exact()).await?["groups"], json!([]));
+        assert_eq!(command(port, &guest, request).await?, joined);
+        let member = command(port, &guest, json!({"op":"sync"})).await?;
+        assert_eq!(member["groups"][0]["group_number"], number);
+        assert_eq!(member["groups"][0]["join_mode"], "open");
+
+        let ticket = run(
+            port,
+            &owner,
+            json!({"op":"dissolve_prepare","group_id":gid,
+            "version":hidden["version"]}),
+        )
+        .await?;
+        run(
+            port,
+            &owner,
+            json!({"op":"dissolve","group_id":gid,
+            "confirmed":true,"confirmation":ticket["confirmation"]}),
+        )
+        .await?;
+        let replacement = run(port, &owner, create()).await?;
+        let next = group_number(&replacement)?;
+        assert_ne!(next, number);
+        assert_eq!(command(port, &guest, exact()).await?["groups"], json!([]));
+        forbidden(port, &guest, join()).await?;
+        Ok(())
+    }
+
     async fn roster_epoch(
         port: u16,
         owner: &TempDir,
@@ -110,7 +222,7 @@ mod governance {
         forbidden(port, b, json!({"op":"join","group_id":id,"confirmed":true})).await?;
         run(port,a,json!({"op":"update","group_id":id,"version":1,"is_public":true,"announcement":"仅会员","description":"search"})).await?;
         let listing = command(port, b, search).await?;
-        assert_eq!(listing["groups"][0]["join_mode"], "invite");
+        assert_eq!(listing["groups"][0]["join_mode"], "approval");
         assert!(listing["groups"][0].get("announcement").is_none());
         assert_eq!(
             command(port, b, json!({"op":"history","group_id":id})).await?["op"],
@@ -272,6 +384,7 @@ mod governance {
         run(port, &a, owner_leave).await?;
         let meta = command(port, &b, json!({"op":"groups"})).await?;
         assert_eq!(meta["groups"][0]["role"], "owner");
+        assert_eq!(meta["groups"][0]["group_number"], group["group_number"]);
         let prep = run(
             port,
             &b,

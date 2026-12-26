@@ -10,10 +10,12 @@ pub enum Locale {
 impl Locale {
     pub fn parse(raw: &str) -> Option<Self> {
         let primary = raw.trim().split(['-', '_', '.']).next()?;
-        match primary.to_ascii_lowercase().as_str() {
-            "en" => Some(Self::En),
-            "zh" => Some(Self::Zh),
-            _ => None,
+        if primary.eq_ignore_ascii_case("en") {
+            Some(Self::En)
+        } else if primary.eq_ignore_ascii_case("zh") {
+            Some(Self::Zh)
+        } else {
+            None
         }
     }
 
@@ -41,17 +43,15 @@ impl Locale {
     }
 
     fn negotiate(header: &str) -> Self {
-        let mut best = Self::En;
-        let mut preference = 0.0_f32;
-        for language in header.split(',') {
+        let (mut en, mut zh, mut wildcard) = (None, None, None);
+        for (index, language) in header.split(',').enumerate() {
             let mut parts = language.split(';');
             let name = parts.next().unwrap_or_default().trim();
-            let locale = match name {
-                "*" => Self::En,
-                _ => match Self::parse(name) {
-                    Some(value) => value,
-                    None => continue,
-                },
+            let choice = match Self::parse(name) {
+                Some(Self::En) => &mut en,
+                Some(Self::Zh) => &mut zh,
+                None if name == "*" => &mut wildcard,
+                None => continue,
             };
             let weight = parts
                 .find_map(|param| {
@@ -61,12 +61,20 @@ impl Locale {
                         .then(|| v.trim().parse::<f32>().unwrap_or(0.0))
                 })
                 .unwrap_or(1.0);
-            if weight > preference && weight <= 1.0 {
-                preference = weight;
-                best = locale;
+            if (0.0..=1.0).contains(&weight) && choice.is_none_or(|(previous, _)| weight > previous)
+            {
+                *choice = Some((weight, index));
             }
         }
-        best
+        // A wildcard covers only unlisted languages. Explicit q=0 excludes one.
+        let fallback = (wildcard.map_or(0.0, |(q, _)| q), usize::MAX);
+        let (en_q, en_index) = en.unwrap_or(fallback);
+        let (zh_q, zh_index) = zh.unwrap_or(fallback);
+        if zh_q > en_q || (zh_q > 0.0 && zh_q == en_q && zh_index < en_index) {
+            Self::Zh
+        } else {
+            Self::En
+        }
     }
 }
 
@@ -83,6 +91,11 @@ mod tests {
             ("zh-CN;q=0.3, en-US;q=0.7", En),
             ("fr, ZH-tw;q=0.8, en;q=0.6", Zh),
             ("zh;q=0, *;q=0.5", En),
+            ("en;q=0, *;q=0.5", Zh),
+            ("*;q=0.9, en;q=0.3", Zh),
+            ("*;q=0.8, zh;q=0.8", Zh),
+            ("en;q=0.3, zh;q=0.4, *", Zh),
+            ("en;q=0.7, zh;q=0.8, en-US", En),
             ("zh;q=NaN, zh;q=2", En),
             ("en;q=0.8,zh;q=0.8", En),
         ] {

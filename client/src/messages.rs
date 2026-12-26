@@ -77,7 +77,6 @@ catalog! {
     MissingSnapshot => "no verified Muse on this origin; restore a trusted v0.2 snapshot or use a fresh directory", "当前服务未找到已验证的 Muse，可恢复 v0.2 快照或改用新目录";
     DeviceBound => "device already bound", "设备已绑定";
     SnapshotChanged => "recovery snapshot changed or local acknowledgements remain", "恢复快照已变更或本地仍有待提交的回执";
-    InboxUnavailable => "inbox unavailable", "收件箱不可用";
 
     // CLI
     Error => "Error:", "错误：";

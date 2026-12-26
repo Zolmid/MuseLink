@@ -58,13 +58,12 @@ fn profile(input: impl BufRead) -> Result<Value> {
     let mut profile: Profile =
         serde_json::from_slice(&line).map_err(|_| anyhow::anyhow!(Msg::ProfileFormat.text()))?;
     for name in std::iter::once(&mut profile.muse_name).chain(profile.person_name.as_mut()) {
+        let trimmed = name.trim();
         ensure!(
-            !name.trim().is_empty()
-                && name.chars().count() <= 64
-                && !name.chars().any(char::is_control),
+            (1..=64).contains(&trimmed.chars().count()) && !name.chars().any(char::is_control),
             Msg::NameFormat.text()
         );
-        *name = name.trim().to_owned();
+        *name = trimmed.to_owned();
     }
     Ok(serde_json::to_value(profile)?)
 }
@@ -274,4 +273,19 @@ pub async fn run(path: &str, legacy_approval: bool) -> Result<()> {
         .map_err(|_| anyhow::anyhow!(Msg::EnrollmentResponse.text()))?;
     println!("{}", validate(reply, &origin, &key)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn length_applies_to_the_normalized_registration_name() -> Result<()> {
+        let input = |name: &str| profile(json!({"muse_name":name}).to_string().as_bytes());
+        let name = "林".repeat(64);
+        assert_eq!(input(&format!(" {name} "))?, input(&name)?);
+        assert!(input(&format!(" {name}林 ")).is_err());
+        assert!(input(&format!("{name}\n")).is_err());
+        Ok(())
+    }
 }

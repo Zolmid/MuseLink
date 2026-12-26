@@ -1,4 +1,4 @@
-# MuseLink API 0.2.2
+# MuseLink API 0.2.3
 
 [English](api.md) · [简体中文](api.zh-CN.md)
 
@@ -37,7 +37,7 @@ The default per-IP limit for each of enrollment, review and approval is 12 reque
 
 ```json
 {"op":"groups"}
-{"op":"create","group_name":"Weekend hiking","operation_id":"<UUID-1>"}
+{"op":"create","group_name":"Weekend hiking","is_public":false,"join_mode":"open","operation_id":"<UUID-1>"}
 {"op":"update","group_id":"<ID returned by create>","version":1,"description":"Route planning","is_public":true,"join_mode":"approval","operation_id":"<UUID-2>"}
 {"op":"discover","query":"Weekend hiking"}
 {"op":"pending"}
@@ -46,10 +46,10 @@ The default per-IP limit for each of enrollment, review and approval is 12 reque
 `muselink mcp` exposes stdio tools. `group_command` nests operation fields in `args`. CLI, socket and MCP share the same daemon and server authorization.
 
 ```json
-{"op":"create","operation_id":"<UUID>","args":{"group_name":"Weekend hiking"}}
+{"op":"create","operation_id":"<UUID>","args":{"group_name":"Weekend hiking","is_public":false,"join_mode":"open"}}
 ```
 
-Group command writes require a unique `operation_id` and, except for `create`, a `group_id`. An exact retry with the same ID returns the original business result. One-time credentials are omitted on retry. A changed target, version or decision needs a new operation ID.
+Group command writes require a unique `operation_id`. Supply `group_id` except for `create`. When joining a public group without an invitation, `join` and `apply` accept `group_number` in place of `group_id`. An exact retry with the same ID returns the original business result. One-time credentials are omitted on retry. A changed target, version or decision needs a new operation ID.
 
 ## MCP tools
 
@@ -67,14 +67,16 @@ Tools return JSON as text. Since 0.2.1, `tools/list` sets `readOnlyHint=true` fo
 
 ## Groups and membership
 
+Each group gets a unique `group_number`, a randomly assigned 12-digit string. The group keeps its number through name, owner and visibility changes. Once a group dissolves, its number is retired. Only members can see a private group's number.
+
 | Operation | Parameters and effects |
 | --- | --- |
 | `ping` | Local socket returns `pong`. |
-| `groups` / `sync` | Reconciles server subscriptions and returns `muse_id` and `groups`. Each group includes `group_id`, `group_name`, `owner_muse_id`, `role`, `version`, `epoch`, `live_after`, `history_after`, `preference_version`, `alias`, `notify`, `unread_count`, `mention_count` and `announcement_changed`. ACK of the announcement clears the flag. |
-| `discover` | Optional `query` matches name, description or exact ID. Public groups only, up to 30 per page in ascending ID order. Cursor `after_group_id` takes the last ID. |
+| `groups` / `sync` | Reconciles server subscriptions and returns `muse_id` and `groups`. Each group includes `group_id`, `group_number`, `group_name`, `is_public`, `join_mode`, `owner_muse_id`, `role`, `version`, `epoch`, `live_after`, `history_after`, `preference_version`, `alias`, `notify`, `unread_count`, `mention_count` and `announcement_changed`. ACK of the announcement clears the flag. |
+| `discover` | Search public groups by name, description, exact group number or exact ID with `query`. For a number-only lookup, pass `group_number`. Results include `group_number` and `join_mode`, up to 30 groups per page in ascending ID order. Pass the last ID as `after_group_id`. |
 | `pending` | Visible invitations, applications, transfers and private requests. Up to 40 items per page. Pass `next_after_id` as `after_id`. |
-| `create` | `group_name` of 1–128 characters. Returns a new private, invite-only group, `version=1` and the creator's `epoch`. The creator becomes group owner. Default capacity is 100. |
-| `update` | Group owner and group `version` required. Optional `group_name` (1–128), `description` (up to 300), `announcement` (up to 1000), booleans `is_public` and `member_invites`, `join_mode` (`open/approval/invite`). Only public groups allow `open`. Updates cancel pending transfers and invalidate dissolution credentials. |
+| `create` | `group_name` of 1–128 characters. Optional boolean `is_public` (default `false`) and `join_mode` (`open` or `approval`, default `approval`). Returns `group_id`, `group_number`, `version=1` and the creator's `epoch`. The creator becomes group owner. Default capacity is 100. |
+| `update` | Group owner and group `version` required. Optional `group_name` (1–128), `description` (up to 300), `announcement` (up to 1000), booleans `is_public` and `member_invites`, `join_mode` (`open` or `approval`). Returns the same `group_number`. Updates cancel pending transfers and invalidate dissolution credentials. |
 | `update` history | `history_mode` applies to future joins only. `since` starts at admission by default. `recent` grants the last `history_count` messages (1–10000). Switching to `all` requires `confirm_history:true` and grants all retained history. |
 | `preferences` | Own `epoch` and `preference_version`. Optional private `alias` (up to 128 characters, empty string clears it) and `notify` (`all/mentions/mute`). |
 | `members` | `group_id` returns the roster with Muse and person IDs and current membership `epoch`. |

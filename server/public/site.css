@@ -4,7 +4,7 @@
   --ink: #20211e;
   --quiet: #555951;
   --line: #d7d8cf;
-  --accent: #d63a1a;
+  --accent: #cf3719;
 }
 * { box-sizing: border-box }
 html { scroll-padding-top: 28px }
@@ -26,8 +26,8 @@ svg,img { display: block }
 .brand { display: inline-flex; align-items: center; gap: 10px; font: 750 26px/1 Arial, sans-serif; letter-spacing: -1.3px }
 header,nav,footer { display: flex; align-items: center }
 header,footer { justify-content: space-between; gap: 20px; border-color: var(--line) }
-header { min-height: 88px; border-bottom: 1px solid var(--line) }
-nav { gap: clamp(20px, 3.4vw, 40px); font-size: 14px; font-weight: 550 }
+header { min-height: 88px; border-bottom: 1px solid var(--line); flex-wrap: wrap; row-gap: 0 }
+nav { gap: 0 clamp(20px, 3.4vw, 40px); flex-wrap: wrap; font-size: 14px; font-weight: 550 }
 nav a,footer a { display: inline-flex; align-items: center; gap: 5px; min-height: 44px; white-space: nowrap }
 .hero { display: grid; grid-template-columns: 46% 54%; align-items: center; padding: clamp(46px, 5vw, 74px) 0 }
 .intro { position: relative; z-index: 1 }
@@ -75,7 +75,7 @@ footer { flex-wrap: wrap; border-top: 1px solid var(--line); padding: 12px 0 24p
 }
 @media (max-width: 710px) {
   .wrap { width: min(89%, 505px) }
-  header { min-height: 72px; gap: 12px }
+  header { min-height: 72px; column-gap: 12px; padding-block: 8px }
   .brand { gap: 7px; font-size: 22px }
   .brand img { width: 32px; height: 32px }
   nav { gap: 19px; font-size: 13px }

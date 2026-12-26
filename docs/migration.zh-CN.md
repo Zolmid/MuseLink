@@ -18,6 +18,8 @@
 | 0001 | [0002](../server/migrations/0002_device_proofs.sql) 会撤销旧式持有者凭据。执行前为原 Muse ID 安排换发设备密钥。 |
 | 0003 | 0004–0007 引入成员代次、邀请、分侧建联报告和注册。原成员保留 `epoch=legacy` 及原有历史权限。旧群初始为私密、仅限邀请，群主留空。 |
 | 0007 | [0008](../server/migrations/0008_connection_method.sql) 保留 `method=link`。已经进入官方流程且链接已清空的旧请求停止转交。姓名方式不保存链接。 |
+| 0008 | [0009](../server/migrations/0009_group_admission.sql) 将 `join_mode=invite` 改为 `approval`。直接加入的群会关闭待批申请，保留邀请名额，申请人不会自动入群。 |
+| 0009 | [0010](../server/migrations/0010_group_numbers.sql) 为所有已有群随机分配 12 位永久群号，包括已解散的群。新群在创建时分配群号。Room ID 保持不变。 |
 
 恢复流量前核对有效群及成员权限。
 

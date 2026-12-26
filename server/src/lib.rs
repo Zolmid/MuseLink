@@ -47,9 +47,11 @@ async fn route(req: Request, env: Env, locale: locale::Locale) -> Result<Respons
         return site::page(locale, false, req.method() == Method::Head);
     }
     if path == "/health" && req.method() == Method::Get {
-        return Response::from_json(
-            &json!({"service":"muselink","status":"ok","version":env!("CARGO_PKG_VERSION")}),
-        );
+        return Response::builder()
+            .with_header("Cache-Control", "no-store")?
+            .from_json(
+                &json!({"service":"muselink","status":"ok","version":env!("CARGO_PKG_VERSION")}),
+            );
     }
     let ip = req.headers().get("CF-Connecting-IP")?.unwrap_or_default();
     if !env

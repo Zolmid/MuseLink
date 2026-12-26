@@ -80,7 +80,7 @@ async fn list(locale: Locale, db: &D1Database) -> Result<Response> {
         .await?
         .results::<Row>()?;
     let mut html = format!(
-        r#"<section><div class="scroll"><table><thead><tr><th>{}</th><th>{}</th><th>Muse ID</th><th>{}</th></tr></thead><tbody>"#,
+        r#"<section><div class="scroll" role="region" aria-labelledby="page-title" tabindex="0"><table><thead><tr><th>{}</th><th>{}</th><th>Muse ID</th><th>{}</th></tr></thead><tbody>"#,
         translated(locale, "Owner / Muse", "主人 / Muse"),
         translated(locale, "Group ID", "群 ID"),
         translated(locale, "Device ID", "设备 ID"),

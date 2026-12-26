@@ -9,6 +9,129 @@ async fn admission_write(port: u16, dir: &TempDir, body: Value) -> Result<Value>
 
 #[tokio::test]
 #[ignore = "requires disposable local Wrangler D1 and Room"]
+async fn v2_invites_follow_all_four_group_policies() -> Result<()> {
+    let port = local_port()?;
+    let owner = register(port, "", "Owner").await?;
+    let target = register(port, "", "Target").await?;
+    let recipient = register(port, "", "Recipient").await?;
+    let applicant = register(port, "", "Applicant").await?;
+    let target_id = command(port, &target, json!({"op":"groups"})).await?["muse_id"].clone();
+    let mut numbers = std::collections::BTreeSet::new();
+    for public in [false, true] {
+        for mode in ["open", "approval"] {
+            let approval = mode == "approval";
+            let group = admission_write(
+                port,
+                &owner,
+                json!({"op":"create","group_name":"Weekend",
+                    "is_public":public,"join_mode":mode}),
+            )
+            .await?;
+            let gid = &group["group_id"];
+            let number = group_number(&group)?;
+            assert!(numbers.insert(number.to_owned()));
+            assert_eq!(group["is_public"], u8::from(public));
+            assert_eq!(group["join_mode"], mode);
+            if !public {
+                for path in [json!({"group_number":number}), json!({"group_id":gid})] {
+                    let mut join = path.clone();
+                    join["op"] = json!("join");
+                    join["confirmed"] = json!(true);
+                    let mut apply = path;
+                    apply["op"] = json!("apply");
+                    for req in [join, apply] {
+                        assert_eq!(
+                            command(port, &recipient, write_op(req)).await?["op"],
+                            "error"
+                        );
+                    }
+                }
+            }
+
+            for (guest, op, directed) in [
+                (&target, "invite_accept", true),
+                (&recipient, "invite_accept", false),
+                (&applicant, "apply", false),
+            ] {
+                let mut issue = json!({"op":"invite_create","group_id":gid});
+                if directed {
+                    issue["target_muse_id"] = target_id.clone();
+                }
+                let invite = admission_write(port, &owner, issue).await?;
+                assert_eq!(invite["approval_required"], approval);
+                let text = invite["text"].as_str().context("invitation text")?;
+                assert_eq!(text.contains("group owner approves"), approval);
+                assert_eq!(text.contains("join by accepting"), !approval);
+                let mut req = json!({"op":"invite_preview"});
+                if directed {
+                    req["invite_id"] = invite["invite_id"].clone();
+                } else {
+                    req["code"] = invite["code"].clone();
+                }
+                let preview = command(port, guest, req.clone()).await?;
+                assert_eq!(preview["join_mode"], mode);
+                assert_eq!(preview["approval_required"], approval);
+                if !public {
+                    assert!(preview.get("group_number").is_none());
+                }
+                req["op"] = json!(op);
+                req["group_id"] = gid.clone();
+                let result = admission_write(port, guest, req).await?;
+                assert_eq!(
+                    result["status"],
+                    if approval { "pending" } else { "joined" }
+                );
+                let snapshot = command(port, guest, json!({"op":"groups"})).await?;
+                let entry = snapshot["groups"]
+                    .as_array()
+                    .context("memberships")?
+                    .iter()
+                    .find(|g| g["group_id"] == *gid);
+                if approval {
+                    assert!(entry.is_none() && result["application_id"].is_string());
+                } else {
+                    assert_eq!(entry.context("membership")?["group_number"], number);
+                }
+            }
+            if approval {
+                // A policy change retires requests, without silently admitting applicants.
+                admission_write(
+                    port,
+                    &owner,
+                    json!({"op":"update","group_id":gid,
+                    "version":group["version"],"join_mode":"open"}),
+                )
+                .await?;
+                let pending = command(port, &owner, json!({"op":"pending"})).await?;
+                let items = pending["items"].as_array().context("owner pending")?;
+                assert!(items.iter().all(|i| i["kind"] != "application"));
+                let active = items
+                    .iter()
+                    .find(|i| i["group_id"] == *gid && i["target_muse_id"] == target_id)
+                    .context("active targeted invitation")?;
+                let preview = command(
+                    port,
+                    &target,
+                    json!({"op":"invite_preview","invite_id":active["invite_id"]}),
+                )
+                .await?;
+                assert_eq!(preview["approval_required"], false);
+                let groups = command(port, &applicant, json!({"op":"groups"})).await?;
+                assert!(
+                    groups["groups"]
+                        .as_array()
+                        .context("memberships")?
+                        .iter()
+                        .all(|g| g["group_id"] != *gid)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable local Wrangler D1 and Room"]
 async fn v2_invite_target_offline_replay_and_member_permissions() -> Result<()> {
     let port = local_port()?;
     let a = register(port, "", "A").await?;
@@ -19,7 +142,12 @@ async fn v2_invite_target_offline_replay_and_member_permissions() -> Result<()> 
     let c0 = command(port, &c, json!({"op":"groups"})).await?;
     assert!(a0["groups"] == json!([]) && b0["groups"] == json!([]));
     assert_ne!(b0["muse_id"], c0["muse_id"]);
-    let group = admission_write(port, &a, json!({"op":"create","group_name":"定向试验"})).await?;
+    let group = admission_write(
+        port,
+        &a,
+        json!({"op":"create","group_name":"定向试验","join_mode":"open"}),
+    )
+    .await?;
     let gid = &group["group_id"];
     let request =
         write_op(json!({"op":"invite_create","group_id":gid,"target_muse_id":b0["muse_id"]}));
@@ -136,6 +264,12 @@ async fn v2_invite_target_offline_replay_and_member_permissions() -> Result<()> 
 
     // Closing a membership invalidates both directions. Rejoining as the
     // same Muse must not revive an old grant, a review or an application.
+    admission_write(
+        port,
+        &a,
+        json!({"op":"update","group_id":gid,"version":group["version"],"join_mode":"approval"}),
+    )
+    .await?;
     let old = admission_write(port, &b, ask.clone()).await?;
     let review = |item: &Value| {
         json!({"op":"invite_decide","group_id":gid,
@@ -149,6 +283,7 @@ async fn v2_invite_target_offline_replay_and_member_permissions() -> Result<()> 
         "invite_id":old["invite_id"]}),
     )
     .await?;
+    assert_eq!(old_apply["status"], "pending");
     let unapproved = admission_write(port, &b, ask.clone()).await?;
     let epoch = &inbox["groups"][0]["epoch"];
     admission_write(port, &b, json!({"op":"leave","group_id":gid,"epoch":epoch})).await?;
@@ -159,7 +294,15 @@ async fn v2_invite_target_offline_replay_and_member_permissions() -> Result<()> 
         "invite_revoked"
     );
     let renewed = admission_write(port, &a, to_b()).await?;
-    admission_write(port, &b, accept_id(&renewed)).await?;
+    let rejoin = admission_write(port, &b, accept_id(&renewed)).await?;
+    assert_eq!(rejoin["status"], "pending");
+    admission_write(
+        port,
+        &a,
+        json!({"op":"application_decide","group_id":gid,"application_id":rejoin["application_id"],
+            "version":rejoin["version"],"approve":true}),
+    )
+    .await?;
     assert_ne!(
         command(port, &b, json!({"op":"groups"})).await?["groups"][0]["epoch"],
         *epoch
@@ -237,7 +380,12 @@ async fn v2_invite_target_offline_replay_and_member_permissions() -> Result<()> 
     );
     // A block is global for the recipient/sender pair. Race it against
     // approval in a different Room. Either ordering must end in revocation.
-    let other = admission_write(port, &a, json!({"op":"create","group_name":"跨群审批"})).await?;
+    let other = admission_write(
+        port,
+        &a,
+        json!({"op":"create","group_name":"跨群审批","join_mode":"open"}),
+    )
+    .await?;
     let gid2 = &other["group_id"];
     let welcome = admission_write(
         port,

@@ -829,7 +829,7 @@ dependencies = [
 
 [[package]]
 name = "muselink"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -840,6 +840,7 @@ dependencies = [
  "rmcp",
  "rusqlite",
  "schemars",
+ "semver",
  "serde",
  "serde_json",
  "sha2",

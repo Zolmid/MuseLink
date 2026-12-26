@@ -156,6 +156,20 @@ fn api_response(locale: Locale, mut out: Response) -> Result<Response> {
     Ok(out)
 }
 
+const PROPOSE: &str = "
+    INSERT INTO enrollments(key_hash,request_id,person_name,muse_name,confirmation,expires_at)
+    SELECT ?1,?2,?3,?4,?5,unixepoch()+900 WHERE NOT EXISTS(SELECT 1 FROM devices WHERE token_hash=?1)
+    ON CONFLICT(key_hash) DO UPDATE SET request_id=excluded.request_id,confirmation=excluded.confirmation,
+        person_name=excluded.person_name,muse_name=excluded.muse_name,expires_at=excluded.expires_at
+    WHERE enrollments.expires_at<=unixepoch()";
+
+const STATE: &str = "
+    SELECT d.device_id,d.muse_id,d.revoked_at,e.request_id,e.expires_at
+    FROM (SELECT ?1 AS key_hash) k
+    LEFT JOIN devices d ON d.token_hash=k.key_hash
+    LEFT JOIN enrollments e ON e.key_hash=k.key_hash AND e.person_name=?2
+        AND e.muse_name=?3 AND e.expires_at>unixepoch()";
+
 async fn propose(
     mut req: Request,
     db: &D1Database,
@@ -198,32 +212,50 @@ async fn propose(
             403,
         );
     }
+    // Owner activation consumes a proposal and creates the device atomically.
+    // Read both states in the proposal batch so a concurrent activation cannot
+    // appear to be a registration under a different name.
     let fingerprint = &hash[..16];
-    if let Some(found) = one(
-        db,
-        "SELECT device_id,muse_id,revoked_at FROM devices WHERE token_hash=?",
-        &[&hash],
-    )
-    .await?
-    {
-        if !found["revoked_at"].is_null() {
-            return Response::error(locale.pick("Device revoked", "设备已撤销"), 403);
-        }
+    let result = db
+        .batch(vec![
+            db.prepare(PROPOSE).bind(&[
+                hash.as_str().into(),
+                Uuid::new_v4().simple().to_string().into(),
+                input.person_name.as_str().into(),
+                input.muse_name.as_str().into(),
+                Uuid::new_v4().simple().to_string().into(),
+            ])?,
+            db.prepare(STATE).bind(&[
+                hash.as_str().into(),
+                input.person_name.as_str().into(),
+                input.muse_name.as_str().into(),
+            ])?,
+        ])
+        .await?;
+    let row = result
+        .last()
+        .ok_or_else(|| Error::RustError("Missing enrollment batch".into()))?
+        .results::<serde_json::Value>()?
+        .pop()
+        .ok_or_else(|| Error::RustError("Missing enrollment state".into()))?;
+    if !row["revoked_at"].is_null() {
+        return Response::error(locale.pick("Device revoked", "设备已撤销"), 403);
+    }
+    if row["device_id"].is_string() {
         return Response::from_json(
             &json!({"op":"enroll","status":"active","fingerprint":fingerprint,
-            "muse_id":found["muse_id"],"device_id":found["device_id"]}),
+            "muse_id":row["muse_id"],"device_id":row["device_id"]}),
         );
     }
-    let rid = Uuid::new_v4().simple().to_string();
-    db.prepare("INSERT INTO enrollments(key_hash,request_id,person_name,muse_name,confirmation,expires_at)
-        SELECT ?1,?2,?3,?4,?5,unixepoch()+900 WHERE NOT EXISTS(SELECT 1 FROM devices WHERE token_hash=?1)
-        ON CONFLICT(key_hash) DO UPDATE SET request_id=excluded.request_id,confirmation=excluded.confirmation,person_name=excluded.person_name,
-         muse_name=excluded.muse_name,expires_at=excluded.expires_at WHERE enrollments.expires_at<=unixepoch()")
-        .bind(&[hash.as_str().into(),rid.into(),input.person_name.as_str().into(),input.muse_name.as_str().into(),Uuid::new_v4().simple().to_string().into()])?.run().await?;
-    let Some(row)=one(db,"SELECT request_id,expires_at FROM enrollments WHERE key_hash=? AND person_name=? AND muse_name=? AND expires_at>unixepoch()",
-        &[&hash,&input.person_name,&input.muse_name]).await? else {
-        return Response::error(locale.pick("Retry with the original registration details", "请用原注册信息重试"),409)
-    };
+    if !row["request_id"].is_string() {
+        return Response::error(
+            locale.pick(
+                "Retry with the original registration details",
+                "请用原注册信息重试",
+            ),
+            409,
+        );
+    }
     Response::from_json(
         &json!({"op":"enroll","status":"pending","fingerprint":fingerprint,
         "approval_url":format!("{origin}/register/{}",field(&row,"request_id")),"expires_at":row["expires_at"]}),
@@ -370,6 +402,61 @@ async fn review(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn polling_observes_the_pending_proposal_or_the_activated_device() -> rusqlite::Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        db.execute_batch(include_str!("../migrations/0001_directory.sql"))?;
+        db.execute_batch(include_str!("../migrations/0007_public_enrollment.sql"))?;
+        let hash = "a".repeat(64);
+        let poll = |name: &str| -> rusqlite::Result<(Option<String>, Option<String>, bool)> {
+            let tx = db.unchecked_transaction()?;
+            tx.execute(
+                PROPOSE,
+                [
+                    hash.as_str(),
+                    &Uuid::new_v4().simple().to_string(),
+                    NO_OWNER_NAME,
+                    name,
+                    &Uuid::new_v4().simple().to_string(),
+                ],
+            )?;
+            let snapshot = tx.query_row(STATE, [hash.as_str(), NO_OWNER_NAME, name], |row| {
+                Ok((
+                    row.get("request_id")?,
+                    row.get("device_id")?,
+                    row.get::<_, Option<i64>>("revoked_at")?.is_some(),
+                ))
+            })?;
+            tx.commit()?;
+            Ok(snapshot)
+        };
+        let first = poll("River")?;
+        assert!(first.0.is_some() && first.1.is_none());
+        assert_eq!(poll("River")?, first);
+        assert_eq!(poll("Other")?, (None, None, false));
+        db.execute("UPDATE enrollments SET expires_at=unixepoch()-1", [])?;
+        let next = poll("River")?;
+        assert!(next.0.is_some() && next.0 != first.0);
+        db.execute_batch(
+            "INSERT INTO people VALUES('p','—');
+             INSERT INTO muses VALUES('m','p','River');
+             INSERT INTO devices(device_id,muse_id,token_hash)
+                SELECT 'd','m',key_hash FROM enrollments;
+             DELETE FROM enrollments;",
+        )?;
+        assert_eq!(poll("River")?, (None, Some("d".into()), false));
+        db.execute("UPDATE devices SET revoked_at=unixepoch()", [])?;
+        assert_eq!(poll("River")?, (None, Some("d".into()), true));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM enrollments", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
+    }
+
     #[test]
     fn muse_reports_its_own_name_without_an_owner_label() {
         let input: Proposal = serde_json::from_str(r#"{"muse_name":"River"}"#).unwrap();

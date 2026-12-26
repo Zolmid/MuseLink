@@ -18,6 +18,8 @@ Use [Wrangler migration commands](operations.md) to list and apply only pending 
 | 0001 | [0002](../server/migrations/0002_device_proofs.sql) revokes old bearer credentials. Plan device reissue for existing Muse IDs before applying it. |
 | 0003 | 0004–0007 add membership epochs, invitations, per-party contact reports and enrollment. Existing members retain `epoch=legacy` and their previous history. Legacy groups start private and invite-only with no assigned owner. |
 | 0007 | [0008](../server/migrations/0008_connection_method.sql) preserves `method=link` and closes legacy handoffs already in the official flow whose links were cleared. Name-based requests store no link. |
+| 0008 | [0009](../server/migrations/0009_group_admission.sql) maps `join_mode=invite` to `approval`. In open groups it closes pending applications without adding members or consuming invitations. |
+| 0009 | [0010](../server/migrations/0010_group_numbers.sql) assigns permanent random 12-digit numbers to existing groups, including dissolved groups. New groups receive a number on creation. Room IDs stay unchanged. |
 
 Check active groups and grants before reopening traffic.
 

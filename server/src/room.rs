@@ -16,7 +16,12 @@ pub struct Room {
     env: Env,
     // D1 awaits let other events enter the object. Keep the boundary used
     // for a grant and the next message sequence in a single serial order.
-    serial: Mutex<()>,
+    serial: Mutex<RoomState>,
+}
+
+#[derive(Default)]
+struct RoomState {
+    storage_initialized: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -116,12 +121,16 @@ fn session(ws: &WebSocket) -> Result<Session> {
         .ok_or_else(|| Error::RustError("Missing session".into()))
 }
 
+fn invalidates_memberships(result: &Value) -> bool {
+    matches!(result["op"].as_str(), Some("leave" | "remove" | "dissolve"))
+}
+
 impl DurableObject for Room {
     fn new(state: State, env: Env) -> Self {
         Self {
             state,
             env,
-            serial: Mutex::new(()),
+            serial: Mutex::new(RoomState::default()),
         }
     }
 
@@ -131,12 +140,15 @@ impl DurableObject for Room {
         if !crate::valid_group(&group) {
             return Msg::InvalidGroup.http(locale, 400);
         }
-        let _guard = self.serial.lock().await;
+        let mut state = self.serial.lock().await;
         let db = self.env.d1("DB")?;
         let sql = self.state.storage().sql();
-        sql.exec(SCHEMA, None)?;
-        let head = last_seq(&sql)?;
-        init_metadata(&sql, &db, &group, head).await?;
+        // Recheck persisted metadata on the first fetch after waking. A failed
+        // initialization is retried, and a rename cannot precede the snapshot.
+        if !state.storage_initialized {
+            init_storage(&sql, &db, &group).await?;
+            state.storage_initialized = true;
+        }
         if req.method() == Method::Post {
             // Private binding: the public Worker verified signature and nonce.
             // The binding carries the device hash and a normalized language tag.
@@ -144,6 +156,7 @@ impl DurableObject for Room {
                 return Msg::Forbidden.http(locale, 403);
             };
             let body = req.json::<Value>().await?;
+            let head = last_seq(&sql)?;
             let result = match body["op"].as_str() {
                 Some("history" | "head") => {
                     let Some(reader) = device(&db, &group, &hash).await? else {
@@ -166,7 +179,7 @@ impl DurableObject for Room {
                             .await?;
                     // Closing sockets is a best-effort latency optimization. Every
                     // operation, replay and delivery independently rechecks access.
-                    if result["op"] != "error" {
+                    if invalidates_memberships(&result) {
                         let peers = self.state.get_websockets();
                         if !peers.is_empty()
                             && let Ok(current) = snapshot(&db, &group).await
@@ -448,14 +461,15 @@ const META_SCHEMA: &str = "
 
 // v0.1 envelopes had no group_name. Before the first rename capture the
 // known name once, preserving historical bytes and retry fingerprints.
-async fn init_metadata(sql: &SqlStorage, db: &D1Database, group: &str, head: i64) -> Result<()> {
+async fn init_storage(sql: &SqlStorage, db: &D1Database, group: &str) -> Result<()> {
+    sql.exec(SCHEMA, None)?;
     sql.exec(META_SCHEMA, None)?;
     if sql
         .exec("SELECT 1 AS seq FROM room_meta WHERE singleton=1", None)?
         .to_array::<Position>()?
         .is_empty()
     {
-        let name = if head == 0 {
+        let name = if last_seq(sql)? == 0 {
             String::new()
         } else {
             db.prepare("SELECT group_name FROM chat_groups WHERE group_id=?")
@@ -576,6 +590,27 @@ fn last_seq(sql: &SqlStorage) -> Result<i64> {
 mod tests {
     use super::Session;
     use muselink_auth::DeviceKey;
+
+    #[test]
+    fn only_membership_endings_require_a_socket_sweep() {
+        for op in ["leave", "remove", "dissolve"] {
+            assert!(super::invalidates_memberships(
+                &serde_json::json!({"op":op})
+            ));
+        }
+        for op in [
+            "error",
+            "invite_audit",
+            "update",
+            "preferences",
+            "join",
+            "transfer_accept",
+        ] {
+            assert!(!super::invalidates_memberships(
+                &serde_json::json!({"op":op})
+            ));
+        }
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

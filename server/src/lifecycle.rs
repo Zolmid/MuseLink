@@ -17,6 +17,51 @@ fn flag(body: &Value, g: &Value, key: &str) -> Option<bool> {
     body.get(key)
         .map_or_else(|| Some(g[key] == 1), Value::as_bool)
 }
+// Legacy clients use "invite" for a mix of approved and direct entry.
+// Keep owner review when converting that policy to the four-state model.
+fn policy(body: &Value, previous: &Value) -> Option<(bool, &'static str)> {
+    let public = flag(body, previous, "is_public")?;
+    let mode = match body.get("join_mode").or_else(|| previous.get("join_mode")) {
+        None => "approval",
+        Some(mode) if mode == "open" => "open",
+        Some(mode) if mode == "approval" || mode == "invite" => "approval",
+        _ => return None,
+    };
+    Some((public, mode))
+}
+// Draw uniformly from all 900 billion 12-digit numbers. Discard the
+// incomplete final range of u64 instead of biasing the low numbers.
+const NUMBER_RANGE: u64 = 900_000_000_000;
+fn decimal_candidate(sample: u64) -> Option<String> {
+    (sample < u64::MAX - u64::MAX % NUMBER_RANGE)
+        .then(|| (100_000_000_000 + sample % NUMBER_RANGE).to_string())
+}
+
+fn number_candidates() -> Result<String> {
+    let mut numbers = Vec::with_capacity(8);
+    while numbers.len() < 8 {
+        let mut entropy = [0; 64];
+        getrandom::fill(&mut entropy)
+            .map_err(|_| worker::Error::RustError("Random source unavailable".into()))?;
+        for bytes in entropy.as_chunks::<8>().0 {
+            if let Some(number) = decimal_candidate(u64::from_le_bytes(*bytes)) {
+                numbers.push(number);
+                if numbers.len() == 8 {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(serde_json::to_string(&numbers)?)
+}
+
+// Choose the first free candidate in the same D1 write that creates the
+// group. If every candidate collides the CHECK constraint cancels the batch.
+const CREATE_GROUP:&str = "INSERT INTO chat_groups(group_id,group_name,creator_muse_id,owner_muse_id,is_public,join_mode,group_number)
+    VALUES(?1,?2,?3,?3,?4,?5,coalesce((SELECT c.value FROM json_each(?6) c
+      WHERE NOT EXISTS (SELECT 1 FROM chat_groups g WHERE g.group_number=c.value)
+      ORDER BY c.key LIMIT 1),''))";
+
 fn duration(body: &Value, default: i64) -> Option<i64> {
     body.get("ttl_seconds")
         .map_or(Some(default), Value::as_i64)
@@ -68,15 +113,28 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
         if !valid(name, 128) {
             return Ok(err("invalid_name", Msg::GroupName));
         }
+        let Some((public, join)) = policy(b, &Value::Null) else {
+            return Ok(err("invalid_settings", Msg::Settings));
+        };
         let group = id("g");
-        tx.sql("INSERT INTO chat_groups(group_id,group_name,creator_muse_id,owner_muse_id) VALUES(?1,?2,?3,?3)",&[&group,name,a])?;
+        tx.sql(
+            CREATE_GROUP,
+            &[
+                &group,
+                name,
+                a,
+                if public { "1" } else { "0" },
+                join,
+                &number_candidates()?,
+            ],
+        )?;
         let epoch = id("epoch");
         tx.sql(
             "INSERT INTO memberships(group_id,muse_id,epoch) VALUES(?,?,?)",
             &[&group, a, &epoch],
         )?;
         return Ok(
-            json!({"op":op,"group_id":group,"group_name":name,"owner_muse_id":a,"role":"owner","version":1,"epoch":epoch}),
+            json!({"op":op,"group_id":group,"group_name":name,"owner_muse_id":a,"role":"owner","version":1,"epoch":epoch,"is_public":u8::from(public),"join_mode":join}),
         );
     }
     let Some(info)=one(tx.db,"SELECT g.*,m.epoch,m.alias,m.notify,m.preference_version FROM chat_groups g JOIN memberships m USING(group_id)
@@ -245,17 +303,15 @@ fn update(tx: &mut Tx<'_>, info: &Value, version: i64) -> Result<Value> {
         Some(name),
         Some(description),
         Some(announcement),
-        Some(join),
+        Some((public, join)),
         Some(history),
-        Some(public),
         Some(member_invites),
     ) = (
         get("group_name"),
         get("description"),
         get("announcement"),
-        get("join_mode"),
+        policy(b, info),
         get("history_mode"),
-        flag(b, info, "is_public"),
         flag(b, info, "member_invites"),
     )
     else {
@@ -269,8 +325,6 @@ fn update(tx: &mut Tx<'_>, info: &Value, version: i64) -> Result<Value> {
     if !valid(name, 128)
         || description.chars().count() > 300
         || announcement.chars().count() > 1000
-        || !matches!(join, "open" | "invite" | "approval")
-        || (join == "open" && !public)
         || !matches!(history, "since" | "recent" | "all")
         || count < 0
         || (history == "recent" && !(1..=10000).contains(&count))
@@ -285,7 +339,8 @@ fn update(tx: &mut Tx<'_>, info: &Value, version: i64) -> Result<Value> {
         tx,
         info,
         field(info, "owner_muse_id"),
-        public && join == "approval",
+        public,
+        join == "approval",
         member_invites,
     )?;
     tx.sql("UPDATE chat_groups SET group_name=?,description=?,announcement=?,is_public=?,join_mode=?,member_invites=?,history_mode=?,history_count=?,version=version+1 WHERE group_id=?",
@@ -300,7 +355,9 @@ fn update(tx: &mut Tx<'_>, info: &Value, version: i64) -> Result<Value> {
     if info["group_name"] == name && info["announcement"] == announcement {
         tx.broadcast("group_updated", event)?
     }
-    Ok(json!({"op":"update","group_id":g,"version":version+1}))
+    Ok(
+        json!({"op":"update","group_id":g,"version":version+1,"group_number":info["group_number"],"is_public":u8::from(public),"join_mode":join}),
+    )
 }
 
 async fn decide(tx: &mut Tx<'_>, group: &Value) -> Result<Value> {
@@ -333,7 +390,8 @@ async fn decide(tx: &mut Tx<'_>, group: &Value) -> Result<Value> {
             tx,
             group,
             target,
-            group["is_public"] == 1 && group["join_mode"] == "approval",
+            group["is_public"] == 1,
+            group["join_mode"] == "approval",
             group["member_invites"] == 1,
         )?;
         tx.sql(
@@ -348,4 +406,79 @@ async fn decide(tx: &mut Tx<'_>, group: &Value) -> Result<Value> {
         tx.event(target, "transfer_result", detail)?;
     }
     Ok(json!({"op":op,"group_id":g,"transfer_id":tid,"status":status,"version":2}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_numbers_use_uniform_digits_and_skip_claimed_candidates() -> rusqlite::Result<()> {
+        assert_eq!(decimal_candidate(0).as_deref(), Some("100000000000"));
+        assert_eq!(
+            decimal_candidate(NUMBER_RANGE - 1).as_deref(),
+            Some("999999999999")
+        );
+        assert_eq!(decimal_candidate(u64::MAX), None);
+        let db = rusqlite::Connection::open_in_memory()?;
+        db.execute_batch(include_str!("../migrations/0001_directory.sql"))?;
+        db.execute_batch(include_str!("../migrations/0004_self_service.sql"))?;
+        db.execute_batch(include_str!("../migrations/0010_group_numbers.sql"))?;
+        db.execute_batch(
+            "INSERT INTO people VALUES('p','Owner'); INSERT INTO muses VALUES('m','p','Owner');",
+        )?;
+        let insert = |id: &str, pool: Value| {
+            db.execute(
+                CREATE_GROUP,
+                [id, "Trip", "m", "0", "approval", &pool.to_string()],
+            )
+        };
+        let taken = "815923417803";
+        let free = "338150691723";
+        insert("one", json!([taken]))?;
+        db.execute_batch("UPDATE chat_groups SET dissolved_at=1 WHERE group_id='one'")?;
+        insert("two", json!([taken, free]))?;
+        assert_eq!(
+            db.query_row(
+                "SELECT group_number FROM chat_groups WHERE group_id='two'",
+                [],
+                |r| r.get::<_, String>(0)
+            )?,
+            free
+        );
+        assert!(insert("three", json!([taken, free])).is_err());
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM chat_groups", [], |r| r
+                .get::<_, i64>(0))?,
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn visibility_and_review_are_independent_across_partial_updates() {
+        assert_eq!(policy(&json!({}), &Value::Null), Some((false, "approval")));
+        for public in [true, false] {
+            for mode in ["open", "approval"] {
+                let create = json!({"is_public":public,"join_mode":mode});
+                assert_eq!(policy(&create, &Value::Null), Some((public, mode)));
+                let stored = json!({"is_public":u8::from(public),"join_mode":mode});
+                assert_eq!(
+                    policy(&json!({"is_public":!public}), &stored),
+                    Some((!public, mode))
+                );
+                assert_eq!(
+                    policy(&json!({"join_mode":"invite"}), &stored),
+                    Some((public, "approval"))
+                );
+            }
+        }
+        for bad in [
+            json!({"join_mode":"other"}),
+            json!({"join_mode":null}),
+            json!({"is_public":1}),
+        ] {
+            assert!(policy(&bad, &Value::Null).is_none());
+        }
+    }
 }

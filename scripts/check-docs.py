@@ -53,7 +53,7 @@ def scan(page, targets, errors):
 def shape(value):
     """Keep operation names, keys, array shape and types while allowing translated text."""
     if isinstance(value, dict):
-        return {k: v if k in ("op", "method") else shape(v) for k, v in value.items()}
+        return {k: v if k in ("op", "method", "join_mode", "channel", "group_number") else shape(v) for k, v in value.items()}
     if isinstance(value, list):
         return [shape(v) for v in value]
     return str if isinstance(value, str) else (type(value), value)
@@ -97,8 +97,9 @@ def main():
         if page.parts[0] == "docs":
             pages.add(page.with_name(page.stem.removesuffix(".zh-CN") + ".md"))
     skill = Path("skills/muselink/SKILL.md")
-    if skill not in links:
-        errors.append(f"missing {skill}")
+    for guide in (skill, chinese(skill)):
+        if guide not in links:
+            errors.append(f"missing {guide}")
 
     for page in sorted(pages):
         pair = {"English": page, "简体中文": chinese(page)}
@@ -135,16 +136,22 @@ def main():
     key = Path("release-key.hex").read_text().strip()
     if not re.fullmatch(r"[0-9a-f]{64}", key) or f"pub={key}" not in Path("scripts/install.sh").read_text().splitlines():
         errors.append("installer key must match release-key.hex")
-    commands = []
-    if api in blocks and chinese(api) in blocks:
-        commands, translated = (examples(p, blocks[p], errors) for p in (api, chinese(api)))
+    count = 0
+    for page in sorted(pages | {skill}):
+        pair = (page, chinese(page))
+        if not all(p in blocks for p in pair):
+            continue
+        if page not in {api, skill, Path("docs/admission.md")} and not any(blocks[p]["json"] for p in pair):
+            continue
+        commands, translated = (examples(p, blocks[p], errors) for p in pair)
         if commands != translated:
-            errors.append("docs/api: JSON command examples differ in order or structure")
+            errors.append(f"{page}: JSON examples differ in order or structure")
+        count += len(commands)
 
     if errors:
         sys.exit("\n".join(errors))
     print(f"Checked {len(links)} Markdown files, {len(pages)} bilingual pairs "
-          f"and {len(commands)} API examples.")
+          f"plus two Agent guides and {count} paired JSON examples.")
 
 
 if __name__ == "__main__":

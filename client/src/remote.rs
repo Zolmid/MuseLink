@@ -310,9 +310,13 @@ impl Remote {
         Ok(())
     }
 
-    async fn sync(&self) -> Result<Value> {
+    async fn sync(&self) -> Result<()> {
+        self.sync_directory(false).await.map(drop)
+    }
+
+    async fn sync_directory(&self, for_client: bool) -> Result<Value> {
         let mut recovery = self.recovery.lock().await;
-        let result = self.sync_page(&mut recovery).await;
+        let result = self.sync_page(&mut recovery, for_client).await;
         if result.is_ok() {
             recovery.clear();
         } else {
@@ -323,7 +327,7 @@ impl Remote {
         result
     }
 
-    async fn sync_page(&self, recovery: &mut RecoveryHeads) -> Result<Value> {
+    async fn sync_page(&self, recovery: &mut RecoveryHeads, for_client: bool) -> Result<Value> {
         let revision = self.routes.read().await.revision;
         let after = self.db.personal_cursor().await?;
         let mut result = self
@@ -334,7 +338,13 @@ impl Remote {
             }))
             .await?;
         ensure!(result["op"] == "sync", "directory unavailable");
-        let snapshot: Snapshot = serde_json::from_value(result.clone())?;
+        // Watch hints, reconnects and post-write refreshes only update the
+        // local directory. They do not need a copy of the response or counts.
+        let snapshot: Snapshot = serde_json::from_value(if for_client {
+            result.clone()
+        } else {
+            result.take()
+        })?;
         ensure!(
             !snapshot.more || !snapshot.events.is_empty(),
             "empty event page"
@@ -374,9 +384,13 @@ impl Remote {
                 heads.insert(id.clone(), seq);
             }
         }
+        let more = snapshot.more;
         self.install(revision, snapshot, heads, directory).await?;
-        if result["more"] == true {
+        if more {
             self.refresh.notify_one();
+        }
+        if !for_client {
+            return Ok(Value::Null);
         }
         // Only pull/wake may claim personal events. A sync response never
         // hands out an unclaimed copy or a pairing URL.
@@ -422,7 +436,7 @@ impl Remote {
         if matches!(op, Op::Sync | Op::Groups) {
             // A directory read is also a revocation barrier. Do not return a
             // newer membership list while still serving the prior local queue.
-            let Ok(result) = self.sync().await else {
+            let Ok(result) = self.sync_directory(true).await else {
                 return error("offline", Msg::SyncFailed.text());
             };
             return if op == Op::Groups {
@@ -1008,7 +1022,11 @@ mod tests {
                 assert_eq!(db.personal_cursor().await?, None);
                 assert!(remote.delivery_guard().await.is_none());
             }
-            remote.sync().await?;
+            let groups = remote.command(Op::Groups, &json!({"op":"groups"})).await;
+            assert_eq!(groups["op"], "groups");
+            assert_eq!(groups["groups"][0]["unread_count"], 0);
+            assert_eq!(groups["groups"][1]["mention_count"], 0);
+            assert!(groups.get("events").is_none());
             assert!(remote.recovery.lock().await.is_empty());
             assert_eq!(db.cursor("a").await?, 30);
             assert_eq!(db.cursor("b").await?, 20);

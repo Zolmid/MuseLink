@@ -78,8 +78,13 @@ pub struct Command {
     pub locale: Option<String>,
     /// For every write, generate a new UUID and reuse it only for an exact retry.
     pub operation_id: Option<String>,
-    /// Operation fields, e.g. group_id, version or epoch from groups, target_muse_id,
-    /// or a pending item's ID and version. For invite_create and invite_reissue,
+    /// Operation fields, e.g. group_id, version or epoch from groups. On create or update,
+    /// is_public (boolean) and join_mode (open or approval) are independent. New groups
+    /// default to private with approval. Use group_number (a random 12-digit string with
+    /// a nonzero first digit) to discover a public group
+    /// and join (open, confirmed=true) or apply (approval) without an invitation. Private
+    /// groups require an invitation. With an invitation, use invite_accept or apply with
+    /// group_id and either code or targeted invite_id. For invite_create and invite_reissue,
     /// channel is official or owner (default). Only official supports include_install=true.
     #[serde(default)]
     pub args: BTreeMap<String, Value>,
@@ -109,6 +114,23 @@ impl Command {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn mcp_preserves_group_numbers_as_opaque_strings() -> Result<()> {
+        for (op, number) in [
+            ("discover", "999999999999"),
+            ("join", "100000000000"),
+            ("apply", "504381009443"),
+        ] {
+            let command: Command = serde_json::from_value(json!({
+                "op":op, "args":{"group_number":number}
+            }))?;
+            let wire = command.into_wire()?;
+            assert_eq!(wire["group_number"], number);
+            assert!(wire.get("group_id").is_none());
+        }
+        Ok(())
+    }
 
     #[test]
     fn invitation_channel_and_install_option_pass_through_to_the_service() -> Result<()> {

@@ -114,7 +114,7 @@ mod tests {
             let html = layout(locale, "A & B", "<p>one</p>", None);
             assert!(html.contains(&format!(r#"<html lang="{}">"#, locale.tag())));
             assert!(html.contains(&format!(r#"href="?lang={other}""#)));
-            assert!(html.contains("<h1>A &amp; B</h1>"));
+            assert!(html.contains(r#"<h1 id="page-title">A &amp; B</h1>"#));
             assert!(html.contains(r#"href="/site.css""#));
             assert!(html.contains(r#"href="/portal.css""#));
             assert!(!html.contains("<script"));

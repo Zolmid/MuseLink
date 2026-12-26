@@ -3,13 +3,11 @@
 use crate::messages::Msg;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
+use semver::Version;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    collections::HashMap,
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use std::{collections::HashMap, path::Path, sync::Arc};
+use tokio::sync::Mutex;
 
 #[derive(Clone)]
 pub struct Inbox(Arc<Mutex<Connection>>);
@@ -27,6 +25,7 @@ pub struct Membership {
 #[derive(Deserialize)]
 pub struct Snapshot {
     pub muse_id: String,
+    server_version: Option<String>,
     pub groups: Vec<Membership>,
     pub events: Vec<Value>,
     pub more: bool,
@@ -98,6 +97,10 @@ impl Inbox {
                 seq INTEGER PRIMARY KEY, msg_id TEXT NOT NULL UNIQUE,
                 envelope TEXT NOT NULL, enqueued_at INTEGER NOT NULL DEFAULT (unixepoch()),
                 inflight_since INTEGER, receipt TEXT
+             );
+             CREATE INDEX IF NOT EXISTS personal_by_type_group ON personal_inbox(
+                 json_extract(envelope,'$.subtype'),json_extract(envelope,'$.group_id'),
+                 json_extract(envelope,'$.recipient_epoch')
              );
              CREATE TABLE IF NOT EXISTS event_ack_outbox(
                 operation_id TEXT PRIMARY KEY, event_ids TEXT NOT NULL
@@ -234,14 +237,10 @@ impl Inbox {
         &self,
         op: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let db = self.0.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut guard = db
-                .lock()
-                .map_err(|_| anyhow::anyhow!(Msg::InboxUnavailable.text()))?;
-            op(&mut guard)
-        })
-        .await?
+        // Queue concurrent readers and writers before entering Tokio's
+        // blocking pool. At most one thread can use this SQLite connection.
+        let mut guard = self.0.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || op(&mut guard)).await?
     }
 
     pub async fn cursor(&self, group: &str) -> Result<i64> {
@@ -363,6 +362,17 @@ impl Inbox {
             // memberships. Never acknowledge them on the worker's behalf.
             tx.execute("DELETE FROM personal_inbox WHERE seq IN
                 (SELECT seq FROM personal_delivery WHERE wake IS NULL)", [])?;
+            // The cursor has already advanced past locally queued notices.
+            // After an upgrade the service cannot retire them via later pages.
+            if let Some(release) = snapshot.server_version.as_deref()
+                && let Ok(version) = Version::parse(release)
+            {
+                let installed = Version::parse(env!("CARGO_PKG_VERSION"))?;
+                let available = version.cmp_precedence(&installed).is_gt().then_some(release);
+                tx.execute("DELETE FROM personal_inbox
+                    WHERE json_extract(envelope,'$.subtype')='client_update'
+                      AND json_extract(envelope,'$.version') IS NOT ?1", [available])?;
+            }
             tx.commit()?;
             Ok(())
         }).await
@@ -637,6 +647,55 @@ mod tests {
     fn live(epoch: &str, n: u64) -> Value {
         json!({"group_id":"a","msg_id":format!("msg-{n}"),"seq":n,"delivery":"realtime",
             "epoch":epoch,"mentioned":n == 3,"replied_to_me":n == 4})
+    }
+
+    #[tokio::test]
+    async fn upgraded_daemon_retires_stored_notices_without_acknowledging_them() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("inbox");
+        let db = Inbox::open(&path)?;
+        let installed = env!("CARGO_PKG_VERSION");
+        let notice = |seq: u64, version: &str| {
+            let mut e = event(seq);
+            e["subtype"] = json!("client_update");
+            e["version"] = json!(version);
+            e
+        };
+        // Simulate a previous daemon which committed and claimed the notice
+        // before upgrading, with a separate personal ACK still queued.
+        db.reconcile(
+            snapshot(json!([]), json!([notice(1, installed), event(2), event(3)])),
+            HashMap::new(),
+        )
+        .await?;
+        db.pull(None, 2, Some("old".into())).await?;
+        assert_eq!(db.ack(vec!["event-2".into()], Some("old".into())).await?, 1);
+        let pending_ack = db.next_ack().await?.context("queued ACK")?;
+        drop(db);
+
+        let db = Inbox::open(&path)?;
+        let page = |version: &str, events: Value| {
+            let mut page = snapshot(json!([]), events);
+            page.server_version = Some(version.into());
+            page
+        };
+        db.reconcile(page(installed, json!([])), HashMap::new())
+            .await?;
+        assert_eq!(db.count(None).await?, 1);
+        assert_eq!(db.personal_cursor().await?, Some(3));
+        assert_eq!(db.ack(vec!["event-1".into()], Some("old".into())).await?, 0);
+
+        db.reconcile(page("99.0.0", json!([notice(4, "99.0.0")])), HashMap::new())
+            .await?;
+        assert_eq!(db.count(None).await?, 2);
+        db.reconcile(page("99.0.1", json!([notice(5, "99.0.1")])), HashMap::new())
+            .await?;
+        let remaining = db.pull(None, 50, Some("new".into())).await?;
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0]["msg_id"], "event-3");
+        assert_eq!(remaining[1]["version"], "99.0.1");
+        assert_eq!(db.next_ack().await?, Some(pending_ack));
+        Ok(())
     }
 
     #[tokio::test]

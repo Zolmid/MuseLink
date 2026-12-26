@@ -675,7 +675,7 @@ async fn interrupted_worker_redelivery() -> Result<()> {
     let group = command(
         port,
         &wait_a,
-        write_op(json!({"op":"create","group_name":"等待审批"})),
+        write_op(json!({"op":"create","group_name":"等待审批","join_mode":"open"})),
     )
     .await?;
     let invite=command(port,&wait_a,write_op(json!({"op":"invite_create","group_id":group["group_id"],"target_muse_id":target["muse_id"]}))).await?;
@@ -741,6 +741,19 @@ async fn interrupted_worker_redelivery() -> Result<()> {
 fn write_op(mut req: Value) -> Value {
     req["operation_id"] = json!(Uuid::new_v4().to_string());
     req
+}
+
+// Random draws can be adjacent or out of order. Check the public contract
+// here and leave deterministic entropy and collision tests to the allocator.
+fn group_number(group: &Value) -> Result<&str> {
+    let number = group["group_number"].as_str().context("group number")?;
+    ensure!(
+        number.len() == 12
+            && !number.starts_with('0')
+            && number.bytes().all(|b| b.is_ascii_digit()),
+        "expected 12 ASCII digits with a nonzero first digit"
+    );
+    Ok(number)
 }
 
 fn signed(port: u16, dir: &TempDir, body: &Value) -> Result<reqwest::RequestBuilder> {

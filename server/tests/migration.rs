@@ -6,7 +6,7 @@ use rusqlite::{Connection, Result, params};
 use std::{fs, path::PathBuf};
 use uuid::Uuid;
 
-const MIGRATIONS: [(&str, &str); 8] = [
+const MIGRATIONS: [(&str, &str); 10] = [
     (
         "0001_directory.sql",
         include_str!("../migrations/0001_directory.sql"),
@@ -38,6 +38,14 @@ const MIGRATIONS: [(&str, &str); 8] = [
     (
         "0008_connection_method.sql",
         include_str!("../migrations/0008_connection_method.sql"),
+    ),
+    (
+        "0009_group_admission.sql",
+        include_str!("../migrations/0009_group_admission.sql"),
+    ),
+    (
+        "0010_group_numbers.sql",
+        include_str!("../migrations/0010_group_numbers.sql"),
     ),
 ];
 const OWNER: &str = include_str!("../rollback/confirm-legacy-owner.sql");
@@ -95,7 +103,7 @@ fn migration_preserves_legacy_users_and_never_guesses_an_owner() -> Result<()> {
         scalar(
             &db,
             "SELECT count(*) FROM chat_groups WHERE group_id='g' AND creator_muse_id IS NULL
-         AND owner_muse_id IS NULL AND is_public=0 AND join_mode='invite' AND history_mode='since'"
+         AND owner_muse_id IS NULL AND is_public=0 AND join_mode='approval' AND history_mode='since'"
         )?,
         1
     );
@@ -193,7 +201,8 @@ impl Exports {
             legacy(&db)?;
         }
         fs::copy(f.0.join("before"), f.0.join("current")).unwrap();
-        apply(&f.open("current")?, 3, MIGRATIONS.len())?;
+        // The archived 0008 -> 0003 rollback only accepts its exact source schema.
+        apply(&f.open("current")?, 3, 8)?;
         f.open("room_before")?.execute_batch(r#"
             CREATE TABLE messages(seq INTEGER PRIMARY KEY, muse_id TEXT NOT NULL, origin TEXT NOT NULL,
                client_msg_id TEXT NOT NULL, payload_hash TEXT NOT NULL, msg_id TEXT NOT NULL UNIQUE,
@@ -438,6 +447,71 @@ fn named_handoffs_do_not_infer_a_method_from_link_retention() -> Result<()> {
             []
         )
         .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn permanent_numbers_survive_dissolution_and_legacy_backfill() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    legacy(&db)?;
+    apply(&db, 3, 8)?;
+    db.execute_batch("INSERT INTO chat_groups(group_id,group_name,is_public,join_mode,dissolved_at)
+      VALUES('old','Archived',0,'approval',1),('public','Hiking',1,'open',NULL),('legacy','Test',1,'invite',NULL);")?;
+    apply(&db, 8, MIGRATIONS.len())?;
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM chat_groups WHERE join_mode='approval'"
+        )?,
+        3
+    );
+    assert_eq!(
+        scalar(&db, "SELECT count(DISTINCT group_number) FROM chat_groups")?,
+        4
+    );
+    let original = scalar(
+        &db,
+        "SELECT CAST(group_number AS INTEGER) FROM chat_groups WHERE group_id='g'",
+    )?;
+    db.execute_batch("UPDATE chat_groups SET group_name='Renamed',is_public=1,join_mode='open',owner_muse_id='mb' WHERE group_id='g';
+        UPDATE chat_groups SET is_public=0,dissolved_at=unixepoch() WHERE group_id='g';
+        INSERT INTO chat_groups(group_id,group_name) VALUES('new','Renamed'),('another','Renamed');")?;
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT CAST(group_number AS INTEGER) FROM chat_groups WHERE group_id='g'"
+        )?,
+        original
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM chat_groups WHERE length(group_number)=12 AND group_number NOT GLOB '*[^0-9]*' AND substr(group_number,1,1)<>'0'"
+        )?,
+        6
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM chat_groups WHERE join_mode='invite'"
+        )?,
+        0
+    );
+    assert!(
+        db.execute("DELETE FROM chat_groups WHERE group_id='g'", [])
+            .is_err()
+    );
+    assert!(
+        db.execute(
+            "UPDATE chat_groups SET group_number='841632951754' WHERE group_id='g'",
+            []
+        )
+        .is_err()
+    );
+    assert_eq!(
+        scalar(&db, "SELECT count(*) FROM pragma_foreign_key_check")?,
+        0
     );
     Ok(())
 }

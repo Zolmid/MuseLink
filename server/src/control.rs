@@ -116,6 +116,23 @@ fn command_locale(body: &mut Value, fallback: Locale) -> Locale {
         .unwrap_or(fallback)
 }
 
+fn group_number(value: &Value) -> Option<String> {
+    let n = match value {
+        Value::String(s) => {
+            let s = s.trim();
+            let n = s.parse::<i64>().ok()?;
+            if n.to_string() != s {
+                return None;
+            }
+            n
+        }
+        _ => value.as_i64()?,
+    };
+    (100_000_000_000..=999_999_999_999)
+        .contains(&n)
+        .then(|| n.to_string())
+}
+
 pub async fn command(mut req: Request, env: &Env) -> Result<Response> {
     let locale = Locale::from_request(&req);
     let url = req.url()?;
@@ -163,8 +180,47 @@ pub async fn command(mut req: Request, env: &Env) -> Result<Response> {
     let locale = command_locale(&mut body, locale);
     body["_origin"] = json!(origin);
     let op = field(&body, "op");
-    let group = field(&body, "group_id");
+    let mut group = field(&body, "group_id");
+    let resolved;
+    let mut number_error = false;
+    if matches!(op, "join" | "apply") && body.get("group_number").is_some() {
+        // Only resolve public groups. Keep the signed command intact so a
+        // retry has the same operation fingerprint after a policy change.
+        let number = group_number(&body["group_number"]);
+        resolved = match number {
+            Some(n)
+                if body.get("group_id").is_none()
+                    && body.get("code").is_none()
+                    && body.get("invite_id").is_none() =>
+            {
+                one(
+                    &db,
+                    "SELECT group_id FROM chat_groups
+                 WHERE group_number=? AND is_public=1 AND dissolved_at IS NULL",
+                    &[&n],
+                )
+                .await?
+            }
+            _ => None,
+        };
+        if let Some(row) = &resolved {
+            group = field(row, "group_id");
+        } else {
+            number_error = true;
+        }
+    }
     let mut answer = match op {
+        _ if number_error => {
+            let previous = one(
+                &db,
+                "SELECT o.fingerprint,o.response FROM operations o JOIN devices d USING(muse_id)
+                 WHERE d.token_hash=? AND d.revoked_at IS NULL AND o.operation_id=?",
+                &[&hash, field(&body, "operation_id")],
+            )
+            .await?;
+            read_receipt(previous, &digest(body.to_string()))?
+                .unwrap_or_else(|| err("invalid_group", Msg::GroupNumber))
+        }
         "recovery_check" | "sync" | "groups" | "pending" | "discover" | "create" | "event_ack"
         | "connect_history" | "invite_preview" => in_room(env, "", &hash, &body, 0, locale).await?,
         _ if !valid_group(group) => err("invalid_group", Msg::GroupRequired),
@@ -199,13 +255,17 @@ async fn receipt(
     operation: &str,
     fingerprint: &str,
 ) -> Result<Option<Value>> {
-    let Some(row) = one(
+    let row = one(
         db,
         "SELECT fingerprint,response FROM operations WHERE muse_id=? AND operation_id=?",
         &[actor, operation],
     )
-    .await?
-    else {
+    .await?;
+    read_receipt(row, fingerprint)
+}
+
+fn read_receipt(row: Option<Value>, fingerprint: &str) -> Result<Option<Value>> {
+    let Some(row) = row else {
         return Ok(None);
     };
     if row["fingerprint"] != fingerprint {
@@ -284,8 +344,19 @@ pub async fn in_room(
     let cached = tx.receipt.as_ref().unwrap_or(&answer).to_string();
     // NULL fails the NOT NULL constraint, rolling back all changes on a
     // concurrent key rotation or expiry. Duplicate IDs roll back too.
-    tx.sql("INSERT INTO operations(muse_id,operation_id,fingerprint,response)
-        VALUES((SELECT muse_id FROM devices WHERE token_hash=?1 AND muse_id=?2 AND revoked_at IS NULL AND unixepoch()<CAST(?6 AS INTEGER)),?3,?4,?5)",
+    // Capture the allocated number in the original transaction and
+    // receipt. A concurrent retry returns that exact response.
+    let (response, returning) = if op == "create" {
+        (
+            "json_set(?5,'$.group_number',(SELECT group_number FROM chat_groups
+          WHERE group_id=json_extract(?5,'$.group_id')))",
+            " RETURNING response",
+        )
+    } else {
+        ("?5", "")
+    };
+    tx.sql(&format!("INSERT INTO operations(muse_id,operation_id,fingerprint,response)
+        VALUES((SELECT muse_id FROM devices WHERE token_hash=?1 AND muse_id=?2 AND revoked_at IS NULL AND unixepoch()<CAST(?6 AS INTEGER)),?3,?4,{response}){returning}"),
         &[hash,actor,operation,&fingerprint,&cached,&tx.deadline.unwrap_or(i64::MAX).to_string()])?;
     let committed = match db.batch(tx.batch).await {
         Ok(results) => results,
@@ -302,6 +373,16 @@ pub async fn in_room(
             return Err(e);
         }
     };
+    if op == "create" {
+        let rows = committed
+            .last()
+            .ok_or_else(|| Error::RustError("Missing create batch".into()))?
+            .results::<Value>()?;
+        let row = rows
+            .first()
+            .ok_or_else(|| Error::RustError("Missing group receipt".into()))?;
+        return Ok(serde_json::from_str(field(row, "response"))?);
+    }
     // RETURNING observes the exact recipients of committed events, including
     // those removed or excluded from the group after the mutation.
     let mut recipients = Vec::new();
@@ -363,17 +444,63 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
     }
     if op == "discover" {
         let q = field(body, "query").trim();
-        let groups=rows(db,"SELECT group_id,group_name,description,join_mode,history_mode,history_count FROM chat_groups
-          WHERE is_public=1 AND dissolved_at IS NULL AND group_id>?2
-          AND (instr(lower(group_name),lower(?1)) OR instr(lower(description),lower(?1)) OR group_id=?1)
-          ORDER BY group_id LIMIT 30",&[q,field(body,"after_group_id")]).await?;
+        let after = field(body, "after_group_id");
+        let projection = "SELECT group_id,group_number,group_name,
+            description,is_public,join_mode,history_mode,history_count
+            FROM chat_groups
+            WHERE is_public=1 AND dissolved_at IS NULL AND group_id>?2";
+        let groups = if let Some(value) = body.get("group_number") {
+            let Some(number) = group_number(value) else {
+                return Ok(err("invalid_group", Msg::GroupNumber));
+            };
+            rows(
+                db,
+                &format!("{projection} AND group_number=?1"),
+                &[&number, after],
+            )
+            .await?
+        } else {
+            rows(
+                db,
+                &format!(
+                    "{projection} AND (instr(lower(group_name),lower(?1))
+               OR instr(lower(description),lower(?1)) OR group_id=?1 OR group_number=?1)
+               ORDER BY group_id LIMIT 30"
+                ),
+                &[q, after],
+            )
+            .await?
+        };
         return Ok(json!({"op":op,"groups":groups}));
     }
     if op == "pending" {
         let after = field(body, "after_id");
-        let mut items = admission::pending(db, actor, after).await?;
-        items.extend(rows(db,"SELECT 'transfer' AS kind,transfer_id AS item_id,transfer_id,group_id,initiator,target_muse_id,version,expires_at,status FROM transfers WHERE status='pending' AND expires_at>unixepoch() AND (initiator=?1 OR target_muse_id=?1) AND transfer_id>?2 ORDER BY transfer_id LIMIT 41",&[actor,after]).await?);
-        items.extend(rows(db,"SELECT 'connect_request' AS kind,request_id AS item_id,request_id,group_id,initiator,target_muse_id,method,version,expires_at,status FROM connections WHERE status IN ('pending','official') AND expires_at>unixepoch() AND (initiator=?1 OR target_muse_id=?1) AND request_id>?2 ORDER BY request_id LIMIT 41",&[actor,after]).await?);
+        // All three queues must reflect the same point in time, especially
+        // when a handoff moves applications to the next owner.
+        let args = [actor, after];
+        let queries = [
+            admission::PENDING,
+            "SELECT 'transfer' AS kind,transfer_id AS item_id,transfer_id,group_id,initiator,target_muse_id,version,expires_at,status FROM transfers
+                WHERE expires_at>unixepoch() AND rowid IN (
+                    SELECT rowid FROM transfers WHERE status='pending' AND initiator=?1 AND transfer_id>?2
+                    UNION ALL SELECT rowid FROM transfers WHERE status='pending' AND target_muse_id=?1 AND transfer_id>?2
+                ) ORDER BY transfer_id LIMIT 41",
+            "SELECT 'connect_request' AS kind,request_id AS item_id,request_id,group_id,initiator,target_muse_id,method,version,expires_at,status FROM connections
+                WHERE status IN ('pending','official') AND expires_at>unixepoch() AND (initiator=?1 OR target_muse_id=?1) AND request_id>?2 ORDER BY request_id LIMIT 41"
+        ];
+        let replies = db
+            .batch(
+                queries
+                    .iter()
+                    .map(|sql| stmt(db, sql, &args))
+                    .collect::<Result<Vec<_>>>()?,
+            )
+            .await?;
+        let mut items = Vec::new();
+        for reply in replies {
+            items.extend(reply.results::<Value>()?);
+        }
+        admission::annotate_pending(&mut items);
         items.sort_by(|a, b| field(a, "item_id").cmp(field(b, "item_id")));
         let next = if items.len() > 40 {
             items[39]["item_id"].clone()
@@ -383,7 +510,7 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
         items.truncate(40);
         return Ok(json!({"op":op,"items":items,"next_after_id":next}));
     }
-    let groups=stmt(db,"SELECT g.group_id,g.group_name,g.description,g.announcement,g.version,g.owner_muse_id,g.is_public,g.join_mode,g.history_mode,g.history_count,g.member_invites,g.capacity,m.epoch,m.alias,m.notify,m.live_after,m.history_after,m.preference_version,
+    let groups=stmt(db,"SELECT g.group_id,g.group_number,g.group_name,g.description,g.announcement,g.version,g.owner_muse_id,g.is_public,g.join_mode,g.history_mode,g.history_count,g.member_invites,g.capacity,m.epoch,m.alias,m.notify,m.live_after,m.history_after,m.preference_version,
         CASE WHEN g.owner_muse_id=?1 THEN 'owner' ELSE 'member' END AS role
         FROM memberships m JOIN chat_groups g USING(group_id) WHERE m.muse_id=?1 AND dissolved_at IS NULL ORDER BY g.group_id",&[actor])?;
     if op == "groups" {
@@ -437,4 +564,34 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
     Ok(
         json!({"op":op,"muse_id":actor,"groups":groups,"events":events,"more":records.len()>50,"server_version":env!("CARGO_PKG_VERSION")}),
     )
+}
+
+#[cfg(test)]
+mod number_tests {
+    use super::*;
+
+    #[test]
+    fn number_lookup_accepts_decimal_numbers_and_canonical_text_only() {
+        for input in [
+            json!(578342963701_i64),
+            json!("578342963701"),
+            json!(" 578342963701 "),
+        ] {
+            assert_eq!(group_number(&input).as_deref(), Some("578342963701"));
+        }
+        for input in [
+            json!(0),
+            json!(99999999999_i64),
+            json!("1000000000000"),
+            json!("+578342963701"),
+            json!("0578342963701"),
+            json!("578342963701.0"),
+            json!("1e5"),
+            json!("ML-1234"),
+            json!(""),
+            Value::Null,
+        ] {
+            assert_eq!(group_number(&input), None);
+        }
+    }
 }

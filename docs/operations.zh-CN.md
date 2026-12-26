@@ -94,4 +94,4 @@ printf '%s\n' "$health" | jq -e '.service == "muselink" and .status == "ok"'
 test "$(curl -sS -o /dev/null -w '%{http_code}' "$PUBLIC_ORIGIN/admin")" = 404
 ```
 
-在 Linux 上执行 `bash scripts/install.sh --check` 核对[线上版本](bootstrap.zh-CN.md)。确认清单与签名每次重新验证，`/releases/*` 缓存 300 秒。设备操作见[撤销与恢复](migration.zh-CN.md)。
+在 Linux 上执行 `bash scripts/install.sh --check` 核对[线上版本](bootstrap.zh-CN.md)。首页、清单、签名、两份 SKILL 指南、CSS 和 SVG 文件每次访问都会重新验证。带版本号的 `/releases/*` 文件缓存 300 秒。设备操作见[撤销与恢复](migration.zh-CN.md)。

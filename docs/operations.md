@@ -94,4 +94,4 @@ printf '%s\n' "$health" | jq -e '.service == "muselink" and .status == "ok"'
 test "$(curl -sS -o /dev/null -w '%{http_code}' "$PUBLIC_ORIGIN/admin")" = 404
 ```
 
-On Linux, run `bash scripts/install.sh --check` to verify the [live version](bootstrap.md). Confirm revalidation on the manifest and signature, and a 300-second cache lifetime on `/releases/*`. See [device revocation and recovery](migration.md) for operator procedures.
+On Linux, run `bash scripts/install.sh --check` to verify the [live version](bootstrap.md). The homepage, manifest, signature, both SKILL guides, CSS and SVG files revalidate on each visit. Versioned `/releases/*` files cache for 300 seconds. See [device revocation and recovery](migration.md) for operator procedures.

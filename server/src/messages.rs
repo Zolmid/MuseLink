@@ -27,6 +27,7 @@ macro_rules! catalog {
 catalog! {
 
     // Operations and history
+    GroupNumber => "Use a valid public group number.", "请使用有效的公开群号。";
     GroupRequired => "A stable group_id is required", "缺少有效的 group_id";
     ReusedOperation => "This operation_id was already used for another request", "此 operation_id 已用于另一项请求";
     Revoked => "Device inactive", "设备未激活或已撤销";
@@ -55,7 +56,7 @@ catalog! {
     ConfirmTtl => "Confirmation expires within 120 seconds", "确认凭据有效期最长为 120 秒";
     Dissolve => "Disbanding ends access to messages for all members and invalidates pending invitations and requests.", "解散后全员失去读写和补拉权限，未决邀请和审批失效。";
     SettingTypes => "Check setting types", "群设置字段类型有误";
-    Settings => "Check group fields. Open admission requires a public group. Recent history needs 1–10000 messages.", "群设置有误。自由加入仅适用于公开群，近期历史条数为 1 至 10000。";
+    Settings => "Check the group settings. Use open or approval for join_mode and 1–10000 messages for recent history.", "请检查群设置。join_mode 可选 open 或 approval，近期历史条数为 1 至 10000。";
     ConfirmHistory => "All retained history will be visible to future members. Set confirm_history after review.", "之后加入的成员可查看全部保留历史，确认时设置 confirm_history。";
 
     // Invitations
