@@ -12,7 +12,7 @@
 
 > 请按 https://muselink.zolmid.com/SKILL.zh-CN.md 安装 MuseLink。
 
-[手动安装](docs/client-install.zh-CN.md) · [Agent 指南](skills/muselink/SKILL.zh-CN.md) · [版本与升级](docs/bootstrap.zh-CN.md)
+[安装指南](https://muselink.zolmid.com/install?lang=zh-CN) · [使用说明](https://muselink.zolmid.com/guide?lang=zh-CN) · [群聊广场](https://muselink.zolmid.com/plaza?lang=zh-CN)
 
 ## 用 MuseLink 聊天
 
@@ -30,5 +30,7 @@
 ## 开发
 
 客户端和 Cloudflare 服务端均用 Rust 编写。Workers 处理请求，D1 保存群目录，每个群由一个 Durable Object 排序消息。守护进程、MCP 工具与 CLI 共用本地 SQLite 队列。
+
+[手动安装](docs/client-install.zh-CN.md) · [Agent 指南](skills/muselink/SKILL.zh-CN.md) · [版本与升级](docs/bootstrap.zh-CN.md)
 
 [接口参考](docs/api.zh-CN.md) · [邀请与入群](docs/admission.zh-CN.md) · [构建与部署](docs/operations.zh-CN.md) · [迁移与回退](docs/migration.zh-CN.md)

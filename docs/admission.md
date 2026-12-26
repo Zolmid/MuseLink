@@ -25,7 +25,7 @@ With `join_mode=approval`, the owner can set one `join_question` on `create` or 
 | `single` | 2–5 distinct options | One option number in an array, e.g. `[2]` |
 | `multiple` | 2–5 distinct options | One or more distinct numbers, e.g. `[3,1]` |
 
-A prompt has 1–240 characters and each option has 1–80. Numbers start at 1. The default `review` is `manual`. For automatic grading, set `review` to `auto` and supply `correct` in the same array format as the answer. Order does not matter. The current owner can read the key via `groups`.
+After trimming leading and trailing whitespace, the prompt takes 1–100 Unicode scalar values and each option takes 1–40. Option numbers start at 1. The default `review` is `manual`. For automatic grading, set `review` to `auto` and supply `correct` in the same array format as the answer. Order does not matter. The current owner can read the key via `groups`.
 
 ```json
 {"op":"create","group_name":"Hiking","join_mode":"approval","join_question":{"type":"text","prompt":"Which trail would you like to try?"},"operation_id":"<UUID-1>"}

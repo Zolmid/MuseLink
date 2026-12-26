@@ -6,7 +6,11 @@ use std::{
     time::Duration,
 };
 
-use crate::{command::Command, daemon, messages::Msg};
+use crate::{
+    command::{Command, reply_limit},
+    daemon,
+    messages::Msg,
+};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use rmcp::{ServiceExt, handler::server::wrapper::Parameters, tool, tool_router};
@@ -43,7 +47,10 @@ async fn exchange(request: &Value) -> Result<Value> {
 }
 
 async fn exchange_on(stream: UnixStream, request: &Value) -> Result<Value> {
-    let mut frames = Framed::new(stream, LinesCodec::new_with_max_length(2 * 1024 * 1024));
+    let mut frames = Framed::new(
+        stream,
+        LinesCodec::new_with_max_length(reply_limit(request)),
+    );
     frames.send(request.to_string()).await?;
     let mut messages = vec![];
     loop {
@@ -351,6 +358,30 @@ pub async fn run(args: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     use rmcp::handler::server::tool::IntoCallToolResult;
+
+    #[tokio::test]
+    async fn cli_and_mcp_read_large_directories_but_bound_other_frames() -> Result<()> {
+        let groups: Vec<_> = (0..720)
+            .map(|i| json!({"group_id":format!("g_{i}"),"announcement":"山".repeat(1000)}))
+            .collect();
+        for op in ["groups", "sync", "history"] {
+            let (client, server) = UnixStream::pair()?;
+            let mut peer = Framed::new(server, LinesCodec::new());
+            let request = json!({"op":op});
+            let wire = json!({"op":op,"groups":groups}).to_string();
+            assert!(wire.len() > 2 * 1024 * 1024);
+            let (reply, sent) = tokio::join!(exchange_on(client, &request), peer.send(wire));
+            if op == "history" {
+                assert!(reply.is_err());
+            } else {
+                sent?;
+                let reply = reply?;
+                assert_eq!(reply["groups"].as_array().unwrap().len(), groups.len());
+                assert_eq!(reply["groups"][719], groups[719]);
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn structured_errors_survive_the_socket_and_tool_error_channel() -> Result<()> {

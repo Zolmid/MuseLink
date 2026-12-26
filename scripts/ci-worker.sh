@@ -36,7 +36,9 @@ tool="$root/bootstrap/target/release/muselink-bootstrap"
 [[ "$(worker-build --version)" == "0.10.0" ]] || { echo 'Expected worker-build 0.10.0' >&2; exit 1; }
 mkdir -p "$tmp/auth" "$tmp/server/public"
 cp LICENSE "$tmp/"
-cp server/public/{_headers,site.css,plaza.css,plaza.js,portal.css,brand.svg,invitation.svg,chat.svg} skills/muselink/{SKILL.md,SKILL.zh-CN.md} "$tmp/server/public/"
+assets=(brand.svg chat.svg invitation.svg site.css guide.css plaza.css portal.css copy.js plaza.js)
+cp server/public/_headers skills/muselink/{SKILL.md,SKILL.zh-CN.md} "$tmp/server/public/"
+for asset in "${assets[@]}"; do cp "server/public/$asset" "$tmp/server/public/"; done
 cp -R auth/{Cargo.toml,Cargo.lock,src} "$tmp/auth/"
 cp -R server/{Cargo.toml,Cargo.lock,src,migrations,package.json,package-lock.json} "$tmp/server/"
 # Compile once with --locked. Both Wrangler commands must use that same module.
@@ -80,8 +82,10 @@ targets=(linux-x86_64 linux-aarch64)
 for target in "${targets[@]}"; do
     "$tool" preview-local "$origin" "$tmp/muse-demo.pub" "$tmp/server/public" "$target" > "$tmp/disk-$target.json"
 done
+# Nine site assets, two machine guides, _headers, discovery and seven signed files.
+[[ "$(find "$tmp/server/public" -type f | wc -l)" -eq 21 ]]
 # A matching static file must never shadow a dynamic Worker route.
-printf 'shadow' > "$tmp/server/public/health"
+for route in health install guide; do printf 'shadow' > "$tmp/server/public/$route"; done
 admin="$(openssl rand -hex 32)"
 if [[ "${GITHUB_ACTIONS:-}" == true ]]; then printf '::add-mask::%s\n' "$admin"; fi
 printf 'ADMIN_TOKEN=%s\nLEGACY_FIXTURES=1\n' "$admin" > "$tmp/.env-test"
@@ -148,18 +152,67 @@ for target in "${targets[@]}"; do
     check_cache "$package_path" 'public, max-age=300, must-revalidate, no-transform' static
 done
 check_cache /join 'no-store, no-transform'
-check_cache /plaza 'private, no-cache, no-transform'
+for page in / /plaza /install /guide; do
+    check_cache "$page" 'private, no-cache, no-transform'
+done
 check_cache /v1/plaza 'no-store, no-transform'
-check_cache / 'private, no-cache, no-transform'
 for guide in SKILL.md SKILL.zh-CN.md; do
     check_cache "/$guide" 'no-cache, no-transform' static
     get_public "$origin/$guide" | cmp - "skills/muselink/$guide"
 done
-for asset in brand.svg chat.svg invitation.svg site.css plaza.css plaza.js portal.css; do
+for asset in "${assets[@]}"; do
     check_cache "/$asset" 'public, max-age=0, must-revalidate, no-transform' static
     get_public "$origin/$asset" | cmp - "server/public/$asset"
 done
-for page in / /join /plaza; do
+check_markup() {
+    python3 - "$1" "$2" "$tmp/page" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+def require(ok, detail):
+    if not ok:
+        sys.exit(detail)
+
+def check_markup(html, page, lang):
+    require('<html lang="' + lang + '">' in html and 'href="/site.css"' in html and '{{' not in html,
+            'incomplete page ' + page)
+    require(not re.search(r'\bhref=["\'][^"\']*(?:\.md(?:[?#"\'])|github\.com/[^"\']+/blob/)', html, re.I),
+            'documentation link leaves the site ' + page)
+    headers = re.findall(r'<header lang="([^"]+)"[^>]*>(.*?)</header>', html, re.S)
+    other = 'en' if lang == 'zh-CN' else 'zh-CN'
+    require([h[0] for h in headers] == ([lang, other] if page == '/join' else [lang]), 'header language ' + page)
+    for language, header in headers:
+        current = re.findall(r'<a\b[^>]*aria-current="page"[^>]*>', header)
+        if page in ('/plaza', '/install', '/guide'):
+            require(len(current) == 1 and 'href="' + page + '?lang=' + language + '"' in current[0],
+                    'incorrect current page ' + page)
+        if page != '/join':
+            require('href="' + page + '?lang=' + other + '"' in header, 'language link ' + page)
+        for css, dest in [('guide', '/install'), ('help', '/guide')]:
+            link = re.search(r'<a\b[^>]*\bclass="' + css + r'"[^>]*>', header)
+            require(link and 'href="' + dest + '?lang=' + language + '"' in link.group(),
+                    'missing localized link to ' + dest + ' on ' + page)
+    scripts = {'/plaza': ['copy', 'plaza'], '/install': ['copy'], '/guide': ['copy']}.get(page, [])
+    require(re.findall(r'<script\b[^>]*>', html, re.I) ==
+            ['<script src="/' + name + '.js" defer>' for name in scripts], 'unexpected scripts ' + page)
+    art = 'guest' if page in ('/install', '/join') else 'speaker'
+    require(html.count('class="art"') == 1 and html.count('class="eyes"') == 1 and
+            'class="' + art + '"' in html, 'wrong illustration ' + page)
+    if page in ('/', '/install'):
+        skill = 'https://muselink.zolmid.com/SKILL' + ('.zh-CN' if lang == 'zh-CN' else '') + '.md'
+        require(any(skill in text for text in re.findall(r'<blockquote\b[^>]*>(.*?)</blockquote>', html, re.S)),
+                'missing plain-text install instruction ' + page)
+    if page in ('/install', '/guide'):
+        require('href="/guide.css"' in html and 'class="example"' in html and
+                'class="copy"' in html and '<blockquote' in html, 'missing guide example ' + page)
+    if page == '/plaza':
+        require('href="/plaza.css"' in html, 'missing plaza styles')
+
+check_markup(Path(sys.argv[3]).read_text(encoding="utf-8"), sys.argv[1], sys.argv[2])
+PY
+}
+for page in / /join /plaza /install /guide; do
     for prefs in 'zh-Hans, en;q=0.5' 'fr, en' 'ja' 'zh;q=0.1, en-US;q=0.9' 'en;q=0, *;q=1'; do
         language=en
         [[ "$prefs" != zh-Hans* && "$prefs" != 'en;q=0, *;q=1' ]] || language=zh-CN
@@ -167,19 +220,13 @@ for page in / /join /plaza; do
         grep -Fiq "content-language: $language" "$tmp/headers"
         grep -Fiq "vary: Accept-Language" "$tmp/headers"
         grep -Fiq "style-src 'self'" "$tmp/headers"
-        grep -Fq "<html lang=\"$language\">" "$tmp/page"
-        grep -Fq 'href="/site.css"' "$tmp/page"
-        if grep -Fq '{{' "$tmp/page"; then exit 1; fi
-        if [[ "$page" == /plaza ]]; then
-            grep -Fq 'src="/plaza.js" defer' "$tmp/page"
-            grep -Fq 'href="/plaza.css"' "$tmp/page"
+        if [[ "$page" == /plaza || "$page" == /install || "$page" == /guide ]]; then
             grep -Fiq "script-src 'self'" "$tmp/headers"
-        elif grep -Eiq '<script([[:space:]>])' "$tmp/page"; then
-            exit 1
         fi
+        check_markup "$page" "$language"
     done
     get_public -H 'Accept-Language: en' "$origin$page?lang=zh-CN" > "$tmp/page"
-    grep -Fq '<html lang="zh-CN">' "$tmp/page"
+    check_markup "$page" zh-CN
 done
 
 tests=(cargo test --locked --manifest-path client/Cargo.toml --test local_cloudflare)
@@ -190,6 +237,7 @@ required_scenarios=(
     join_questions::private_invites_manual_answers_and_review_handoff
     transport::signed_chat_fallback_shares_room_delivery_and_receipts
     plaza::plaza_owner_listing_and_live_updates
+    governance::unicode_group_profile_limits
     governance::exact_group_lookup_separates_membership_from_discovery
     chat::v2_chat_sources_aliases_mentions_and_same_group_replies
     v2_runtime_rotation_keeps_progress_and_expires_the_old_device

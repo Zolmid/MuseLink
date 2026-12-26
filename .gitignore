@@ -16,6 +16,8 @@ server/public/*
 !server/public/site.css
 !server/public/plaza.css
 !server/public/plaza.js
+!server/public/copy.js
+!server/public/guide.css
 !server/public/portal.css
 !server/public/chat.svg
 !server/public/invitation.svg

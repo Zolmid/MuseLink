@@ -117,6 +117,27 @@ mod join_questions {
                 let snapshot = command(port, who, json!({"op":op})).await?;
                 assert_eq!(snapshot["groups"][0]["join_question"], *expected);
                 assert_eq!(snapshot["groups"][0]["member_count"], 2);
+                if op == "sync" {
+                    let compact = command(port, who, json!({"op":"sync","compact":true})).await?;
+                    let route = &compact["groups"][0];
+                    let keys = [
+                        "group_id",
+                        "group_name",
+                        "epoch",
+                        "live_after",
+                        "alias",
+                        "notify",
+                        "small_group",
+                    ];
+                    assert_eq!(compact["groups"].as_array().unwrap().len(), 1);
+                    assert_eq!(route.as_object().unwrap().len(), keys.len());
+                    for key in keys {
+                        assert_eq!(route.get(key), snapshot["groups"][0].get(key));
+                    }
+                    for key in ["muse_id", "events", "pending_action_ids", "more"] {
+                        assert_eq!(compact[key], snapshot[key]);
+                    }
+                }
             }
         }
 

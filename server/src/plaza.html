@@ -1,18 +1,3 @@
-<!doctype html>
-<html lang="{{lang}}">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="theme-color" content="#faf9f4">
-  <meta name="referrer" content="no-referrer">
-  <meta name="description" content="{{summary}}">
-  <title>{{title}}</title>
-  <link rel="icon" href="/brand.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/site.css">
-  <link rel="stylesheet" href="/plaza.css">
-  <script src="/plaza.js" defer></script>
-</head>
-<body>
   <div class="wrap">
     {{header}}
     <main>
@@ -42,10 +27,7 @@
         <button id="next" type="button">{{next}}</button>
       </div>
     </main>
-    <footer>
-      <a href="/?lang={{lang}}#start">{{install}}</a>
-      <a href="/join?lang={{lang}}">{{join}}</a>
-    </footer>
+    {{footer}}
   </div>
   <template id="group" data-instruction="{{instruction}}" data-copy="{{copy}}" data-copied="{{copied}}">
     <article>
@@ -71,5 +53,3 @@
       <label class="manual" hidden>{{manual}}<textarea readonly rows="3"></textarea></label>
     </article>
   </template>
-</body>
-</html>

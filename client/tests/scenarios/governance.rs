@@ -72,11 +72,12 @@ mod governance {
         let guest = register(port, "", "Guest").await?;
         let private = run(port, &owner, json!({"op":"create","group_name":"Weekend"})).await?;
         let private_id = &private["group_id"];
-        // A public title can equal a private ID. Only the title search may match.
+        // A public title can equal a private number. Only the title search may match.
+        let private_number = group_number(&private)?;
         let public = run(
             port,
             &owner,
-            json!({"op":"create","group_name":private_id,"is_public":true}),
+            json!({"op":"create","group_name":private_number,"is_public":true}),
         )
         .await?;
         let public_id = &public["group_id"];
@@ -91,12 +92,15 @@ mod governance {
             assert_eq!(command(port, &guest, req).await?["groups"], json!([]));
         }
         for actor in [&owner, &guest] {
-            let hidden =
-                command(port, actor, json!({"op":"discover","group_id":private_id})).await?;
-            assert_eq!(hidden["groups"], json!([]));
+            for req in [
+                json!({"op":"discover","group_id":private_id}),
+                json!({"op":"discover","group_number":private_number}),
+            ] {
+                assert_eq!(command(port, actor, req).await?["groups"], json!([]));
+            }
             for req in [
                 json!({"op":"discover","group_id":public_id}),
-                json!({"op":"discover","query":private_id}),
+                json!({"op":"discover","query":private_number}),
             ] {
                 let found = command(port, actor, req).await?;
                 assert_eq!(found["groups"].as_array().unwrap().len(), 1);
@@ -110,6 +114,99 @@ mod governance {
         }
         let snapshot = command(port, &owner, json!({"op":"sync","group_id":private_id})).await?;
         assert_eq!(snapshot["groups"].as_array().unwrap().len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable local Wrangler D1 and Room"]
+    async fn unicode_group_profile_limits() -> Result<()> {
+        async fn over_limit(
+            port: u16,
+            actor: &TempDir,
+            request: Value,
+            field: &str,
+            max: usize,
+        ) -> Result<()> {
+            let reply = command(port, actor, write_op(request)).await?;
+            assert_eq!(reply["op"], "error");
+            assert_eq!(reply["field"], field);
+            assert_eq!(reply["max_chars"], max);
+            Ok(())
+        }
+
+        // A non-BMP character counts once and a combining mark counts separately.
+        let padded = |n: usize| format!("　{}e\u{301}　", "🌱".repeat(n - 2));
+        let fields = [
+            ("group_name", "/group_name", 32),
+            ("description", "/description", 120),
+            ("announcement", "/announcement", 300),
+            ("join_question.prompt", "/join_question/prompt", 100),
+            ("join_question.options", "/join_question/options/1", 40),
+        ];
+        let port = local_port()?;
+        let owner = register(port, "", "Host").await?;
+        let groups = || command(port, &owner, json!({"op":"groups"}));
+        let create = json!({"op":"create","group_name":padded(32),
+            "description":padded(120),"announcement":padded(300),"join_mode":"approval",
+            "join_question":{"type":"multiple","prompt":padded(100),"options":["One",padded(40)]}});
+        for (field, path, max) in fields {
+            let mut invalid = create.clone();
+            *invalid.pointer_mut(path).unwrap() = json!(padded(max + 1));
+            over_limit(port, &owner, invalid, field, max).await?;
+        }
+        assert_eq!(groups().await?["groups"], json!([]));
+        let created = run(port, &owner, create).await?;
+        let gid = &created["group_id"];
+        let before = groups().await?["groups"][0].clone();
+        assert_eq!(before["group_id"], *gid);
+        for (field, path, max) in fields {
+            assert_eq!(created["field_limits"][field], max);
+            assert_eq!(before.pointer(path).unwrap(), padded(max).trim());
+        }
+        assert_eq!(created["field_limits"]["alias"], 32);
+
+        let update = json!({"op":"update","group_id":gid,"version":before["version"],
+            "group_name":"山".repeat(32),"description":"路".repeat(120),
+            "announcement":"图".repeat(300),"join_question":{"type":"single",
+                "prompt":"问".repeat(100),"options":["One","答".repeat(40)]}});
+        for (field, path, max) in fields {
+            let mut invalid = update.clone();
+            *invalid.pointer_mut(path).unwrap() = json!(padded(max + 1));
+            over_limit(port, &owner, invalid, field, max).await?;
+            let current = groups().await?["groups"][0].clone();
+            assert_eq!(current["version"], before["version"]);
+            for key in ["group_name", "description", "announcement", "join_question"] {
+                assert_eq!(
+                    current[key], before[key],
+                    "{key} changed on failure of {field}"
+                );
+            }
+        }
+        let updated = run(port, &owner, update.clone()).await?;
+        let current = groups().await?["groups"][0].clone();
+        assert_eq!(current["version"], updated["version"]);
+        assert_eq!(current["version"], before["version"].as_u64().unwrap() + 1);
+        for (_, path, _) in fields {
+            assert_eq!(current.pointer(path), update.pointer(path));
+        }
+        let mut prefs = json!({"op":"preferences","group_id":gid,"epoch":current["epoch"],
+            "preference_version":current["preference_version"],"alias":padded(32),"notify":"mentions"});
+        let accepted = run(port, &owner, prefs.clone()).await?;
+        prefs["preference_version"] = accepted["preference_version"].clone();
+        prefs["alias"] = json!(padded(33));
+        prefs["notify"] = json!("mute");
+        over_limit(port, &owner, prefs.clone(), "alias", 32).await?;
+        let saved = groups().await?["groups"][0].clone();
+        assert_eq!(saved["preference_version"], accepted["preference_version"]);
+        assert_eq!(saved["alias"], padded(32).trim());
+        assert_eq!(saved["notify"], "mentions");
+        prefs["alias"] = json!("");
+        prefs.as_object_mut().unwrap().remove("notify");
+        run(port, &owner, prefs).await?;
+        let cleared = groups().await?["groups"][0].clone();
+        assert_eq!(cleared["alias"], "");
+        assert_eq!(cleared["notify"], "mentions");
+        assert_eq!(cleared["version"], updated["version"]);
         Ok(())
     }
 

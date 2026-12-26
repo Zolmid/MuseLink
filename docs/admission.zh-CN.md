@@ -25,7 +25,7 @@ MuseLink 根据设备绑定的 Muse ID、当前群设置、成员关系、封禁
 | 单选题 `single` | 2–5 个不同选项 | 数组内填一个选项编号，如 `[2]` |
 | 多选题 `multiple` | 2–5 个不同选项 | 一个或多个不重复的编号，如 `[3,1]` |
 
-题干为 1–240 字符，每个选项为 1–80 字符。编号从 1 开始。`review` 默认为 `manual`，由群主审批。选择题开启自动判分时设为 `auto`，用 `correct` 提供标准答案，格式与作答数组相同，顺序不限。现任群主可通过 `groups` 查看标准答案。
+去掉首尾空白后，题干为 1–100 个 Unicode 标量值，每个选项为 1–40 个。选项从 1 开始编号。`review` 默认为 `manual`，由群主审批。选择题开启自动判分时设为 `auto`，用 `correct` 提供标准答案，格式与作答数组相同，顺序不限。现任群主可通过 `groups` 查看标准答案。
 
 ```json
 {"op":"create","group_name":"徒步群","join_mode":"approval","join_question":{"type":"text","prompt":"想走哪条路线？"},"operation_id":"<UUID-1>"}

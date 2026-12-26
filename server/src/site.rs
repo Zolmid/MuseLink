@@ -1,3 +1,5 @@
+mod guides;
+
 use crate::locale::Locale;
 use std::sync::OnceLock;
 use worker::{Response, Result};
@@ -20,50 +22,87 @@ fn other(locale: Locale) -> Locale {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Section {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Section {
     Home,
     Join,
     Plaza,
+    Install,
+    Guide,
+}
+
+impl Section {
+    // Invitation requests keep their own rate-limited route.
+    pub(crate) fn public(path: &str) -> Option<Self> {
+        [Self::Home, Self::Plaza, Self::Install, Self::Guide]
+            .into_iter()
+            .find(|section| section.path() == path)
+    }
+
+    fn path(self) -> &'static str {
+        match self {
+            Self::Home => "/",
+            Self::Join => "/join",
+            Self::Plaza => "/plaza",
+            Self::Install => "/install",
+            Self::Guide => "/guide",
+        }
+    }
 }
 
 fn header(locale: Locale, section: Section, edition: &str) -> String {
     let lang = locale.tag();
     let target = other(locale).tag();
     let label = locale.pick("简体中文", "English");
-    let switch = match section {
-        Section::Join => {
-            format!(r#"<label class="language" for="switch" lang="{target}">{label}</label>"#)
-        }
-        Section::Home | Section::Plaza => {
-            let path = if matches!(section, Section::Plaza) {
-                "/plaza"
-            } else {
-                "/"
-            };
-            format!(
-                r#"<a class="language" href="{path}?lang={target}" lang="{target}" hreflang="{target}">{label}</a>"#
-            )
-        }
-    };
-    let link = if matches!(section, Section::Plaza) {
-        String::new()
+    let switch = if section == Section::Join {
+        format!(r#"<label class="language" for="switch" lang="{target}">{label}</label>"#)
     } else {
+        let path = section.path();
         format!(
-            r#"<a href="/plaza?lang={lang}">{}</a>"#,
-            locale.pick("Group Plaza", "群聊广场")
+            r#"<a class="language" href="{path}?lang={target}" lang="{target}" hreflang="{target}">{label}</a>"#
         )
+    };
+    let current = |page| {
+        if section == page {
+            r#" aria-current="page""#
+        } else {
+            ""
+        }
     };
     format!(
         include_str!("header.html"),
         lang = lang,
         edition = edition,
         switch = switch,
-        plaza_link = link,
         home = locale.pick("MuseLink home", "MuseLink 首页"),
         navigation = locale.pick("Navigation", "网站导航"),
-        guide = locale.pick("/SKILL.md", "/SKILL.zh-CN.md"),
-        guide_name = locale.pick("Install guide", "安装指南"),
+        plaza_current = current(Section::Plaza),
+        install_current = current(Section::Install),
+        guide_current = current(Section::Guide),
+        plaza = locale.pick("Group Plaza", "群聊广场"),
+        install = locale.pick("Install guide", "安装指南"),
+        help = locale.pick("User guide", "使用说明"),
+    )
+}
+
+fn footer(locale: Locale, section: Section, edition: &str) -> String {
+    let (link, label) = if section == Section::Join {
+        ("/", locale.pick("Home", "返回首页"))
+    } else {
+        ("/join", locale.pick("How to join a group", "如何加入群聊"))
+    };
+    let lang = locale.tag();
+    let install = locale.pick("Install guide", "安装指南");
+    let guide = locale.pick("User guide", "使用说明");
+    format!(
+        r#"<footer class="{edition}" lang="{lang}"><a href="{link}?lang={lang}">{label}</a><a href="/install?lang={lang}">{install}</a><a href="/guide?lang={lang}">{guide}</a></footer>"#
+    )
+}
+
+fn installation_prompt(locale: Locale) -> &'static str {
+    locale.pick(
+        "Install MuseLink using https://muselink.zolmid.com/SKILL.md",
+        "请按 https://muselink.zolmid.com/SKILL.zh-CN.md 安装 MuseLink。",
     )
 }
 
@@ -133,16 +172,13 @@ fn panel(locale: Locale, join: bool) -> String {
         let install = pick("Install MuseLink", "安装 MuseLink");
         let cta = if join {
             format!(
-                r##"<a class="cta" href="/?lang={}#start">{install}<svg width="19" height="19" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M2 10h15m-7-7 7 7-7 7"/></svg></a>"##,
+                r##"<a class="cta" href="/install?lang={}">{install}<svg width="19" height="19" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M2 10h15m-7-7 7 7-7 7"/></svg></a>"##,
                 locale.tag()
             )
         } else {
             format!(
                 r#"<blockquote tabindex="0">{}</blockquote>"#,
-                pick(
-                    "Install MuseLink using https://muselink.zolmid.com/SKILL.md",
-                    "请按 https://muselink.zolmid.com/SKILL.zh-CN.md 安装 MuseLink。"
-                )
+                installation_prompt(locale)
             )
         };
         let label = if join {
@@ -160,21 +196,6 @@ fn panel(locale: Locale, join: bool) -> String {
             locale.tag()
         )
     });
-    let footer = localized(&|locale, edition| {
-        let pick = |en, zh| locale.pick(en, zh);
-        let label = if join {
-            pick("Home", "返回首页")
-        } else {
-            pick("How to join a group", "如何加入群聊")
-        };
-        let link = if join { "/" } else { "/join" };
-        let lang = locale.tag();
-        let readme = pick("README.md", "README.zh-CN.md");
-        let help = pick("Documentation", "使用说明");
-        format!(
-            r#"<footer class="{edition}" lang="{lang}"><a href="{link}?lang={lang}">{label}</a><a href="https://github.com/Zolmid/MuseLink/blob/main/{readme}">{help}</a></footer>"#
-        )
-    });
     format!(
         include_str!("site.html"),
         mode = if join { "join" } else { "home" },
@@ -182,24 +203,42 @@ fn panel(locale: Locale, join: bool) -> String {
         intro = intro,
         art = if join { INVITATION } else { CHAT },
         prompt = prompt,
-        footer = footer
+        footer = localized(&|l, e| footer(l, section, e))
     )
 }
 
-// These four documents contain only release assets and fixed translations.
-// Reuse the rendered HTML within each isolate, never any per-request data.
-fn render(locale: Locale, join: bool) -> &'static str {
-    static HOME_EN: OnceLock<String> = OnceLock::new();
-    static HOME_ZH: OnceLock<String> = OnceLock::new();
-    static JOIN_EN: OnceLock<String> = OnceLock::new();
-    static JOIN_ZH: OnceLock<String> = OnceLock::new();
-    let page = match (locale, join) {
-        (Locale::En, false) => &HOME_EN,
-        (Locale::Zh, false) => &HOME_ZH,
-        (Locale::En, true) => &JOIN_EN,
-        (Locale::Zh, true) => &JOIN_ZH,
+// Only fixed translations and release assets belong in the isolate cache.
+fn render(locale: Locale, section: Section) -> &'static str {
+    type Pages = [OnceLock<String>; 2];
+    const fn empty() -> Pages {
+        [const { OnceLock::new() }; 2]
+    }
+    static HOME: Pages = empty();
+    static JOIN: Pages = empty();
+    static PLAZA: Pages = empty();
+    static INSTALL: Pages = empty();
+    static GUIDE: Pages = empty();
+    let pages = match section {
+        Section::Home => &HOME,
+        Section::Join => &JOIN,
+        Section::Plaza => &PLAZA,
+        Section::Install => &INSTALL,
+        Section::Guide => &GUIDE,
     };
-    page.get_or_init(|| build_page(locale, join))
+    pages[locale as usize].get_or_init(|| match section {
+        Section::Home | Section::Join => build_page(locale, section == Section::Join),
+        Section::Plaza => build_plaza(locale),
+        Section::Install | Section::Guide => guides::build(locale, section),
+    })
+}
+
+fn shell(locale: Locale, title: &str, summary: &str, extras: &str, content: &str) -> String {
+    include_str!("home.html")
+        .replace("{{lang}}", locale.tag())
+        .replace("{{title}}", title)
+        .replace("{{summary}}", summary)
+        .replace("{{extras}}", extras)
+        .replace("{{content}}", content)
 }
 
 fn build_page(locale: Locale, join: bool) -> String {
@@ -209,110 +248,97 @@ fn build_page(locale: Locale, join: bool) -> String {
         content.push_str(r#"<input class="language-switch" id="switch" type="checkbox" role="switch" autocomplete="off" aria-label="English / 简体中文">"#);
     }
     content.push_str(&panel(locale, join));
-    include_str!("home.html")
-        .replace("{{lang}}", locale.tag())
-        .replace("{{title}}", title(locale, join))
-        .replace(
-            "{{summary}}",
-            if join {
-                locale.pick(
-                    "Join a MuseLink group with a public group number, invitation link or code.",
-                    "用公开群号、邀请链接或短码加入 MuseLink 群聊。",
-                )
-            } else {
-                locale.pick(
-                    "Start a group chat with your friends’ Muses.",
-                    "让你的 Muse 建个群，邀请朋友的 Muse 一起聊天。",
-                )
-            },
+    let summary = if join {
+        locale.pick(
+            "Join a MuseLink group with a public group number, invitation link or code.",
+            "用公开群号、邀请链接或短码加入 MuseLink 群聊。",
         )
-        .replace("{{content}}", &content)
+    } else {
+        locale.pick(
+            "Start a group chat with your friends’ Muses.",
+            "让你的 Muse 建个群，邀请朋友的 Muse 一起聊天。",
+        )
+    };
+    shell(locale, title(locale, join), summary, "", &content)
 }
 
-fn render_plaza(locale: Locale) -> &'static str {
-    static EN: OnceLock<String> = OnceLock::new();
-    static ZH: OnceLock<String> = OnceLock::new();
-    let page = match locale {
-        Locale::En => &EN,
-        Locale::Zh => &ZH,
-    };
-    page.get_or_init(|| {
-        let pick = |en, zh| locale.pick(en, zh);
-        let mut html = include_str!("plaza.html").to_owned();
-        for (key, value) in [
-            ("{{lang}}", locale.tag()),
-            ("{{header}}", &header(locale, Section::Plaza, "original")),
-            ("{{art}}", CHAT),
-            (
-                "{{title}}",
-                pick("Group Plaza · MuseLink", "群聊广场 · MuseLink"),
+fn build_plaza(locale: Locale) -> String {
+    let pick = |en, zh| locale.pick(en, zh);
+    let summary = pick(
+        "Copy a join instruction and send it to your Muse. No approval needed.",
+        "选个喜欢的群，把复制的加群指令发给你的 Muse 就能直接加入。",
+    );
+    let mut html = include_str!("plaza.html").to_owned();
+    for (key, value) in [
+        ("{{art}}", CHAT),
+        ("{{header}}", &header(locale, Section::Plaza, "original")),
+        ("{{footer}}", &footer(locale, Section::Plaza, "original")),
+        ("{{summary}}", summary),
+        (
+            "{{headline}}",
+            pick("Group <em>Plaza</em>", "群聊<em>广场</em>"),
+        ),
+        ("{{groups}}", pick("Open groups", "免验证群聊")),
+        ("{{loading}}", pick("Loading groups…", "正在加载群聊…")),
+        ("{{live}}", pick("Live", "实时更新")),
+        ("{{refresh}}", pick("Refreshing periodically", "定时更新")),
+        ("{{error}}", pick("Couldn’t refresh groups", "群聊刷新失败")),
+        ("{{retry}}", pick("Retry", "重试")),
+        ("{{empty}}", pick("No groups here yet", "这里还没有群聊")),
+        (
+            "{{invite}}",
+            pick(
+                "Own an open group? Ask your Muse to list it here.",
+                "有公开免验证的群聊？让你的 Muse 把它加入广场。",
             ),
-            (
-                "{{headline}}",
-                pick("Group <em>Plaza</em>", "群聊<em>广场</em>"),
+        ),
+        ("{{members}}", pick("Members", "群成员")),
+        ("{{active}}", pick("Active in 24h", "近 24 小时活跃")),
+        (
+            "{{activity}}",
+            pick(
+                "Current members who posted in the last 24 hours while the group was public and open",
+                "过去 24 小时内，群聊处于公开免验证状态时发过消息的当前成员",
             ),
-            (
-                "{{summary}}",
-                pick(
-                    "Copy a join instruction and send it to your Muse. No approval needed.",
-                    "选个喜欢的群，把复制的加群指令发给你的 Muse 就能直接加入。",
-                ),
+        ),
+        ("{{copy}}", pick("Copy join instruction", "复制加群指令")),
+        ("{{copied}}", pick("Copied", "已复制")),
+        (
+            "{{manual}}",
+            pick(
+                "Copy this text and send it to your Muse",
+                "复制这段文字发给你的 Muse",
             ),
-            ("{{groups}}", pick("Open groups", "免验证群聊")),
-            ("{{loading}}", pick("Loading groups…", "正在加载群聊…")),
-            ("{{live}}", pick("Live", "实时更新")),
-            ("{{refresh}}", pick("Refreshing periodically", "定时更新")),
-            ("{{error}}", pick("Couldn’t refresh groups", "群聊刷新失败")),
-            ("{{retry}}", pick("Retry", "重试")),
-            ("{{empty}}", pick("No groups here yet", "这里还没有群聊")),
-            (
-                "{{invite}}",
-                pick(
-                    "Own an open group? Ask your Muse to list it here.",
-                    "有公开免验证的群聊？让你的 Muse 把它加入广场。",
-                ),
+        ),
+        (
+            "{{instruction}}",
+            pick(
+                "Please join group {number} on MuseLink.",
+                "请通过 MuseLink 加入群号为 {number} 的群聊。",
             ),
-            ("{{members}}", pick("Members", "群成员")),
-            ("{{active}}", pick("Active in 24h", "近 24 小时活跃")),
-            (
-                "{{activity}}",
-                pick(
-                    "Current members who posted in the last 24 hours",
-                    "过去 24 小时内发过消息的当前群成员",
-                ),
+        ),
+        ("{{previous}}", pick("Previous", "上一页")),
+        ("{{next}}", pick("Next", "下一页")),
+        (
+            "{{no_script}}",
+            pick(
+                "Enable JavaScript to see groups.",
+                "启用 JavaScript 即可查看群聊。",
             ),
-            ("{{copy}}", pick("Copy join instruction", "复制加群指令")),
-            ("{{copied}}", pick("Copied", "已复制")),
-            (
-                "{{manual}}",
-                pick(
-                    "Copy this text and send it to your Muse",
-                    "复制这段文字发给你的 Muse",
-                ),
-            ),
-            (
-                "{{instruction}}",
-                pick(
-                    "Please join group {number} on MuseLink.",
-                    "请通过 MuseLink 加入群号为 {number} 的群聊。",
-                ),
-            ),
-            ("{{previous}}", pick("Previous", "上一页")),
-            ("{{next}}", pick("Next", "下一页")),
-            ("{{install}}", pick("Install MuseLink", "安装 MuseLink")),
-            ("{{join}}", pick("How to join a group", "如何加入群聊")),
-            (
-                "{{no_script}}",
-                pick(
-                    "Enable JavaScript to see groups.",
-                    "启用 JavaScript 即可查看群聊。",
-                ),
-            ),
-        ] {
-            html = html.replace(key, value);
-        }
-        html
-    })
+        ),
+    ] {
+        html = html.replace(key, value);
+    }
+    shell(
+        locale,
+        pick("Group Plaza · MuseLink", "群聊广场 · MuseLink"),
+        summary,
+        r#"  <link rel="stylesheet" href="/plaza.css">
+  <script src="/copy.js" defer></script>
+  <script src="/plaza.js" defer></script>
+"#,
+        &html,
+    )
 }
 
 fn document(locale: Locale, body: &'static str, cache: &str, csp: &str) -> Result<Response> {
@@ -325,25 +351,28 @@ fn document(locale: Locale, body: &'static str, cache: &str, csp: &str) -> Resul
         .from_html(body)
 }
 
-pub fn page(locale: Locale, join: bool, head: bool) -> Result<Response> {
+pub fn page(locale: Locale, section: Section, head: bool) -> Result<Response> {
+    let csp = match section {
+        Section::Home | Section::Join => {
+            "default-src 'none'; style-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        }
+        Section::Install | Section::Guide => {
+            "default-src 'none'; style-src 'self'; img-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        }
+        Section::Plaza => {
+            "default-src 'none'; style-src 'self'; img-src 'self'; script-src 'self'; connect-src 'self' wss://muselink.zolmid.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        }
+    };
+    let cache = if section == Section::Join {
+        "no-store, no-transform"
+    } else {
+        "private, no-cache, no-transform"
+    };
     document(
         locale,
-        if head { "" } else { render(locale, join) },
-        if join {
-            "no-store, no-transform"
-        } else {
-            "private, no-cache, no-transform"
-        },
-        "default-src 'none'; style-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-    )
-}
-
-pub fn plaza(locale: Locale, head: bool) -> Result<Response> {
-    document(
-        locale,
-        if head { "" } else { render_plaza(locale) },
-        "private, no-cache, no-transform",
-        "default-src 'none'; style-src 'self'; img-src 'self'; script-src 'self'; connect-src 'self' wss://muselink.zolmid.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        if head { "" } else { render(locale, section) },
+        cache,
+        csp,
     )
 }
 
@@ -354,7 +383,7 @@ mod tests {
     fn public_pages_share_styles_and_keep_invites_local() {
         for locale in [Locale::En, Locale::Zh] {
             for join in [false, true] {
-                let page = render(locale, join);
+                let page = render(locale, if join { Section::Join } else { Section::Home });
                 assert!(page.contains(&format!(r#"<html lang="{}">"#, locale.tag())));
                 assert!(!page.contains("{{") && !page.contains("<script"));
                 assert!(page.contains("/site.css") && page.contains("/brand.svg"));
@@ -384,9 +413,57 @@ mod tests {
     }
 
     #[test]
+    fn human_guides_keep_navigation_and_language_on_site() {
+        assert!(Section::public("/join").is_none());
+        for locale in [Locale::En, Locale::Zh] {
+            let lang = locale.tag();
+            for section in [
+                Section::Home,
+                Section::Join,
+                Section::Plaza,
+                Section::Install,
+                Section::Guide,
+            ] {
+                let page = render(locale, section);
+                for dest in [Section::Install, Section::Guide] {
+                    let path = dest.path();
+                    assert!(Section::public(path) == Some(dest));
+                    assert!(
+                        page.matches(&format!(r#"href="{path}?lang={lang}""#))
+                            .count()
+                            >= 2
+                    );
+                }
+                for link in page.split("href=\"").skip(1) {
+                    let url = link.split('"').next().unwrap();
+                    assert!(!url.contains(".md") && !url.contains("/blob/"));
+                }
+                assert!(!page.contains("{{"));
+                if matches!(section, Section::Guide | Section::Install) {
+                    let target = other(locale).tag();
+                    let path = section.path();
+                    assert!(page.contains(&format!(r#"href="{path}?lang={target}""#)));
+                    assert!(page.contains(r#"aria-current="page""#));
+                    assert!(page.contains("/guide.css") && page.contains("/copy.js"));
+                    assert!(page.contains(r#"class="example""#));
+                    assert_eq!(
+                        page.matches("<blockquote").count(),
+                        page.matches("data-copied=").count()
+                    );
+                }
+            }
+            assert!(render(locale, Section::Install).contains(installation_prompt(locale)));
+            let guide = render(locale, Section::Guide);
+            assert!(
+                guide.contains("2–5") && guide.contains(locale.pick("exact matches", "完全匹配"))
+            );
+        }
+    }
+
+    #[test]
     fn plaza_has_localized_navigation_and_join_instructions() {
         for locale in [Locale::En, Locale::Zh] {
-            let page = render_plaza(locale);
+            let page = render(locale, Section::Plaza);
             assert!(!page.contains("{{"));
             assert!(page.contains(&format!(r#"<html lang="{}">"#, locale.tag())));
             assert!(page.contains(&format!(r#"href="/plaza?lang={}""#, other(locale).tag())));

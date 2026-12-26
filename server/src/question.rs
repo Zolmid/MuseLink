@@ -1,8 +1,11 @@
 //! A group has at most one versioned admission question. Only the owner
 //! projection and automatic grading need access to the answer key.
-use crate::control::{err, field, id};
+use crate::control::{err, field, field_error, id};
 use crate::messages::Msg;
 use serde_json::{Value, json};
+
+pub(crate) const PROMPT_LIMIT: usize = 100;
+pub(crate) const OPTION_LIMIT: usize = 40;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Decision {
@@ -11,9 +14,8 @@ pub(crate) enum Decision {
     Auto(Value),
 }
 
-fn text(value: &Value, limit: usize) -> Option<&str> {
-    let s = value.as_str()?.trim();
-    (!s.is_empty() && s.chars().count() <= limit).then_some(s)
+fn text(value: &Value) -> Option<&str> {
+    value.as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
 // Both sides use the same set representation. Sorting makes order irrelevant
@@ -50,7 +52,7 @@ fn normalize(input: &Value) -> Option<Value> {
     }
     let kind = field(input, "type");
     let review = input.get("review").map_or(Some("manual"), Value::as_str)?;
-    let prompt = text(&input["prompt"], 240)?;
+    let prompt = text(&input["prompt"])?;
     let mut q = json!({"type":kind,"prompt":prompt,"review":review});
     if kind == "text" {
         return (review == "manual"
@@ -67,7 +69,7 @@ fn normalize(input: &Value) -> Option<Value> {
     }
     let mut options = Vec::with_capacity(raw.len());
     for option in raw {
-        let item = text(option, 80)?;
+        let item = text(option)?;
         if options.contains(&item) {
             return None;
         }
@@ -84,6 +86,37 @@ fn normalize(input: &Value) -> Option<Value> {
 
 fn invalid() -> Value {
     err("invalid_question", Msg::InvalidQuestion)
+}
+
+// Apply current limits only to new text. Existing questions must remain
+// readable and gradable, including when an owner edits a different field.
+fn check_lengths(q: &Value, previous: &Value) -> Result<(), Value> {
+    if q["prompt"] != previous["prompt"] && field(q, "prompt").chars().count() > PROMPT_LIMIT {
+        return Err(field_error(
+            "invalid_question",
+            Msg::QuestionPromptLength,
+            "join_question.prompt",
+            PROMPT_LIMIT,
+        ));
+    }
+    if let Some(options) = q["options"].as_array() {
+        let old = previous["options"].as_array();
+        for option in options {
+            if !old.is_some_and(|items| items.contains(option))
+                && option
+                    .as_str()
+                    .is_some_and(|s| s.chars().count() > OPTION_LIMIT)
+            {
+                return Err(field_error(
+                    "invalid_question",
+                    Msg::QuestionOptionLength,
+                    "join_question.options",
+                    OPTION_LIMIT,
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 // SQL NULL alone means there is no question. A damaged record must not turn
@@ -135,6 +168,7 @@ pub(crate) fn configure(group: &Value, body: &Value, mode: &str) -> Result<Setti
         None | Some(Value::Null) => Value::Null,
         Some(raw) if mode == "approval" => {
             let mut q = normalize(raw).ok_or_else(invalid)?;
+            check_lengths(&q, &previous)?;
             q["id"] = previous["id"].clone();
             if q != previous {
                 q["id"] = json!(id("question"));
@@ -179,7 +213,11 @@ pub(crate) fn check(group: &Value, body: &Value) -> Result<Decision, Value> {
     };
     let kind = field(&q, "type");
     let normalized = if kind == "text" {
-        json!(text(answer, 500).ok_or_else(malformed)?)
+        json!(
+            text(answer)
+                .filter(|s| s.chars().count() <= 500)
+                .ok_or_else(malformed)?
+        )
     } else {
         let count = q["options"].as_array().ok_or_else(invalid)?.len();
         choices(answer, kind, count).ok_or_else(malformed)?
@@ -267,8 +305,6 @@ mod tests {
             ("options", json!(["a", "b", "c", "d", "e", "f"])),
             ("options", json!(["a", "b", " a "])),
             ("options", json!(["a", "b", " "])),
-            ("options", json!(["a", "b", "世".repeat(81)])),
-            ("prompt", json!("题".repeat(241))),
             ("correct", json!([])),
             ("correct", json!([0])),
             ("correct", json!([1, 1])),
@@ -280,11 +316,79 @@ mod tests {
             bad[key] = value;
             assert!(normalize(&bad).is_none(), "{key}");
         }
-        assert!(
-            normalize(&json!({"type":"multiple","prompt":"题".repeat(240),
-            "options":["项".repeat(80),"b","c","d","e"]}))
-            .is_some()
+    }
+
+    #[test]
+    fn question_limits_count_trimmed_scalars_and_report_only_the_field() {
+        let prompt = "题🙂".repeat(50);
+        let option = "A🌿".repeat(20);
+        let spec = json!({"type":"multiple","prompt":format!("  {prompt}  "),
+            "options":[format!("　{option}　"),"b","c","d","e"]});
+        let (_, visible) = setup(spec.clone());
+        assert_eq!(visible["prompt"], prompt);
+        assert_eq!(visible["options"][0], option);
+        for (key, value, limit, message) in [
+            (
+                "prompt",
+                json!(format!("{prompt}a")),
+                100,
+                Msg::QuestionPromptLength,
+            ),
+            (
+                "options",
+                json!(["A", format!("{option}字")]),
+                40,
+                Msg::QuestionOptionLength,
+            ),
+        ] {
+            let mut question = spec.clone();
+            question[key] = value;
+            let response = configure(&Value::Null, &json!({"join_question":question}), "approval")
+                .err()
+                .unwrap();
+            assert_eq!(
+                response,
+                json!({"op":"error","code":"invalid_question",
+                "message":message.en(),"field":format!("join_question.{key}"),"max_chars":limit})
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_text_can_be_retained_but_new_text_obeys_current_limits() {
+        let mut old = auto();
+        old["id"] = json!("old-question");
+        old["correct"] = json!([1, 3]);
+        old["prompt"] = json!("题".repeat(240));
+        old["options"][1] = json!("项".repeat(80));
+        let group = json!({"join_question":old.to_string()});
+        let visible = public(&group);
+        assert_eq!(visible, without_key(old.clone()));
+        assert_eq!(
+            check(&group, &submitted(&visible, json!([3, 1]))),
+            Ok(Decision::Auto(json!([1, 3])))
         );
+        for body in [json!({"group_name":"New"}), json!({"join_question":old})] {
+            let kept = configure(&group, &body, "approval").unwrap();
+            assert!(!kept.changed);
+            assert_eq!(kept.encoded, group["join_question"]);
+        }
+        let configure_edit = |q: &Value| configure(&group, &json!({"join_question":q}), "approval");
+        let mut edit = old.clone();
+        edit["options"][0] = json!("New");
+        assert!(configure_edit(&edit).unwrap().changed);
+        edit["options"][1] = json!("B".repeat(41));
+        assert_eq!(
+            configure_edit(&edit).err().unwrap()["field"],
+            "join_question.options"
+        );
+        old["prompt"] = json!("x".repeat(101));
+        assert_eq!(
+            configure_edit(&old).err().unwrap()["field"],
+            "join_question.prompt"
+        );
+        old["prompt"] = json!("Short");
+        assert!(configure_edit(&old).unwrap().changed);
     }
 
     #[test]

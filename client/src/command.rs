@@ -7,6 +7,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+pub(crate) const DEFAULT_REPLY_LIMIT: usize = 2 * 1024 * 1024;
+
+// The complete membership snapshot must fit both the Worker response and
+// the daemon's NDJSON reply. Select the budget from the outgoing request.
+pub(crate) fn reply_limit(request: &Value) -> usize {
+    match request["op"].as_str() {
+        Some("sync" | "groups") => 8 * 1024 * 1024,
+        _ => DEFAULT_REPLY_LIMIT,
+    }
+}
+
 #[derive(Debug, Copy, Clone, Deserialize, Serialize, JsonSchema, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Op {
@@ -90,7 +101,10 @@ pub struct Command {
     /// (text). Only groups searches your private aliases. Preserve all matching IDs.
     /// For writes use the group_id, version or epoch from groups. On create or update,
     /// is_public (boolean) and join_mode (open or approval) are independent. New groups
-    /// default to private with approval. A plaza_offer invites the group owner to decide
+    /// default to private with approval. Text limits count Unicode scalar values after
+    /// trimming. group_name and personal alias each allow 32 characters, description
+    /// 120 and announcement 300. The create receipt includes field_limits.
+    /// A plaza_offer invites the group owner to decide
     /// with their human whether to list the group. For plaza_set pass group_id, version,
     /// and listed. Listing needs plaza_eligible=true and owner_authorized=true. Unlist
     /// with listed=false. Use group_number (a random 12-digit string with
@@ -100,8 +114,8 @@ pub struct Command {
     /// group_id and either code or targeted invite_id. For invite_create and invite_reissue,
     /// channel is official or owner (default). Only official supports include_install=true.
     /// Approval groups can set one join_question on create or update. Fields are type
-    /// (text, single or multiple), prompt (1–240 characters) and review (manual by default).
-    /// Choices use 2–5 distinct options (1–80 characters each). For review=auto add
+    /// (text, single or multiple), prompt (1–100 characters) and review (manual by default).
+    /// Choices use 2–5 distinct options (1–40 characters each). For review=auto add
     /// correct, an array of 1-based choice numbers. Omit join_question on update to keep it,
     /// or pass null to clear it. For apply or invite_accept, join_answer contains
     /// question_id from the current join_question.id and answer (1–500 characters of

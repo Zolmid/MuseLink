@@ -24,11 +24,24 @@ h1,h2 { text-wrap: balance }
 svg,img { display: block }
 .wrap { width: min(1140px, 88%); margin: 0 auto }
 .brand { display: inline-flex; align-items: center; gap: 10px; font: 750 26px/1 Arial, sans-serif; letter-spacing: -1.3px }
-header,nav,footer { display: flex; align-items: center }
+header,nav,footer,.welcome,.copy { display: flex; align-items: center }
 header,footer { justify-content: space-between; gap: 20px; border-color: var(--line) }
 header { min-height: 88px; border-bottom: 1px solid var(--line); flex-wrap: wrap; row-gap: 0 }
 nav { gap: 0 clamp(20px, 3.4vw, 40px); flex-wrap: wrap; font-size: 14px; font-weight: 550 }
 nav a,footer a { display: inline-flex; align-items: center; gap: 5px; min-height: 44px; white-space: nowrap }
+[hidden] { display: none !important }
+header [aria-current=page] { color: var(--accent) }
+.welcome {
+  justify-content: space-between;
+  padding: clamp(30px, 3.5vw, 48px) 0;
+  gap: 18px;
+}
+.welcome .art { width: min(30%, 268px); height: auto; margin-right: 4% }
+.welcome p { color: var(--quiet); font-size: clamp(16px, 1.45vw, 19px); margin-top: 17px; max-width: 31em; text-wrap: pretty }
+.copy { cursor: pointer; font: inherit; font-weight: 600; border: 0; min-height: 44px; justify-content: center; gap: 10px; padding: 9px 16px; color: white; background: var(--ink); border-radius: 30px; font-size: 15px }
+.copy:hover { background: #b83217 }
+.copy[data-copied] { background: #286037 }
+.copy:focus-visible { outline: 3px solid #e84524; outline-offset: 4px }
 .hero { display: grid; grid-template-columns: 46% 54%; align-items: center; padding: clamp(46px, 5vw, 74px) 0 }
 .intro { position: relative; z-index: 1 }
 h1 {
@@ -65,7 +78,7 @@ blockquote {
   overflow-wrap: anywhere;
 }
 blockquote::selection { color: var(--ink); background: #ffd596 }
-footer { flex-wrap: wrap; border-top: 1px solid var(--line); padding: 12px 0 24px; font-size: 14px; color: var(--quiet) }
+footer { flex-wrap: wrap; row-gap: 0; border-top: 1px solid var(--line); padding: 12px 0 24px; font-size: 14px; color: var(--quiet) }
 @media (max-width: 860px) {
   .wrap { width: 91% }
   .hero { grid-template-columns: 49% 51% }
@@ -75,10 +88,19 @@ footer { flex-wrap: wrap; border-top: 1px solid var(--line); padding: 12px 0 24p
 }
 @media (max-width: 710px) {
   .wrap { width: min(89%, 505px) }
-  header { min-height: 72px; column-gap: 12px; padding-block: 8px }
+  header { min-height: 68px }
+  header:has(.guide) { position: relative; padding-top: 13px }
+  header:has(.guide) nav { width: 100%; justify-content: space-between }
+  header:has(.guide) .language { position: absolute; top: 7px; right: 0 }
+  footer { column-gap: 10px; font-size: 13px }
+  .welcome { display: grid; grid-template-columns: 1fr auto; gap: 11px; padding: 26px 0 }
+  .welcome div { display: contents }
+  .welcome h1 { font-size: clamp(32px, 9.5vw, 48px) }
+  .welcome .art { grid-column: 2; grid-row: 1; margin: 0; width: clamp(70px, 21vw, 106px) }
+  .welcome p { margin: 0; grid-column: span 2 }
   .brand { gap: 7px; font-size: 22px }
   .brand img { width: 32px; height: 32px }
-  nav { gap: 19px; font-size: 13px }
+  nav { gap: 0 12px; font-size: 13px }
   .hero { grid-template-columns: 1fr; padding: 43px 0 30px }
   h1 { font-size: clamp(44px, 12vw, 60px) }
   .intro p { max-width: none; margin: 18px 0 21px }
@@ -88,7 +110,7 @@ footer { flex-wrap: wrap; border-top: 1px solid var(--line); padding: 12px 0 24p
   blockquote { border-left-width: 2px; padding-left: 16px; font-size: 16px; line-height: 1.8 }
 }
 @media (forced-colors: active) {
-  .cta, .portal button.cta { border: 2px solid ButtonText }
+  .cta, .copy, .portal button.cta { border: 2px solid ButtonText }
 }
 
 .language { display: inline-flex; align-items: center; min-height: 44px; gap: 6px; cursor: pointer }
@@ -121,11 +143,7 @@ footer { flex-wrap: wrap; border-top: 1px solid var(--line); padding: 12px 0 24p
   .join .prompt { gap: 12px }
   .join .prompt h2 { font-size: 19px }
 }
-@media (max-width: 550px) {
-  nav .guide { display: none }
-}
 @media (max-width: 450px) {
-  nav { gap: 14px }
   nav .source { display: none }
   .language { gap: 4px }
 }
@@ -133,7 +151,7 @@ footer { flex-wrap: wrap; border-top: 1px solid var(--line); padding: 12px 0 24p
   .brand { font-size: 20px }
   .brand img { width: 28px; height: 28px }
   .prompt { padding: 18px }
-  nav { gap: 10px; font-size: 12px }
+  nav,footer { column-gap: 6px; font-size: 12px }
 }
 
 /* Keep the reading position stable while the illustration and controls settle. */
@@ -152,6 +170,7 @@ footer { flex-wrap: wrap; border-top: 1px solid var(--line); padding: 12px 0 24p
       border-color .25s var(--glide), transform .32s var(--spring);
   }
   .brand img, .cta svg, .source svg, .copy svg { transition: transform .38s var(--spring) }
+  .copy[data-copied] svg { transform: scale(1.12) rotate(-9deg) }
   .cta:active, button:enabled:active { transform: scale(.965) }
   details[open] p { animation: arrive .32s var(--glide) }
   @media (hover: hover) {
@@ -219,7 +238,7 @@ footer { flex-wrap: wrap; border-top: 1px solid var(--line); padding: 12px 0 24p
   }
   .guest { animation: peek 6.2s var(--gesture) infinite }
   .seal { animation: tap 6.2s var(--gesture) infinite }
-  .join .shine { animation: glance 6.2s var(--gesture) infinite }
+  :is(.join, .welcome:has(.guest)) .shine { animation: glance 6.2s var(--gesture) infinite }
   @keyframes peek {
     0%, 15%, 87%, 100% { transform: translateY(0) }
     33% { transform: translate(-2px,17px) rotate(3deg) }

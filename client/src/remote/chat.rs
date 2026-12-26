@@ -161,7 +161,7 @@ impl Chat {
         }
         // A previous Worker may respond with 404 during rollback. Keep the
         // queue intact and let the ordinary WSS reconnect finish the work.
-        let reply = Server::decode(response).await?;
+        let reply = Server::decode(response, DEFAULT_REPLY_LIMIT).await?;
         if reply["op"] == "error" {
             match reply["code"].as_str() {
                 Some("revoked") => {

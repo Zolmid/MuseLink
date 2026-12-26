@@ -81,11 +81,10 @@ async fn fetch(req: Request, env: Env, _: Context) -> Result<Response> {
 
 async fn route(req: Request, env: Env, locale: locale::Locale) -> Result<Response> {
     let path = req.path();
-    if path == "/" && matches!(req.method(), Method::Get | Method::Head) {
-        return site::page(locale, false, req.method() == Method::Head);
-    }
-    if path == "/plaza" && matches!(req.method(), Method::Get | Method::Head) {
-        return site::plaza(locale, req.method() == Method::Head);
+    if matches!(req.method(), Method::Get | Method::Head)
+        && let Some(section) = site::Section::public(&path)
+    {
+        return site::page(locale, section, req.method() == Method::Head);
     }
     if path == "/health" && req.method() == Method::Get {
         return Response::builder()
@@ -131,7 +130,7 @@ async fn route(req: Request, env: Env, locale: locale::Locale) -> Result<Respons
         return control::command(req, &env, locale).await;
     }
     if path == "/join" && matches!(req.method(), Method::Get | Method::Head) {
-        return site::page(locale, true, req.method() == Method::Head);
+        return site::page(locale, site::Section::Join, req.method() == Method::Head);
     }
     let parts: Vec<_> = path.split('/').collect();
     let ["", "groups", group, endpoint @ ("subscribe" | "members")] = parts.as_slice() else {

@@ -1,7 +1,7 @@
 mod chat;
 
 use crate::{
-    command::Op,
+    command::{DEFAULT_REPLY_LIMIT, Op, reply_limit},
     inbox::{Inbox, Snapshot},
 };
 use crate::{http, messages::Msg};
@@ -241,7 +241,7 @@ impl Remote {
             }
             bail!(Msg::AuthRejected.text());
         }
-        let reply = Server::decode(response).await?;
+        let reply = Server::decode(response, reply_limit(request)).await?;
         if reply["op"] == "error" && reply["code"] == "revoked" {
             self.suspend().await;
         }
@@ -310,13 +310,15 @@ impl Remote {
     async fn sync_page(&self, recovery: &mut RecoveryHeads, for_client: bool) -> Result<Value> {
         let revision = self.routes.read().await.revision;
         let after = self.db.personal_cursor().await?;
-        let mut result = self
-            .send(&json!({
-                "op":"sync",
-                "after":after.unwrap_or(0),
-                "client_version":env!("CARGO_PKG_VERSION")
-            }))
-            .await?;
+        let mut request = json!({
+            "op":"sync",
+            "after":after.unwrap_or(0),
+            "client_version":env!("CARGO_PKG_VERSION")
+        });
+        if !for_client {
+            request["compact"] = json!(true);
+        }
+        let mut result = self.send(&request).await?;
         ensure!(result["op"] == "sync", "directory unavailable");
         // Watch hints, reconnects and post-write refreshes only update the
         // local directory. They do not need a copy of the response or counts.
@@ -498,7 +500,7 @@ impl Remote {
             self.suspend().await;
             let _ = self.sync().await;
         }
-        let body = Server::json(response).await?;
+        let body = Server::json(response, DEFAULT_REPLY_LIMIT).await?;
         ensure!(body["members"].is_array(), "missing members");
         Ok(json!({"op":"members","members":body["members"]}))
     }
@@ -567,7 +569,7 @@ impl Server {
             .await?)
     }
 
-    async fn decode(response: reqwest::Response) -> Result<Value> {
+    async fn decode(response: reqwest::Response, limit: usize) -> Result<Value> {
         if response.status().as_u16() == 429 {
             let mut reply = error("rate_limited", Msg::CommandRate.text());
             if let Some(seconds) = http::retry_after(response.headers()) {
@@ -575,18 +577,13 @@ impl Server {
             }
             return Ok(reply);
         }
-        let reply = Self::json(response).await?;
+        let reply = Self::json(response, limit).await?;
         ensure!(reply["op"].is_string(), Msg::CommandResponse.text());
         Ok(reply)
     }
 
-    async fn json(response: reqwest::Response) -> Result<Value> {
-        let bytes = http::read_body(
-            response.error_for_status()?,
-            2 * 1024 * 1024,
-            Msg::ResponseSize,
-        )
-        .await?;
+    async fn json(response: reqwest::Response, limit: usize) -> Result<Value> {
+        let bytes = http::read_body(response.error_for_status()?, limit, Msg::ResponseSize).await?;
         Ok(serde_json::from_slice(&bytes)?)
     }
 
@@ -943,6 +940,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn directory_http_budget_accepts_large_snapshots_but_never_a_prefix() -> Result<()> {
+        use tokio_tungstenite::tungstenite::http::Response;
+        const MIB: usize = 1024 * 1024;
+        for (request, bytes, accepted) in [
+            (json!({"op":"sync"}), 2 * MIB + 1, true),
+            (json!({"op":"sync","compact":true}), 8 * MIB, true),
+            (json!({"op":"sync"}), 8 * MIB + 1, false),
+            (json!({"op":"history"}), 2 * MIB + 1, false),
+        ] {
+            // A truncated response would still parse as a valid empty directory.
+            let mut body =
+                br#"{"op":"sync","muse_id":"m","groups":[],"events":[],"more":false}"#.to_vec();
+            body.resize(bytes, b' ');
+            let response = Response::new(body).into();
+            let result = Server::decode(response, reply_limit(&request)).await;
+            assert_eq!(result.is_ok(), accepted);
+            if accepted {
+                let snapshot: Snapshot = serde_json::from_value(result?)?;
+                assert!(snapshot.groups.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn cold_start_resumes_head_reads_only_for_unchanged_memberships() -> Result<()> {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -978,13 +1000,13 @@ mod tests {
         let final_page = snapshot(json!([group("a", "e2"), group("b", "e1")]));
         let upstream = async {
             for (id, reply) in [
-                ("", first.clone()),
+                ("compact", first.clone()),
                 ("a", head("a", "e1", 10)),
                 ("b", Value::Null),
-                ("", first),
+                ("compact", first),
                 ("b", head("b", "e1", 20)),
                 ("c", Value::Null),
-                ("", final_page),
+                ("full", final_page),
                 ("a", head("a", "e2", 30)),
             ] {
                 let mut io = BufReader::new(listener.accept().await?.0);
@@ -1015,11 +1037,13 @@ mod tests {
                 let mut bytes = vec![0; length.context("missing body length")?];
                 io.read_exact(&mut bytes).await?;
                 let request: Value = serde_json::from_slice(&bytes)?;
-                if id.is_empty() {
-                    assert_eq!(
-                        request,
-                        json!({"op":"sync","after":0,"client_version":env!("CARGO_PKG_VERSION")})
-                    );
+                if matches!(id, "compact" | "full") {
+                    let mut expected =
+                        json!({"op":"sync","after":0,"client_version":env!("CARGO_PKG_VERSION")});
+                    if id == "compact" {
+                        expected["compact"] = json!(true);
+                    }
+                    assert_eq!(request, expected);
                     let origin = remote.server.http_base.origin().ascii_serialization();
                     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
                     let verified = muselink_auth::verify_post(

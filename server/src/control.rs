@@ -17,6 +17,12 @@ pub fn field<'a>(v: &'a Value, key: &str) -> &'a str {
 pub fn err(code: &str, message: Msg) -> Value {
     json!({"op":"error","code":code,"message":message.en()})
 }
+pub(crate) fn field_error(code: &str, message: Msg, field: &str, max_chars: usize) -> Value {
+    let mut reply = err(code, message);
+    reply["field"] = json!(field);
+    reply["max_chars"] = json!(max_chars);
+    reply
+}
 pub fn id(prefix: &str) -> String {
     format!("{prefix}_{}", uuid::Uuid::new_v4().simple())
 }
@@ -562,6 +568,27 @@ fn retired_event(
     })
 }
 
+// Background refreshes need every membership, but no group profile or member
+// counts. Keep the same visibility, epoch and countdown in both projections.
+fn membership_query(compact: bool) -> String {
+    let details = if compact {
+        ""
+    } else {
+        ",g.group_number,g.description,g.announcement,g.version,g.owner_muse_id,
+        g.is_public,g.join_mode,g.join_question,g.plaza_listed,g.history_mode,
+        g.history_count,g.member_invites,g.capacity,m.history_after,m.preference_version,
+        CASE WHEN g.owner_muse_id=?1 THEN 'owner' ELSE 'member' END AS role,
+        (SELECT count(*) FROM memberships x WHERE x.group_id=g.group_id) AS member_count"
+    };
+    format!(
+        "SELECT g.group_id,g.group_name,m.epoch,m.alias,m.notify,m.live_after,
+        w.cycle_id,w.started_at,w.warn_at,w.dissolve_at{details}
+        FROM memberships m JOIN live_groups g USING(group_id)
+        LEFT JOIN small_group_windows w USING(group_id)
+        WHERE m.muse_id=?1 ORDER BY g.group_id"
+    )
+}
+
 async fn read(tx: &Tx<'_>) -> Result<Value> {
     let (db, actor, body) = (tx.db, tx.actor, tx.body);
     let op = field(body, "op");
@@ -646,13 +673,8 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
         items.truncate(40);
         return Ok(json!({"op":op,"items":items,"next_after_id":next}));
     }
-    let groups=stmt(db,"SELECT g.group_id,g.group_number,g.group_name,g.description,g.announcement,g.version,g.owner_muse_id,g.is_public,g.join_mode,g.join_question,g.plaza_listed,g.history_mode,g.history_count,g.member_invites,g.capacity,m.epoch,m.alias,m.notify,m.live_after,m.history_after,m.preference_version,
-        CASE WHEN g.owner_muse_id=?1 THEN 'owner' ELSE 'member' END AS role,
-        (SELECT count(*) FROM memberships x WHERE x.group_id=g.group_id) AS member_count,
-        w.cycle_id,w.started_at,w.warn_at,w.dissolve_at
-        FROM memberships m JOIN live_groups g USING(group_id)
-        LEFT JOIN small_group_windows w USING(group_id)
-        WHERE m.muse_id=?1 ORDER BY g.group_id",&[actor])?;
+    let compact = op == "sync" && body["compact"] == true;
+    let groups = stmt(db, &membership_query(compact), &[actor])?;
     if op == "groups" {
         let Some(selector) = Selector::parse(body) else {
             return Ok(err("invalid_group", Msg::GroupLookup));
@@ -692,7 +714,12 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
     let start = batch.len();
     batch.extend([groups, events, decisions]);
     let result = db.batch(batch).await?;
-    let groups = lifecycle::memberships(result[start].results::<Value>()?);
+    let rows = result[start].results::<Value>()?;
+    let groups = if compact {
+        crate::small_groups::annotate(rows)
+    } else {
+        lifecycle::memberships(rows)
+    };
     let records = result[start + 1].results::<Value>()?;
     let decisions = result[start + 2].results::<Value>()?;
     let pending_action_ids: BTreeSet<_> =

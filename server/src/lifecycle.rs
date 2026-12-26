@@ -10,9 +10,9 @@ fn stale() -> Value {
 fn denied() -> Value {
     err("forbidden", Msg::Denied)
 }
-fn valid(s: &str, max: usize) -> bool {
-    !s.trim().is_empty() && s.chars().count() <= max && !s.chars().any(char::is_control)
-}
+mod profile;
+use profile::{ALIAS, GroupProfile};
+
 fn flag(body: &Value, g: &Value, key: &str) -> Option<bool> {
     body.get(key)
         .map_or_else(|| Some(g[key] == 1), Value::as_bool)
@@ -123,10 +123,10 @@ fn number_candidates() -> Result<String> {
 
 // Choose the first free candidate in the same D1 write that creates the
 // group. If every candidate collides the CHECK constraint cancels the batch.
-const CREATE_GROUP:&str = "INSERT INTO chat_groups(group_id,group_name,creator_muse_id,owner_muse_id,is_public,join_mode,group_number,join_question)
+const CREATE_GROUP: &str = "INSERT INTO chat_groups(group_id,group_name,creator_muse_id,owner_muse_id,is_public,join_mode,group_number,join_question,description,announcement)
     VALUES(?1,?2,?3,?3,?4,?5,coalesce((SELECT c.value FROM json_each(?6) c
       WHERE NOT EXISTS (SELECT 1 FROM chat_groups g WHERE g.group_number=c.value)
-      ORDER BY c.key LIMIT 1),''),NULLIF(?7,'null'))";
+      ORDER BY c.key LIMIT 1),''),NULLIF(?7,'null'),?8,?9)";
 
 const UPDATE_GROUP: &str = "UPDATE chat_groups SET group_name=?,description=?,announcement=?,
     is_public=?,join_mode=?,member_invites=?,history_mode=?,history_count=?,join_question=NULLIF(?,'null'),
@@ -187,10 +187,14 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
     let (b, a, g) = (tx.body, tx.actor, tx.group);
     let op = field(b, "op");
     if op == "create" {
-        let name = field(b, "group_name").trim();
-        if !valid(name, 128) {
-            return Ok(err("invalid_name", Msg::GroupName));
-        }
+        let GroupProfile {
+            name,
+            description,
+            announcement,
+        } = match GroupProfile::read(b, &Value::Null) {
+            Ok(data) => data,
+            Err(error) => return Ok(error),
+        };
         let Some((public, join)) = policy(b, &Value::Null) else {
             return Ok(err("invalid_settings", Msg::Settings));
         };
@@ -210,12 +214,19 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
                 join,
                 &number_candidates()?,
                 &question.encoded,
+                description,
+                announcement,
             ],
         )?;
         let epoch = id("epoch");
         tx.sql(CREATE_OWNER, &[&group, a, &epoch])?;
         return Ok(settings_receipt(
-            json!({"op":op,"file_limits":file_limits,"group_id":group,"group_name":name,"owner_muse_id":a,"role":"owner","version":1,"epoch":epoch,"is_public":u8::from(public),"join_mode":join,"join_question":question.visible}),
+            json!({
+                "op":op, "file_limits":file_limits, "field_limits":profile::limits(),
+                "group_id":group,"group_name":name,"owner_muse_id":a,"role":"owner",
+                "version":1,"epoch":epoch,"is_public":u8::from(public),
+                "join_mode":join,"join_question":question.visible
+            }),
             &Value::Null,
         ));
     }
@@ -268,17 +279,16 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
             if b["preference_version"] != pv {
                 return Ok(stale());
             }
-            let Some(alias) = b.get("alias").unwrap_or(&info["alias"]).as_str() else {
-                return Ok(err("invalid_alias", Msg::Alias));
+            let alias = match ALIAS.read(b, &info) {
+                Ok(alias) => alias,
+                Err(error) => return Ok(error),
             };
             let notify = b
                 .get("notify")
                 .unwrap_or(&info["notify"])
                 .as_str()
                 .unwrap_or_default();
-            if (!alias.is_empty() && !valid(alias, 128))
-                || !matches!(notify, "all" | "mentions" | "mute")
-            {
+            if !matches!(notify, "all" | "mentions" | "mute") {
                 return Ok(err("invalid_preferences", Msg::Preferences));
             }
             tx.sql(PREFERENCES, &[alias, notify, g, a])?;
@@ -394,23 +404,21 @@ pub(crate) fn dissolve(tx: &mut Tx<'_>, group: &Value, automatic: bool) -> Resul
 
 fn update(tx: &mut Tx<'_>, info: &Value, version: i64) -> Result<Value> {
     let (b, g) = (tx.body, tx.group);
-    let get = |k: &str| b.get(k).unwrap_or(&info[k]).as_str();
-    let (
-        Some(name),
-        Some(description),
-        Some(announcement),
-        Some((public, join)),
-        Some(history),
-        Some(member_invites),
-    ) = (
-        get("group_name"),
-        get("description"),
-        get("announcement"),
+    let GroupProfile {
+        name,
+        description,
+        announcement,
+    } = match GroupProfile::read(b, info) {
+        Ok(data) => data,
+        Err(error) => return Ok(error),
+    };
+    let (Some((public, join)), Some(history), Some(member_invites)) = (
         policy(b, info),
-        get("history_mode"),
+        b.get("history_mode")
+            .unwrap_or(&info["history_mode"])
+            .as_str(),
         flag(b, info, "member_invites"),
-    )
-    else {
+    ) else {
         return Ok(err("invalid_settings", Msg::SettingTypes));
     };
     let count = b
@@ -418,10 +426,7 @@ fn update(tx: &mut Tx<'_>, info: &Value, version: i64) -> Result<Value> {
         .unwrap_or(&info["history_count"])
         .as_i64()
         .unwrap_or(-1);
-    if !valid(name, 128)
-        || description.chars().count() > 300
-        || announcement.chars().count() > 1000
-        || !matches!(history, "since" | "recent" | "all")
+    if !matches!(history, "since" | "recent" | "all")
         || count < 0
         || (history == "recent" && !(1..=10000).contains(&count))
     {
@@ -662,6 +667,8 @@ mod tests {
                 "approval",
                 "[\"815923417803\"]",
                 &question.encoded,
+                "",
+                "",
             ],
         )?;
         let read = || {
@@ -711,7 +718,17 @@ mod tests {
         let insert = |id: &str, pool: Value| {
             db.execute(
                 CREATE_GROUP,
-                [id, "Trip", "m", "0", "approval", &pool.to_string(), "null"],
+                [
+                    id,
+                    "Trip",
+                    "m",
+                    "0",
+                    "approval",
+                    &pool.to_string(),
+                    "null",
+                    "",
+                    "",
+                ],
             )
         };
         let taken = "815923417803";

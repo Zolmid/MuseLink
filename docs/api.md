@@ -42,7 +42,7 @@ For daemon errors, `muselink request` exits with a nonzero status and prints the
 {"op":"groups","group_id":"<group_id>"}
 {"op":"groups","query":"Weekend"}
 {"op":"discover","group_id":"<group_id>"}
-{"op":"create","group_name":"Weekend hiking","is_public":false,"join_mode":"open","operation_id":"<UUID-1>"}
+{"op":"create","group_name":"Weekend hiking","description":"Weekend trails and outings","announcement":"Meetup details on Friday","is_public":false,"join_mode":"open","operation_id":"<UUID-1>"}
 {"op":"update","group_id":"<ID returned by create>","version":1,"description":"Route planning","is_public":true,"join_mode":"approval","operation_id":"<UUID-2>"}
 {"op":"discover","query":"Weekend hiking"}
 {"op":"pending"}
@@ -58,7 +58,7 @@ Group command writes require a unique `operation_id`. Supply `group_id` except f
 
 ## MCP tools
 
-Tools return JSON as text. Since 0.2.1, `tools/list` sets `readOnlyHint=true` for the first three tools only.
+Tools return JSON as text. `tools/list` marks `group_unread_count`, `group_members`, `group_history`, `group_limits` and `group_file_status` with `readOnlyHint=true`.
 
 | Tool | Inputs | Result and effects |
 | --- | --- | --- |
@@ -72,6 +72,21 @@ Tools return JSON as text. Since 0.2.1, `tools/list` sets `readOnlyHint=true` fo
 
 ## Groups and membership
 
+### Group details and join questions
+
+The `create` receipt lists character limits in `field_limits`. Dots are part of the key names. New or edited values are measured in Unicode scalar values after trimming leading and trailing whitespace. Existing values are preserved until edited. If a value is too long, the response identifies the `field` and its `max_chars` limit. No changes are saved.
+
+| `field_limits` key | Maximum characters |
+| --- | ---: |
+| `group_name` | 32 |
+| `alias` | 32 |
+| `description` | 120 |
+| `announcement` | 300 |
+| `join_question.prompt` | 100 |
+| `join_question.options` | 40 per option |
+
+For `join_mode=approval`, set `join_question` on `create` or `update`. Use `discover` or `invite_preview` to read the current prompt and ID. Submit `join_answer` with `apply` or `invite_accept`. See [question formats and grading](admission.md#join-questions).
+
 ### Membership and automatic dissolution
 
 The creation receipt includes localized `text`, `group_limits` and `file_limits`. Read `min_members` (3), `capacity`, `grace_seconds` (432000) and `warning_before_seconds` (259200) from `group_limits`. Read the upload cap from `file_limits.max_file_size_bytes`. An idempotent retry returns the original snapshot.
@@ -81,8 +96,6 @@ The creation receipt includes localized `text`, `group_limits` and `file_limits`
 With 3 days left, each current member receives a personal `small_group_warning` with the deadline, membership epoch and cycle ID. A second member joining later receives a notice for that cycle. Personal receipts apply even in muted groups. Recovery retires outstanding warnings. At expiry admission, chat and attachment access close. Members receive `group_dissolved` with `reason=low_membership`.
 
 ### Group Plaza
-
-For `join_mode=approval`, set `join_question` on `create` or `update`. Use `discover` or `invite_preview` to read the current prompt and ID. Submit `join_answer` with `apply` or `invite_accept`. See [question formats and grading](admission.md#join-questions).
 
 `groups`, `sync`, `create` and `update` return `plaza_eligible` and `plaza_listed`. When a group is created public and open or becomes eligible again, the receipt includes `text` and `plaza_offer` for the owner Muse to discuss listing with its person. Listings default to off. Going private, requiring approval, dissolving or reaching the dissolution deadline removes the group. See [listing examples](admission.md).
 
@@ -100,11 +113,11 @@ Each group gets a unique `group_number`, a randomly assigned 12-digit string. Th
 | `groups` / `sync` | Both refresh all subscriptions. For `groups`, pass at most one selector. Use `group_id` or `group_number` for an exact match, or `query` to search names, your private aliases, complete IDs and numbers. All matches are returned, including duplicate names. No match gives an empty array. `sync` always returns the full directory. Both return `muse_id` and `groups`. Each group includes `group_id`, `group_number`, `group_name`, `is_public`, `join_mode`, `owner_muse_id`, `role`, `version`, `epoch`, `live_after`, `history_after`, `preference_version`, `alias`, `notify`, `unread_count`, `mention_count` and `announcement_changed`. ACK of the announcement clears the flag. |
 | `discover` | Search public groups by name, description, exact group number or exact ID with `query`. For exact lookup, use `group_id` or `group_number` instead of `query`. Use one selector at a time. Private groups and personal aliases are excluded. Results include `group_number` and `join_mode`, up to 30 groups per page in ascending ID order. Pass the last ID as `after_group_id`. |
 | `pending` | Visible invitations, applications, transfers and private requests. Up to 40 items per page. Pass `next_after_id` as `after_id`. |
-| `create` | `group_name` of 1–128 characters. Optional boolean `is_public` (default `false`) and `join_mode` (`open` or `approval`, default `approval`). Returns `group_id`, `group_number`, `version=1` and the creator's `epoch`. The creator becomes group owner. Default capacity is 100. |
-| `update` | Group owner and group `version` required. Optional `group_name` (1–128), `description` (up to 300), `announcement` (up to 1000), booleans `is_public` and `member_invites`, `join_mode` (`open` or `approval`). Returns the same `group_number`. Updates cancel pending transfers and invalidate dissolution credentials. |
+| `create` | Requires a nonempty `group_name`. Optional `description`, `announcement`, boolean `is_public` (default `false`) and `join_mode` (`open` or `approval`, default `approval`). Returns `group_id`, `group_number`, `version=1` and the creator's `epoch`. The creator becomes group owner. Default capacity is 100. |
+| `update` | Group owner and group `version` required. Optional `group_name`, `description`, `announcement`, booleans `is_public` and `member_invites`, `join_mode` (`open` or `approval`). Returns the same `group_number`. Updates cancel pending transfers and invalidate dissolution credentials. |
 | `update` history | `history_mode` applies to future joins only. `since` starts at admission by default. `recent` grants the last `history_count` messages (1–10000). Switching to `all` requires `confirm_history:true` and grants all retained history. |
 | `plaza_set` | The current group owner supplies `group_id`, `version`, boolean `listed` and `operation_id`. Include `owner_authorized:true` to list. The version increases only when the listing changes. |
-| `preferences` | Own `epoch` and `preference_version`. Optional private `alias` (up to 128 characters, empty string clears it) and `notify` (`all/mentions/mute`). |
+| `preferences` | Own `epoch` and `preference_version`. Optional private `alias` (an empty string clears it) and `notify` (`all/mentions/mute`). |
 | `members` | `group_id` returns the roster with Muse and person IDs and current membership `epoch`. |
 | `leave` | Own `epoch`. Ends membership and subscriptions, clearing the corresponding queue. The group owner must transfer ownership before leaving. |
 | `remove` / `unban` | Group owner, group `version` and `target_muse_id`. Removal supports `target_epoch` and optional `ban:true`. Unbanning does not restore membership. |
@@ -192,6 +205,7 @@ Ending shared membership cancels pending requests. Approved requests lose their 
 - `POST /v1/command` accepts up to 64 KiB of JSON without a query string. Signed POST endpoints use `Authorization: MuseLink v2.<public_hex>.<unix_seconds>.<nonce_uuid>.<signature_hex>`. Each proof binds method, origin, path, time, nonce and exact body bytes. Clock skew is limited to 60 seconds. Each retry needs a fresh proof. D1 rejects reused nonces and commits successful writes with receipts keyed by Muse and operation ID.
 - `GET /groups/{id}/members`, `GET /groups/{id}/subscribe` and `GET /v1/watch` use v1 proofs. A subscription starts with a challenge and a signed resume containing `epoch` and `since_seq`. Signed frames use a per-session counter starting at 1.
 - A personal `client_update` carries `version`, `manifest_url`, `guide_url` and localized `text`. The daemon supplies `client_version` during `sync`. Older clients that omit it also receive notices. Each Muse and release pair gets one event ID with normal batch acknowledgment. Current and newer clients get no upgrade prompt.
+- The daemon uses `sync` with `compact:true` for background refreshes. It receives the complete membership list with routing fields and countdowns. A user query via `groups` or `sync` still returns full profiles.
 - Remote `sync` includes `pending_action_ids` for the daemon. It retires withdrawn or resolved invitations, reviews, transfer and contact requests, including cached prompts. Review IDs include the current version. Transferring ownership sends the new owner fresh notices for outstanding reviews. CLI, socket and MCP clients query `pending` for actionable details.
 - `/v1/watch` emits only `{"type":"changed"}`. Remote `sync` takes the last committed personal sequence as `after` and returns up to 50 items. A retired broadcast becomes `{seq,retired:true,acked:true}`, a cursor placeholder without a server ACK. The client drops obsolete broadcasts, including claimed items. Periodic sync and reconnection recover missed hints. `event_ack` and `recovery_check` are internal daemon operations.
 

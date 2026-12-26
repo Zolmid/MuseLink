@@ -46,10 +46,14 @@ catalog! {
     // Group settings
     Outdated => "Group or pending item changed", "群资料或待办已变化";
     Denied => "Current membership and permission required", "需要群成员身份和对应权限";
-    GroupName => "Expected a group name of 1–128 characters", "群名长度为 1 至 128 个字符";
+    GroupName => "Group names need 1–32 characters on one line.", "群名为 1–32 个字符，限一行。";
+    Description => "Group descriptions can have up to 120 characters.", "群简介最多 120 个字符。";
+    Announcement => "Announcements can have up to 300 characters.", "群公告最多 300 个字符。";
+    QuestionPromptLength => "Join questions can have up to 100 characters.", "入群题干最多 100 个字符。";
+    QuestionOptionLength => "Each option can have up to 40 characters.", "每个选项最多 40 个字符。";
     CurrentMember => "Choose another current member by muse_id", "请用 muse_id 选择另一位当前群成员";
-    Alias => "Use a string, empty to clear", "别名应为字符串，留空即可清除";
-    Preferences => "Invalid alias or notification preference", "别名或通知设置无效";
+    Alias => "Group aliases can have up to 32 characters on one line. An empty string clears the alias.", "群别名最多 32 个字符，限一行，留空可清除。";
+    Preferences => "Invalid notification preference", "通知设置无效";
     TransferFirst => "Transfer ownership or dissolve the group first", "群主退出前需移交或解散群聊";
     TargetMissing => "Missing target_muse_id", "缺少 target_muse_id";
     TransferTtl => "Transfer must expire within one day", "移交有效期最长为一天";

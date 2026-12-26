@@ -27,33 +27,21 @@ function groupCard(number) {
   // Only the validated group number goes into the instruction.
   const instruction = template.dataset.instruction.replace("{number}", number);
   const button = card.querySelector("button");
-  const label = button.querySelector("span");
   const manual = card.querySelector(".manual");
-  let reset, attempt = 0;
-  button.onclick = async () => {
-    const current = ++attempt;
-    clearTimeout(reset);
-    try {
-      await navigator.clipboard.writeText(instruction);
-      if (current !== attempt || !card.isConnected) return;
-      manual.hidden = true;
-      button.toggleAttribute("data-copied", true);
-      label.textContent = template.dataset.copied;
-      reset = setTimeout(() => {
-        button.removeAttribute("data-copied");
-        label.textContent = template.dataset.copy;
-      }, 2400);
-    } catch {
-      if (current !== attempt || !card.isConnected) return;
-      button.removeAttribute("data-copied");
-      label.textContent = template.dataset.copy;
-      manual.hidden = false;
+  function showManual(visible) {
+    manual.hidden = !visible;
+    if (visible) {
       const field = manual.querySelector("textarea");
       field.value = instruction;
       field.focus();
       field.select();
     }
-  };
+  }
+  if (typeof bindCopyButton === "function") {
+    bindCopyButton(button, instruction, template.dataset.copied, showManual);
+  } else {
+    button.onclick = () => showManual(true);
+  }
   return card;
 }
 

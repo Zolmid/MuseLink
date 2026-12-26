@@ -113,7 +113,7 @@ async fn group_owner(port: u16, name: &str) -> Result<(TempDir, String)> {
     let created = command(
         port,
         &owner,
-        write_op(json!({"op":"create","group_name":Uuid::new_v4().to_string()})),
+        write_op(json!({"op":"create","group_name":Uuid::new_v4().simple().to_string()})),
     )
     .await?;
     let group = created["group_id"]
