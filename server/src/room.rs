@@ -226,7 +226,7 @@ impl DurableObject for Room {
         if req.method() == Method::Post
             && req.headers().get("X-Group-Tick")?.as_deref() == Some("1")
         {
-            if crate::small_groups::tick(&self.env, &db, &group).await? {
+            if crate::small_groups::tick(&self.env, &db, &group, &self.state).await? {
                 for peer in self.state.get_websockets() {
                     let _ = revoked(&peer);
                 }
@@ -273,9 +273,16 @@ impl DurableObject for Room {
                     }
                 }
                 _ => {
-                    let result =
-                        crate::control::in_room(&self.env, &group, &hash, &body, head, locale)
-                            .await?;
+                    let result = crate::control::in_room(
+                        &self.env,
+                        &group,
+                        &hash,
+                        &body,
+                        head,
+                        locale,
+                        Some(&self.state),
+                    )
+                    .await?;
                     // Closing sockets is a best-effort latency optimization. Every
                     // operation, replay and delivery independently rechecks access.
                     if invalidates_memberships(&result) {
@@ -563,6 +570,7 @@ impl Room {
                 }
             }
         }
+        crate::plaza::posted(&self.state, &self.env, group, device);
         posted(seq, &msg_id.to_string())
     }
 }

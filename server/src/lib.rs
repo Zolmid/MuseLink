@@ -8,6 +8,8 @@ mod files;
 mod lifecycle;
 pub(crate) mod locale;
 mod messages;
+mod plaza;
+pub use plaza::Plaza;
 mod portal;
 mod protocol;
 mod r2;
@@ -43,6 +45,9 @@ async fn route(req: Request, env: Env, locale: locale::Locale) -> Result<Respons
     if path == "/" && matches!(req.method(), Method::Get | Method::Head) {
         return site::page(locale, false, req.method() == Method::Head);
     }
+    if path == "/plaza" && matches!(req.method(), Method::Get | Method::Head) {
+        return site::plaza(locale, req.method() == Method::Head);
+    }
     if path == "/health" && req.method() == Method::Get {
         return Response::builder()
             .with_header("Cache-Control", "no-store")?
@@ -77,6 +82,9 @@ async fn route(req: Request, env: Env, locale: locale::Locale) -> Result<Respons
         return admin::handle(req, env).await;
     }
 
+    if matches!(path.as_str(), "/v1/plaza" | "/v1/plaza/live") {
+        return plaza::serve(req, &env, locale).await;
+    }
     if path == "/v1/watch" {
         return watch::subscribe(req, &env).await;
     }

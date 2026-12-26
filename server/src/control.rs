@@ -48,6 +48,7 @@ pub struct Tx<'a> {
     batch: Vec<D1PreparedStatement>,
     receipt: Option<Value>,
     deadline: Option<i64>,
+    pub(crate) plaza_changed: bool,
 }
 impl<'a> Tx<'a> {
     // No device principal is invented for a scheduled transaction. The only
@@ -64,6 +65,7 @@ impl<'a> Tx<'a> {
             batch: vec![],
             receipt: None,
             deadline: None,
+            plaza_changed: false,
         }
     }
 
@@ -240,14 +242,14 @@ pub async fn command(mut req: Request, env: &Env) -> Result<Response> {
     }
     let mut answer = match op {
         "file_forward" if valid_group(group) => {
-            in_room(env, group, &hash, &body, 0, locale).await?
+            in_room(env, group, &hash, &body, 0, locale, None).await?
         }
         "file_readable" => err("unsupported", Msg::Unsupported),
         "file_limits" | "file_info" | "file_get" | "file_sign" | "file_parts" => {
-            in_room(env, "", &hash, &body, 0, locale).await?
+            in_room(env, "", &hash, &body, 0, locale, None).await?
         }
         "file_abort" | "file_complete" | "file_delete" | "file_pin" if group.is_empty() => {
-            in_room(env, "", &hash, &body, 0, locale).await?
+            in_room(env, "", &hash, &body, 0, locale, None).await?
         }
         _ if number_error => {
             let previous = one(
@@ -261,7 +263,9 @@ pub async fn command(mut req: Request, env: &Env) -> Result<Response> {
                 .unwrap_or_else(|| err("invalid_group", Msg::GroupNumber))
         }
         "recovery_check" | "sync" | "groups" | "pending" | "discover" | "create" | "event_ack"
-        | "connect_history" | "invite_preview" => in_room(env, "", &hash, &body, 0, locale).await?,
+        | "connect_history" | "invite_preview" => {
+            in_room(env, "", &hash, &body, 0, locale, None).await?
+        }
         _ if !valid_group(group) => err("invalid_group", Msg::GroupRequired),
         _ => {
             let mut init = RequestInit::new();
@@ -319,6 +323,7 @@ pub async fn in_room(
     body: &Value,
     head: i64,
     locale: Locale,
+    room: Option<&State>,
 ) -> Result<Value> {
     let db = env.d1("DB")?;
     let Some(device) = one(
@@ -344,6 +349,7 @@ pub async fn in_room(
         batch: vec![],
         receipt: None,
         deadline: None,
+        plaza_changed: false,
     };
     match op {
         "recovery_check" | "sync" | "groups" | "discover" | "pending" => return read(&tx).await,
@@ -369,9 +375,9 @@ pub async fn in_room(
         "file_start" | "file_complete" | "file_abort" | "file_pin" | "file_delete"
         | "file_forward" => crate::files::handle(env, hash, &mut tx).await?,
         "event_ack" => ack(&mut tx)?,
-        "create" | "update" | "preferences" | "leave" | "remove" | "unban" | "transfer"
-        | "transfer_accept" | "transfer_decline" | "transfer_cancel" | "dissolve_prepare"
-        | "dissolve" => lifecycle::handle(&mut tx).await?,
+        "create" | "update" | "plaza_set" | "preferences" | "leave" | "remove" | "unban"
+        | "transfer" | "transfer_accept" | "transfer_decline" | "transfer_cancel"
+        | "dissolve_prepare" | "dissolve" => lifecycle::handle(&mut tx).await?,
         "connect_request" | "connect_decide" | "connect_cancel" | "connect_report" => {
             bridge::handle(&mut tx).await?
         }
@@ -433,6 +439,13 @@ pub async fn in_room(
             .first()
             .ok_or_else(|| Error::RustError("Missing group receipt".into()))?;
         return Ok(serde_json::from_str(field(row, "response"))?);
+    }
+    // Only successful commits that change a listed group wake the public feed.
+    // Replayed receipts and unrelated private activity never reach Plaza.
+    if tx.plaza_changed
+        && let Some(room) = room
+    {
+        crate::plaza::changed(room, env);
     }
     signal_recipients(env, &db, committed).await;
     Ok(answer)
@@ -605,7 +618,7 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
         items.truncate(40);
         return Ok(json!({"op":op,"items":items,"next_after_id":next}));
     }
-    let groups=stmt(db,"SELECT g.group_id,g.group_number,g.group_name,g.description,g.announcement,g.version,g.owner_muse_id,g.is_public,g.join_mode,g.history_mode,g.history_count,g.member_invites,g.capacity,m.epoch,m.alias,m.notify,m.live_after,m.history_after,m.preference_version,
+    let groups=stmt(db,"SELECT g.group_id,g.group_number,g.group_name,g.description,g.announcement,g.version,g.owner_muse_id,g.is_public,g.join_mode,g.plaza_listed,g.history_mode,g.history_count,g.member_invites,g.capacity,m.epoch,m.alias,m.notify,m.live_after,m.history_after,m.preference_version,
         CASE WHEN g.owner_muse_id=?1 THEN 'owner' ELSE 'member' END AS role,
         (SELECT count(*) FROM memberships x WHERE x.group_id=g.group_id) AS member_count,
         w.cycle_id,w.started_at,w.warn_at,w.dissolve_at
@@ -618,7 +631,7 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
         };
         let mut items = groups.all().await?.results::<Value>()?;
         selector.filter_memberships(&mut items);
-        return Ok(json!({"op":op,"muse_id":actor,"groups":crate::small_groups::annotate(items)}));
+        return Ok(json!({"op":op,"muse_id":actor,"groups":lifecycle::memberships(items)}));
     }
     let after = body.get("after").map_or(Some(0), Value::as_u64);
     let Some(after) = after.filter(|x| *x <= 9_007_199_254_740_991) else {
@@ -647,7 +660,7 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
     let start = batch.len();
     batch.extend([groups, events, decisions]);
     let result = db.batch(batch).await?;
-    let groups = crate::small_groups::annotate(result[start].results::<Value>()?);
+    let groups = lifecycle::memberships(result[start].results::<Value>()?);
     let records = result[start + 1].results::<Value>()?;
     let decisions = result[start + 2].results::<Value>()?;
     let pending_action_ids: BTreeSet<_> =

@@ -273,7 +273,7 @@ fn requires_approval(group: &Value) -> bool {
 async fn group(tx: &Tx<'_>) -> Result<Option<Value>> {
     one(
         tx.db,
-        "SELECT g.group_name,g.owner_muse_id,g.join_mode,g.is_public,g.member_invites,
+        "SELECT g.group_name,g.owner_muse_id,g.join_mode,g.is_public,g.member_invites,g.plaza_listed,
                  g.history_mode,g.history_count,m.epoch,u.muse_name,unixepoch() AS now,
                  g.capacity<=(SELECT count(*) FROM memberships WHERE group_id=g.group_id) AS full
              FROM live_groups g JOIN muses u ON u.muse_id=?2
@@ -399,8 +399,14 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
         return Ok(denied());
     };
     match op {
-        "join" | "apply" | "invite_accept" => join(tx, &g).await,
-        "application_decide" | "application_cancel" => decide_application(tx, &g).await,
+        "join" | "apply" | "invite_accept" | "application_decide" | "application_cancel" => {
+            let receipt = match op {
+                "application_decide" | "application_cancel" => decide_application(tx, &g).await?,
+                _ => join(tx, &g).await?,
+            };
+            tx.plaza_changed = g["plaza_listed"] == 1 && receipt["status"] == "joined";
+            Ok(receipt)
+        }
         "invite_create" => create(tx, &g).await,
         "invite_reissue" | "invite_decline" | "invite_revoke" | "invite_decide"
         | "invite_block" | "invite_delivery" => update(tx, &g).await,

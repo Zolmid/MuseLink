@@ -38,7 +38,7 @@ simple = { limit = 100, period = 60 }
 directory = "./public"
 html_handling = "auto-trailing-slash"
 not_found_handling = "none"
-run_worker_first = ["/", "/admin", "/admin/*", "/v1/*", "/groups/*", "/join", "/health", "/register", "/register/*"]
+run_worker_first = ["/", "/admin", "/admin/*", "/v1/*", "/groups/*", "/join", "/plaza", "/health", "/register", "/register/*"]
 
 # Guard unverified traffic at the edge, then apply a separate device budget.
 [[ratelimits]]
@@ -53,6 +53,14 @@ class_name = "Watch"
 [[migrations]]
 tag = "v2"
 new_sqlite_classes = ["Watch"]
+
+[[durable_objects.bindings]]
+name = "PLAZA"
+class_name = "Plaza"
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["Plaza"]
 
 # Enrollment has a separate pre-authentication budget per originating IP.
 [[ratelimits]]

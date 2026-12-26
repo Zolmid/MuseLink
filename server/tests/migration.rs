@@ -11,7 +11,7 @@ use rusqlite::{Connection, Result, params};
 use std::{fs, path::PathBuf};
 use uuid::Uuid;
 
-const MIGRATIONS: [(&str, &str); 12] = [
+const MIGRATIONS: [(&str, &str); 13] = [
     (
         "0001_directory.sql",
         include_str!("../migrations/0001_directory.sql"),
@@ -59,6 +59,10 @@ const MIGRATIONS: [(&str, &str); 12] = [
     (
         "0012_small_groups.sql",
         include_str!("../migrations/0012_small_groups.sql"),
+    ),
+    (
+        "0013_group_plaza.sql",
+        include_str!("../migrations/0013_group_plaza.sql"),
     ),
 ];
 const OWNER: &str = include_str!("../rollback/confirm-legacy-owner.sql");
@@ -1215,5 +1219,156 @@ fn small_0012_deadline_queue_is_indexed() -> Result<()> {
         "{plan:?}"
     );
     assert!(!plan.iter().any(|s| s.contains("TEMP B-TREE")), "{plan:?}");
+    Ok(())
+}
+
+const PLAZA_PAGE: &str = include_str!("../src/plaza/page.sql");
+const PLAZA_ACTIVITY: &str = include_str!("../src/plaza/activity.sql");
+
+#[test]
+fn plaza_0013_listing_is_explicit_and_never_reactivates_on_policy_or_deadline_changes() -> Result<()>
+{
+    let db = small_fixture()?;
+    db.execute_batch("UPDATE chat_groups SET is_public=1,join_mode='open' WHERE group_id='g'")?;
+    apply(&db, 12, 13)?;
+    let count =
+        || -> Result<usize> { Ok(db.prepare(PLAZA_PAGE)?.query_map([""], |_| Ok(()))?.count()) };
+    let list = "UPDATE chat_groups SET plaza_listed=1 WHERE group_id='g'";
+    assert_eq!(count()?, 0);
+    assert!(
+        db.execute(
+            "INSERT INTO chat_groups(group_id,group_name,plaza_listed) VALUES('b','Test',1)",
+            []
+        )
+        .is_err()
+    );
+    assert!(
+        db.execute(
+            "UPDATE chat_groups SET plaza_listed=1 WHERE group_id='h'",
+            []
+        )
+        .is_err()
+    );
+    for clause in ["is_public=0", "join_mode='approval'"] {
+        db.execute(list, [])?;
+        assert_eq!(count()?, 1);
+        db.execute(
+            &format!("UPDATE chat_groups SET {clause} WHERE group_id='g'"),
+            [],
+        )?;
+        assert_eq!(count()?, 0);
+        assert!(db.execute(list, []).is_err());
+        db.execute(
+            "UPDATE chat_groups SET is_public=1,join_mode='open' WHERE group_id='g'",
+            [],
+        )?;
+        assert_eq!(count()?, 0);
+    }
+    db.execute(list, [])?;
+    db.execute(
+        "UPDATE small_group_windows SET started_at=unixepoch()-432000 WHERE group_id='g'",
+        [],
+    )?;
+    assert_eq!(count()?, 0);
+    db.execute(
+        "UPDATE chat_groups SET dissolved_at=unixepoch() WHERE group_id='g'",
+        [],
+    )?;
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT plaza_listed FROM chat_groups WHERE group_id='g'"
+        )?,
+        0
+    );
+    assert!(db.execute(list, []).is_err());
+    Ok(())
+}
+
+#[test]
+fn plaza_0013_activity_is_distinct_and_scoped_to_the_current_membership() -> Result<()> {
+    let db = small_fixture()?;
+    apply(&db, 12, 13)?;
+    db.execute_batch(
+        "UPDATE chat_groups SET is_public=1,join_mode='open',plaza_listed=1 WHERE group_id='g'",
+    )?;
+    let now = scalar(&db, "SELECT unixepoch()/60")?;
+    let totals = || {
+        db.query_row(PLAZA_PAGE, [""], |r| {
+            Ok((
+                r.get::<_, i64>("member_count")?,
+                r.get::<_, i64>("active_count")?,
+            ))
+        })
+    };
+    assert_eq!(totals()?, (2, 0));
+    assert_eq!(
+        db.execute(PLAZA_ACTIVITY, params!["g", "ma", "legacy", now])?,
+        1
+    );
+    assert_eq!(
+        db.execute(PLAZA_ACTIVITY, params!["g", "ma", "legacy", now - 1])?,
+        0
+    );
+    assert_eq!(
+        db.execute(PLAZA_ACTIVITY, params!["g", "mb", "legacy", now - 1440])?,
+        1
+    );
+    assert_eq!(totals()?, (2, 1));
+    db.execute(PLAZA_ACTIVITY, params!["g", "mb", "legacy", now - 1400])?;
+    assert_eq!(totals()?, (2, 2));
+    db.execute_batch(
+        "DELETE FROM memberships WHERE group_id='g' AND muse_id='mb';
+        INSERT INTO memberships(group_id,muse_id,epoch) VALUES('g','mb','new')",
+    )?;
+    assert_eq!(
+        db.execute(PLAZA_ACTIVITY, params!["g", "mb", "legacy", now])?,
+        0
+    );
+    assert_eq!(totals()?, (2, 1));
+    Ok(())
+}
+
+#[test]
+fn plaza_0013_indexed_pages_only_expose_public_fields() -> Result<()> {
+    let db = small_fixture()?;
+    apply(&db, 12, 13)?;
+    for i in 0..27 {
+        db.execute("INSERT INTO chat_groups(group_id,group_name,group_number,owner_muse_id,is_public,join_mode)
+            VALUES(?,'Open',?,'ma',1,'open')",params![format!("test{i}"),format!("48{i:010}")])?;
+    }
+    db.execute(
+        "UPDATE chat_groups SET plaza_listed=1 WHERE group_id LIKE 'test%'",
+        [],
+    )?;
+    let mut q = db.prepare(PLAZA_PAGE)?;
+    assert_eq!(
+        q.column_names(),
+        [
+            "group_number",
+            "group_name",
+            "description",
+            "member_count",
+            "active_count"
+        ]
+    );
+    let mut numbers = |cursor: &str| {
+        q.query_map([cursor], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>>>()
+    };
+    let page = numbers("")?;
+    assert_eq!(page.len(), 25);
+    let tail = numbers(&page[23])?;
+    assert_eq!(tail.len(), 3);
+    assert_eq!(tail[0], page[24]);
+    assert!(numbers(&tail[2])?.is_empty());
+    let plan = db
+        .prepare(&format!("EXPLAIN QUERY PLAN {PLAZA_PAGE}"))?
+        .query_map([""], |r| r.get::<_, String>(3))?
+        .collect::<Result<Vec<_>>>()?;
+    assert!(
+        plan.iter().any(|p| p.contains("groups_plaza_page")),
+        "{plan:?}"
+    );
     Ok(())
 }

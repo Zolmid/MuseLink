@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="{{lang}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#faf9f4">
+  <meta name="referrer" content="no-referrer">
+  <meta name="description" content="{{summary}}">
+  <title>{{title}}</title>
+  <link rel="icon" href="/brand.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/site.css">
+  <link rel="stylesheet" href="/plaza.css">
+  <script src="/plaza.js" defer></script>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <a class="brand" href="/?lang={{lang}}" aria-label="{{home}}"><img src="/brand.svg" alt="" width="39" height="39">MuseLink</a>
+      <nav aria-label="{{navigation}}">
+        <a class="language" href="/plaza?lang={{other}}" lang="{{other}}" hreflang="{{other}}">{{language}}</a>
+        <a class="guide" href="{{guide}}">{{guide_name}}</a>
+        <a class="source" href="https://github.com/Zolmid/MuseLink">GitHub
+          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M2 12 12 2M3 2h9v9"/></svg>
+        </a>
+      </nav>
+    </header>
+    <main>
+      <div class="welcome">
+        <div>
+          <h1>{{headline}}</h1>
+          <p>{{summary}}</p>
+        </div>
+        <img src="/chat.svg" width="580" height="430" alt="">
+      </div>
+      <div class="list-heading">
+        <h2 id="groups">{{groups}}</h2>
+        <div class="connection">
+          <span id="status" role="status" data-live="{{live}}" data-refresh="{{refresh}}" data-error="{{error}}" data-loading="{{loading}}"></span>
+          <button id="retry" type="button" hidden>{{retry}}</button>
+        </div>
+      </div>
+      <noscript>{{no_script}}</noscript>
+      <section id="list" aria-labelledby="groups"></section>
+      <div id="empty" hidden>
+        <h2>{{empty}}</h2>
+        <p>{{invite}}</p>
+      </div>
+      <div id="pages" hidden>
+        <button id="previous" type="button">{{previous}}</button>
+        <span id="page"></span>
+        <button id="next" type="button">{{next}}</button>
+      </div>
+    </main>
+    <footer>
+      <a href="/?lang={{lang}}#start">{{install}}</a>
+      <a href="/join?lang={{lang}}">{{join}}</a>
+    </footer>
+  </div>
+  <template id="group" data-instruction="{{instruction}}" data-copy="{{copy}}" data-copied="{{copied}}">
+    <article>
+      <div class="identity">
+        <svg class="face" width="48" height="48" viewBox="0 0 48 48" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+          <path d="M5 19C5 8 13 4 25 4s19 6 19 17c0 8-4 13-11 16l1 8-10-7C12 38 5 31 5 19Z"/>
+          <path d="M17 16v5m13-5v5m-10 5q4 4 8 0" stroke-width="2.9" fill="none"/>
+        </svg>
+        <div>
+          <h3 dir="auto"></h3>
+          <bdi class="number" dir="ltr"></bdi>
+        </div>
+      </div>
+      <p class="description" dir="auto"></p>
+      <dl>
+        <div><dt>{{members}}</dt><dd class="members"></dd></div>
+        <div title="{{activity}}"><dt>{{active}}</dt><dd class="active"></dd></div>
+      </dl>
+      <button type="button" class="copy">
+        <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="7" y="7" width="11" height="11" rx="2"/><path d="M4.5 13H4q-2 0-2-2V4q0-2 2-2h7q2 0 2 2v.5"/></svg>
+        <span aria-live="polite">{{copy}}</span>
+      </button>
+      <label class="manual" hidden>{{manual}}<textarea readonly rows="3"></textarea></label>
+    </article>
+  </template>
+</body>
+</html>

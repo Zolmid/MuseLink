@@ -2,6 +2,10 @@
 
 [English](migration.md) · [简体中文](migration.zh-CN.md)
 
+## Upgrade to 0.2.6
+
+Apply D1 0013 before deploying the Worker and site assets with the `PLAZA` binding and Durable Object migration `v3`. Existing groups start unlisted. Activity tracking starts at upgrade. To revert, restore the earlier Worker and matching assets, keeping D1 0013 and the existing objects. Earlier versions have no plaza. Eligible listings persist across a rollback and subsequent upgrade.
+
 ## From 0.2.4 to 0.2.5
 
 Keep D1 at 0012. Room storage, inbox tables, device keys and membership epochs are unchanged. Update the Worker before using exact public ID lookup. After an approved client upgrade, refresh the user unit and MCP entry as shown in [the upgrade guide](bootstrap.md). Compare `groups` and `pending` with the pre-upgrade snapshot, including any custom socket path.
@@ -28,6 +32,7 @@ Use [Wrangler migration commands](operations.md) to list and apply only pending 
 | 0009 | [0010](../server/migrations/0010_group_numbers.sql) assigns permanent random 12-digit numbers to existing groups, including dissolved groups. New groups receive a number on creation. Room IDs stay unchanged. |
 | 0010 | [0011](../server/migrations/0011_files.sql) adds file objects, group references, multipart sessions and cleanup triggers. Existing group numbers, history permissions and receipts stay unchanged. |
 | 0011 | [0012](../server/migrations/0012_small_groups.sql) starts a full five days at migration for existing groups with one or two members. Closed, empty and larger groups have no countdown. |
+| 0012 | [0013](../server/migrations/0013_group_plaza.sql) adds the listing flag, automatic withdrawal triggers and the most recent post minute per membership. |
 
 Check active groups and grants before reopening traffic.
 

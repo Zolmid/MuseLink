@@ -146,10 +146,15 @@ pub(crate) async fn sweep(env: &Env) -> Result<()> {
 // The Room lock orders this with admissions, departures, transfers and posts.
 // Re-read even on duplicate or delayed invocations. The transaction guard
 // also checks that this is still the same period at the point of commit.
-pub(crate) async fn tick(env: &Env, db: &D1Database, group: &str) -> Result<bool> {
+pub(crate) async fn tick(
+    env: &Env,
+    db: &D1Database,
+    group: &str,
+    room: &worker::State,
+) -> Result<bool> {
     let Some(info) = one(
         db,
-        "SELECT g.group_name,g.group_number,g.owner_muse_id,
+        "SELECT g.group_name,g.group_number,g.owner_muse_id,g.plaza_listed,
         w.cycle_id,w.dissolve_at,w.dissolve_at<=unixepoch() AS expired
         FROM small_group_windows w JOIN chat_groups g USING(group_id)
         WHERE w.group_id=? AND g.dissolved_at IS NULL AND w.next_at<=unixepoch()",
@@ -174,5 +179,8 @@ pub(crate) async fn tick(env: &Env, db: &D1Database, group: &str) -> Result<bool
         }
     }
     tx.commit_maintenance(env).await?;
+    if expired && info["plaza_listed"] == 1 {
+        crate::plaza::changed(room, env);
+    }
     Ok(expired)
 }

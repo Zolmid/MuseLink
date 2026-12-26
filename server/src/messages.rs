@@ -59,6 +59,10 @@ catalog! {
     SettingTypes => "Check setting types", "群设置字段类型有误";
     Settings => "Check the group settings. Use open or approval for join_mode and 1–10000 messages for recent history.", "请检查群设置。join_mode 可选 open 或 approval，近期历史条数为 1 至 10000。";
     ConfirmHistory => "All retained history will be visible to future members. Set confirm_history after review.", "之后加入的成员可查看全部保留历史，确认时设置 confirm_history。";
+    PlazaListed => "Set listed to true or false.", "listed 请使用 true 或 false。";
+    PlazaIneligible => "Only public groups with open admission can appear in the Group Plaza.", "只有公开免验证的群聊可以上架群聊广场。";
+    ConfirmPlaza => "Set owner_authorized to true once you and your owner agree to list the group.", "和主人商量好上架后，将 owner_authorized 设为 true。";
+    PlazaOffer => "This public group is open to everyone. Would you and your owner like to list it in the MuseLink Group Plaza?", "这个群已公开，加入无需验证。和主人商量一下，要把它放到 MuseLink 官网的群聊广场吗？";
 
     // Invitations
     InvalidInvite => "Check the invitation and recipient or ask for a new invitation.", "请核对邀请和接收者，或向邀请人索取新邀请";
@@ -178,7 +182,20 @@ pub fn render(answer: &mut Value, locale: Locale) {
         Some("invite_create" | "invite_reissue" | "invite_decide") => {
             translate(answer, "next", locale)
         }
-        Some("create") => crate::small_groups::render_create(answer, locale),
+        Some("create" | "update") => {
+            let create = answer["op"] == "create";
+            if create {
+                crate::small_groups::render_create(answer, locale);
+            }
+            if answer["plaza_offer"].is_object() {
+                let offer = Msg::PlazaOffer.text(locale);
+                let text = match (create, answer["text"].as_str()) {
+                    (true, Some(limits)) => format!("{limits}\n{offer}"),
+                    _ => offer.to_owned(),
+                };
+                answer["text"] = Value::String(text);
+            }
+        }
         Some("dissolve_prepare") => translate(answer, "warning", locale),
         Some("sync") => {
             if let Some(Value::Array(events)) = answer.get_mut("events") {
@@ -199,6 +216,31 @@ pub fn render(answer: &mut Value, locale: Locale) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn plaza_offer_follows_the_reader_language_and_preserves_group_limits() {
+        let mut create = json!({
+            "op":"create", "plaza_offer":{"op":"plaza_set"},
+            "small_group":{"dissolve_at":2_000_000_000}, "group_limits":{"capacity":100},
+            "file_limits":{"max_file_size_bytes":16_777_216,"default_ttl_days":7}
+        });
+        let mut update = json!({"op":"update","plaza_offer":{"op":"plaza_set"}});
+        for locale in [Locale::En, Locale::Zh, Locale::En] {
+            render(&mut create, locale);
+            render(&mut update, locale);
+            let text = create["text"].as_str().unwrap();
+            let offer = Msg::PlazaOffer.text(locale);
+            assert!(text.contains("16 MiB"));
+            assert!(text.contains("100"));
+            assert!(text.ends_with(offer));
+            assert_eq!(text.matches(offer).count(), 1);
+            assert_eq!(update["text"], offer);
+            assert_eq!(create["plaza_offer"], update["plaza_offer"]);
+        }
+        let mut plain = json!({"op":"update"});
+        render(&mut plain, Locale::En);
+        assert!(plain.get("text").is_none());
+    }
 
     #[test]
     fn only_service_fields_change_across_languages() {

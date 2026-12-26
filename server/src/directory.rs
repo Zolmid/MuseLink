@@ -59,6 +59,11 @@ pub struct Device {
     pub history_after: i64,
     pub alias: Option<String>,
     pub notify: String,
+    #[serde(default)]
+    pub plaza_eligible: i64,
+    #[serde(default)]
+    pub plaza_listed: i64,
+    pub last_post_minute: Option<i64>,
 }
 
 impl Device {
@@ -109,7 +114,8 @@ const DIRECTORY: &str = "
     SELECT d.token_hash, COALESCE(d.origin,'muse') AS origin,
            u.person_id, p.person_name, u.muse_id, u.muse_name,
            g.group_name, g.owner_muse_id, m.epoch, m.live_after,
-           m.history_after, m.alias, m.notify
+           m.history_after, m.alias, m.notify, m.last_post_minute, g.plaza_listed,
+           (g.is_public=1 AND g.join_mode='open') AS plaza_eligible
     FROM memberships m JOIN muses u USING(muse_id) JOIN people p USING(person_id)
     JOIN live_groups g USING(group_id)
     LEFT JOIN devices d ON d.muse_id=m.muse_id AND d.revoked_at IS NULL

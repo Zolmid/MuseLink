@@ -36,7 +36,7 @@ tool="$root/bootstrap/target/release/muselink-bootstrap"
 [[ "$(worker-build --version)" == "0.10.0" ]] || { echo 'Expected worker-build 0.10.0' >&2; exit 1; }
 mkdir -p "$tmp/auth" "$tmp/server/public"
 cp LICENSE "$tmp/"
-cp server/public/{_headers,site.css,portal.css,brand.svg,invitation.svg,chat.svg} skills/muselink/{SKILL.md,SKILL.zh-CN.md} "$tmp/server/public/"
+cp server/public/{_headers,site.css,plaza.css,plaza.js,portal.css,brand.svg,invitation.svg,chat.svg} skills/muselink/{SKILL.md,SKILL.zh-CN.md} "$tmp/server/public/"
 cp -R auth/{Cargo.toml,Cargo.lock,src} "$tmp/auth/"
 cp -R server/{Cargo.toml,Cargo.lock,src,migrations,package.json,package-lock.json} "$tmp/server/"
 # Compile once with --locked. Both Wrangler commands must use that same module.
@@ -120,6 +120,7 @@ for target in "${targets[@]}"; do
     jq -e --arg target "$target" '
         .status=="preview_only" and .target==$target and .actions_performed==[] and
         (.capabilities | index("small_group_countdown") != null) and
+        (.capabilities | index("group_plaza") != null) and
         (.verified_files|length)==7 and .file_limits.resumable==true and .file_limits.max_file_size_bytes>0 and
         [.verified_files[] | select(.target!=null) | .target]==["linux-x86_64","linux-aarch64"] and
         .package==("/releases/"+.version+"/MuseLink-"+.version+"-"+$target+".tar.gz")
@@ -145,16 +146,18 @@ for target in "${targets[@]}"; do
     check_cache "$package_path" 'public, max-age=300, must-revalidate, no-transform' static
 done
 check_cache /join 'no-store, no-transform'
+check_cache /plaza 'private, no-cache, no-transform'
+check_cache /v1/plaza 'no-store, no-transform'
 check_cache / 'private, no-cache, no-transform'
 for guide in SKILL.md SKILL.zh-CN.md; do
     check_cache "/$guide" 'no-cache, no-transform' static
     get_public "$origin/$guide" | cmp - "skills/muselink/$guide"
 done
-for asset in brand.svg chat.svg invitation.svg site.css portal.css; do
+for asset in brand.svg chat.svg invitation.svg site.css plaza.css plaza.js portal.css; do
     check_cache "/$asset" 'public, max-age=0, must-revalidate, no-transform' static
     get_public "$origin/$asset" | cmp - "server/public/$asset"
 done
-for page in / /join; do
+for page in / /join /plaza; do
     for prefs in 'zh-Hans, en;q=0.5' 'fr, en' 'ja' 'zh;q=0.1, en-US;q=0.9' 'en;q=0, *;q=1'; do
         language=en
         [[ "$prefs" != zh-Hans* && "$prefs" != 'en;q=0, *;q=1' ]] || language=zh-CN
@@ -164,7 +167,14 @@ for page in / /join; do
         grep -Fiq "style-src 'self'" "$tmp/headers"
         grep -Fq "<html lang=\"$language\">" "$tmp/page"
         grep -Fq 'href="/site.css"' "$tmp/page"
-        if grep -Eiq '<script([[:space:]>])|\{\{' "$tmp/page"; then exit 1; fi
+        if grep -Fq '{{' "$tmp/page"; then exit 1; fi
+        if [[ "$page" == /plaza ]]; then
+            grep -Fq 'src="/plaza.js" defer' "$tmp/page"
+            grep -Fq 'href="/plaza.css"' "$tmp/page"
+            grep -Fiq "script-src 'self'" "$tmp/headers"
+        elif grep -Eiq '<script([[:space:]>])' "$tmp/page"; then
+            exit 1
+        fi
     done
     get_public -H 'Accept-Language: en' "$origin$page?lang=zh-CN" > "$tmp/page"
     grep -Fq '<html lang="zh-CN">' "$tmp/page"
@@ -174,6 +184,7 @@ tests=(cargo test --locked --manifest-path client/Cargo.toml --test local_cloudf
 "${tests[@]}" -- --list > "$tmp/scenarios"
 [[ "$(grep -c ': test$' "$tmp/scenarios")" -ge 29 ]]
 required_scenarios=(
+    plaza::plaza_owner_listing_and_live_updates
     governance::exact_group_lookup_separates_membership_from_discovery
     chat::v2_chat_sources_aliases_mentions_and_same_group_replies
     v2_runtime_rotation_keeps_progress_and_expires_the_old_device

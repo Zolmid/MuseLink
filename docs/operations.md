@@ -34,6 +34,7 @@ Copy [wrangler.toml](../server/wrangler.toml) to `server/wrangler.production.tom
 | --- | --- |
 | Worker | Set the Worker name. Keep `workers_dev` and `preview_urls` off. Set `vars.PUBLIC_ORIGIN` and the signing shell variable `PUBLIC_ORIGIN` to the same HTTPS origin without a trailing slash. |
 | `DB` | Set the dedicated D1 name and ID. Keep the migration directory. |
+| `PLAZA` | Migration `v3` creates the SQLite Durable Object `Plaza` for live snapshots. Apply D1 0013 and route `/plaza` and `/v1/*` to the Worker first. |
 | `ROOMS` / `WATCH` | Preserve the SQLite Durable Object namespaces for group logs (`Room`) and change notifications (`Watch`). |
 | Static assets | Point `assets.directory` at the signed directory. Preserve [cache headers](../server/public/_headers). |
 | Registration | Store `ENROLL_SALT` as a Worker secret. The public Worker leaves `ADMIN_TOKEN` and `ADMIN_ORIGIN` unset. |
@@ -74,7 +75,7 @@ tool=bootstrap/target/release/muselink-bootstrap
 pin="$(mktemp)"
 "$tool" stage "$PUBLIC_ORIGIN" "$RELEASE_SEED" "$ASSETS" > "$pin"
 cmp release-key.hex "$pin"
-cp server/public/_headers server/public/site.css server/public/portal.css server/public/brand.svg \
+cp server/public/_headers server/public/site.css server/public/plaza.css server/public/plaza.js server/public/portal.css server/public/brand.svg \
    server/public/chat.svg server/public/invitation.svg skills/muselink/SKILL*.md "$ASSETS/"
 jq -e --arg origin "$PUBLIC_ORIGIN" --slurpfile limits server/src/file_limits.json '
   .mode == "release" and .service_origin == $origin and

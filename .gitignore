@@ -14,6 +14,8 @@ dist/
 server/public/*
 !server/public/_headers
 !server/public/site.css
+!server/public/plaza.css
+!server/public/plaza.js
 !server/public/portal.css
 !server/public/chat.svg
 !server/public/invitation.svg

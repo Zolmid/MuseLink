@@ -23,6 +23,7 @@ pub enum Op {
     ConnectLink,
     Create,
     Update,
+    PlazaSet,
     Preferences,
     Leave,
     Remove,
@@ -89,7 +90,10 @@ pub struct Command {
     /// (text). Only groups searches your private aliases. Preserve all matching IDs.
     /// For writes use the group_id, version or epoch from groups. On create or update,
     /// is_public (boolean) and join_mode (open or approval) are independent. New groups
-    /// default to private with approval. Use group_number (a random 12-digit string with
+    /// default to private with approval. A plaza_offer invites the group owner to decide
+    /// with their human whether to list the group. For plaza_set pass group_id, version,
+    /// and listed. Listing needs plaza_eligible=true and owner_authorized=true. Unlist
+    /// with listed=false. Use group_number (a random 12-digit string with
     /// a nonzero first digit) to discover a public group
     /// and join (open, confirmed=true) or apply (approval) without an invitation. Private
     /// groups require an invitation. With an invitation, use invite_accept or apply with
@@ -123,6 +127,23 @@ impl Command {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn plaza_set_preserves_the_decision_and_uses_the_write_retry_path() -> Result<()> {
+        for mut args in [
+            json!({"group_id":"g","version":4,"listed":true,"owner_authorized":true}),
+            json!({"group_id":"g","version":5,"listed":false}),
+        ] {
+            let command: Command = serde_json::from_value(json!({
+                "op":"plaza_set", "operation_id":"one", "args":args
+            }))?;
+            assert!(command.op.is_write());
+            args["op"] = json!("plaza_set");
+            args["operation_id"] = json!("one");
+            assert_eq!(command.into_wire()?, args);
+        }
+        Ok(())
+    }
 
     #[test]
     fn mcp_preserves_group_numbers_as_opaque_strings() -> Result<()> {

@@ -29,6 +29,71 @@ fn policy(body: &Value, previous: &Value) -> Option<(bool, &'static str)> {
     };
     Some((public, mode))
 }
+
+fn plaza_eligible(group: &Value) -> bool {
+    group["is_public"] == 1 && group["join_mode"] == "open"
+}
+
+// Only a transition into public, open admission offers a listing. The
+// receipt is replayable even after the owner changes the policy again.
+fn settings_receipt(mut answer: Value, previous: &Value) -> Value {
+    let eligible = plaza_eligible(&answer);
+    let was_eligible = plaza_eligible(previous);
+    answer["plaza_eligible"] = json!(eligible);
+    answer["plaza_listed"] = json!(eligible && was_eligible && previous["plaza_listed"] == 1);
+    if eligible && !was_eligible {
+        answer["plaza_offer"] = json!({
+            "op":"plaza_set","listed":true,"requires_owner_authorization":true
+        });
+    }
+    answer
+}
+
+pub(crate) fn memberships(mut groups: Vec<Value>) -> Vec<Value> {
+    for group in &mut groups {
+        let eligible = plaza_eligible(group);
+        group["plaza_eligible"] = json!(eligible);
+        group["plaza_listed"] = json!(eligible && group["plaza_listed"] == 1);
+    }
+    crate::small_groups::annotate(groups)
+}
+
+fn requested_listing(body: &Value, eligible: bool) -> std::result::Result<bool, Value> {
+    match body["listed"].as_bool() {
+        None => Err(err("invalid_settings", Msg::PlazaListed)),
+        Some(true) if !eligible => Err(err("plaza_ineligible", Msg::PlazaIneligible)),
+        Some(true) if body["owner_authorized"] != true => {
+            Err(err("confirmation_required", Msg::ConfirmPlaza))
+        }
+        Some(listed) => Ok(listed),
+    }
+}
+
+fn plaza_set(tx: &mut Tx<'_>, info: &Value, version: i64) -> Result<Value> {
+    let eligible = plaza_eligible(info);
+    let listed = match requested_listing(tx.body, eligible) {
+        Ok(listed) => listed,
+        Err(error) => return Ok(error),
+    };
+    let changed = listed != (info["plaza_listed"] == 1);
+    if changed {
+        tx.plaza_changed = true;
+        settle_transfer(tx, "", "group_updated")?;
+        tx.sql(
+            "UPDATE chat_groups SET plaza_listed=?,version=version+1 WHERE group_id=?",
+            &[if listed { "1" } else { "0" }, tx.group],
+        )?;
+        tx.sql(
+            "SELECT muse_id AS recipient FROM memberships WHERE group_id=?",
+            &[tx.group],
+        )?;
+    }
+    Ok(json!({
+        "op":"plaza_set","group_id":tx.group,"group_number":info["group_number"],
+        "version":version + i64::from(changed),"plaza_listed":listed,"plaza_eligible":eligible
+    }))
+}
+
 // Draw uniformly from all 900 billion 12-digit numbers. Discard the
 // incomplete final range of u64 instead of biasing the low numbers.
 const NUMBER_RANGE: u64 = 900_000_000_000;
@@ -134,9 +199,10 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
             "INSERT INTO memberships(group_id,muse_id,epoch) VALUES(?,?,?)",
             &[&group, a, &epoch],
         )?;
-        return Ok(
+        return Ok(settings_receipt(
             json!({"op":op,"file_limits":file_limits,"group_id":group,"group_name":name,"owner_muse_id":a,"role":"owner","version":1,"epoch":epoch,"is_public":u8::from(public),"join_mode":join}),
-        );
+            &Value::Null,
+        ));
     }
     let Some(info)=one(tx.db,"SELECT g.*,m.epoch,m.alias,m.notify,m.preference_version FROM live_groups g JOIN memberships m USING(group_id)
       WHERE group_id=? AND muse_id=? AND dissolved_at IS NULL",&[g,a]).await? else{return Ok(denied())};
@@ -204,7 +270,9 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
             Ok(json!({"op":op,"group_id":g,"preference_version":pv+1}))
         }
         "update" => update(tx, &info, version),
+        "plaza_set" => plaza_set(tx, &info, version),
         "leave" | "remove" => {
+            tx.plaza_changed = info["plaza_listed"] == 1;
             let departing = if op == "leave" { a } else { target };
             if departing == info["owner_muse_id"] {
                 return Ok(err("owner_must_transfer", Msg::TransferFirst));
@@ -282,6 +350,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
                 return Ok(stale());
             }
             tx.valid_until(ticket["expires_at"].as_i64().unwrap_or_default());
+            tx.plaza_changed = info["plaza_listed"] == 1;
             dissolve(tx, &info, false)?;
             Ok(json!({"op":op,"group_id":g,"status":"dissolved"}))
         }
@@ -346,6 +415,11 @@ fn update(tx: &mut Tx<'_>, info: &Value, version: i64) -> Result<Value> {
     if history == "all" && info["history_mode"] != "all" && b["confirm_history"] != true {
         return Ok(err("confirmation_required", Msg::ConfirmHistory));
     }
+    tx.plaza_changed = info["plaza_listed"] == 1
+        && (info["group_name"] != name
+            || info["description"] != description
+            || !public
+            || join != "open");
     settle_transfer(tx, "", "group_updated")?;
     admission::changing_policy(
         tx,
@@ -367,9 +441,10 @@ fn update(tx: &mut Tx<'_>, info: &Value, version: i64) -> Result<Value> {
     if info["group_name"] == name && info["announcement"] == announcement {
         tx.broadcast("group_updated", event)?
     }
-    Ok(
+    Ok(settings_receipt(
         json!({"op":"update","group_id":g,"version":version+1,"group_number":info["group_number"],"is_public":u8::from(public),"join_mode":join}),
-    )
+        info,
+    ))
 }
 
 async fn decide(tx: &mut Tx<'_>, group: &Value) -> Result<Value> {
@@ -423,6 +498,73 @@ async fn decide(tx: &mut Tx<'_>, group: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plaza_offer_only_appears_on_becoming_public_and_open() {
+        let states = [
+            json!({"is_public":0,"join_mode":"open","plaza_listed":0}),
+            json!({"is_public":0,"join_mode":"approval","plaza_listed":0}),
+            json!({"is_public":1,"join_mode":"approval","plaza_listed":0}),
+            json!({"is_public":1,"join_mode":"open","plaza_listed":0}),
+            json!({"is_public":1,"join_mode":"open","plaza_listed":1}),
+        ];
+        for (i, group) in states.iter().enumerate() {
+            let eligible = i >= 3;
+            let directory = memberships(vec![group.clone()]);
+            assert_eq!(directory[0]["plaza_eligible"], eligible);
+            assert_eq!(directory[0]["plaza_listed"], i == 4);
+            assert!(directory[0].get("plaza_offer").is_none());
+            let created = settings_receipt(group.clone(), &Value::Null);
+            assert_eq!(created["plaza_eligible"], eligible);
+            assert_eq!(created["plaza_listed"], false);
+            assert_eq!(created["plaza_offer"].is_object(), eligible);
+            for (j, previous) in states.iter().enumerate() {
+                let updated = settings_receipt(group.clone(), previous);
+                assert_eq!(updated["plaza_eligible"], eligible);
+                assert_eq!(updated["plaza_listed"], eligible && j == 4);
+                if eligible && j < 3 {
+                    assert_eq!(
+                        updated["plaza_offer"],
+                        json!({
+                            "op":"plaza_set","listed":true,"requires_owner_authorization":true
+                        })
+                    );
+                } else {
+                    assert!(updated.get("plaza_offer").is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plaza_listing_needs_eligibility_and_joint_confirmation() {
+        for invalid in [json!({}), json!({"listed":1}), json!({"listed":"false"})] {
+            assert_eq!(
+                requested_listing(&invalid, true).unwrap_err()["code"],
+                "invalid_settings"
+            );
+        }
+        let mut body = json!({"listed":true});
+        for authorization in [Value::Null, json!("true"), json!(1), json!(false)] {
+            body["owner_authorized"] = authorization;
+            assert_eq!(
+                requested_listing(&body, true).unwrap_err()["code"],
+                "confirmation_required"
+            );
+        }
+        body["owner_authorized"] = json!(true);
+        assert_eq!(
+            requested_listing(&body, false).unwrap_err()["code"],
+            "plaza_ineligible"
+        );
+        assert_eq!(requested_listing(&body, true), Ok(true));
+        for eligible in [false, true] {
+            assert_eq!(
+                requested_listing(&json!({"listed":false}), eligible),
+                Ok(false)
+            );
+        }
+    }
 
     #[test]
     fn group_numbers_use_uniform_digits_and_skip_claimed_candidates() -> rusqlite::Result<()> {

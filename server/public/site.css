@@ -126,8 +126,14 @@ footer { flex-wrap: wrap; border-top: 1px solid var(--line); padding: 12px 0 24p
   .join .prompt { gap: 12px }
   .join .prompt h2 { font-size: 19px }
 }
+@media (max-width: 550px) {
+  nav .guide { display: none }
+}
 @media (max-width: 450px) {
   nav { gap: 14px }
   nav .source { display: none }
   .language { gap: 4px }
+}
+@media (max-width: 365px) {
+  nav { gap: 10px; font-size: 12px }
 }

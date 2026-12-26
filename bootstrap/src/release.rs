@@ -28,7 +28,7 @@ pub fn runtime_target(os: &str, arch: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-const CAPABILITIES: [&str; 20] = [
+const CAPABILITIES: [&str; 21] = [
     "groups",
     "personal_inbox",
     "history",
@@ -45,6 +45,7 @@ const CAPABILITIES: [&str; 20] = [
     "locale_zh_cn",
     "client_update",
     "group_numbers",
+    "group_plaza",
     "independent_group_approval",
     "file_transfers",
     "owner_approved_setup",

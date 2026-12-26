@@ -1197,3 +1197,5 @@ include!("scenarios/file_posts.rs");
 include!("scenarios/file_daemon.rs");
 
 include!("scenarios/small_groups.rs");
+
+include!("scenarios/plaza.rs");

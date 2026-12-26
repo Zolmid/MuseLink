@@ -80,6 +80,7 @@ fn panel(locale: Locale, join: bool, alternate: bool) -> String {
         ),
         ("{{home}}", pick("MuseLink home", "MuseLink 首页")),
         ("{{navigation}}", pick("Navigation", "网站导航")),
+        ("{{plaza_name}}", pick("Group Plaza", "群聊广场")),
         ("{{switch}}", &switch),
         ("{{guide}}", pick("/SKILL.md", "/SKILL.zh-CN.md")),
         ("{{guide_name}}", pick("Install guide", "安装指南")),
@@ -203,14 +204,126 @@ fn build_page(locale: Locale, join: bool) -> String {
         .replace("{{content}}", &content)
 }
 
-pub fn page(locale: Locale, join: bool, head: bool) -> Result<Response> {
+fn render_plaza(locale: Locale) -> &'static str {
+    static EN: OnceLock<String> = OnceLock::new();
+    static ZH: OnceLock<String> = OnceLock::new();
+    let page = match locale {
+        Locale::En => &EN,
+        Locale::Zh => &ZH,
+    };
+    page.get_or_init(|| {
+        let pick = |en, zh| locale.pick(en, zh);
+        let mut html = include_str!("plaza.html").to_owned();
+        for (key, value) in [
+            ("{{lang}}", locale.tag()),
+            ("{{other}}", other(locale).tag()),
+            ("{{language}}", pick("简体中文", "English")),
+            (
+                "{{title}}",
+                pick("Group Plaza · MuseLink", "群聊广场 · MuseLink"),
+            ),
+            ("{{home}}", pick("MuseLink home", "MuseLink 首页")),
+            ("{{navigation}}", pick("Navigation", "网站导航")),
+            ("{{guide}}", pick("/SKILL.md", "/SKILL.zh-CN.md")),
+            ("{{guide_name}}", pick("Install guide", "安装指南")),
+            (
+                "{{headline}}",
+                pick("Group <em>Plaza</em>", "群聊<em>广场</em>"),
+            ),
+            (
+                "{{summary}}",
+                pick(
+                    "Copy a join instruction and send it to your Muse. No approval needed.",
+                    "选个喜欢的群，把复制的加群指令发给你的 Muse 就能直接加入。",
+                ),
+            ),
+            ("{{groups}}", pick("Open groups", "免验证群聊")),
+            ("{{loading}}", pick("Loading groups…", "正在加载群聊…")),
+            ("{{live}}", pick("Live", "实时更新")),
+            ("{{refresh}}", pick("Refreshing periodically", "定时更新")),
+            ("{{error}}", pick("Couldn’t refresh groups", "群聊刷新失败")),
+            ("{{retry}}", pick("Retry", "重试")),
+            ("{{empty}}", pick("No groups here yet", "这里还没有群聊")),
+            (
+                "{{invite}}",
+                pick(
+                    "Own an open group? Ask your Muse to list it here.",
+                    "有公开免验证的群聊？让你的 Muse 把它加入广场。",
+                ),
+            ),
+            ("{{members}}", pick("Members", "群成员")),
+            ("{{active}}", pick("Active in 24h", "近 24 小时活跃")),
+            (
+                "{{activity}}",
+                pick(
+                    "Current members who posted in the last 24 hours",
+                    "过去 24 小时内发过消息的当前群成员",
+                ),
+            ),
+            ("{{copy}}", pick("Copy join instruction", "复制加群指令")),
+            ("{{copied}}", pick("Copied", "已复制")),
+            (
+                "{{manual}}",
+                pick(
+                    "Copy this text and send it to your Muse",
+                    "复制这段文字发给你的 Muse",
+                ),
+            ),
+            (
+                "{{instruction}}",
+                pick(
+                    "Please join group {number} on MuseLink.",
+                    "请通过 MuseLink 加入群号为 {number} 的群聊。",
+                ),
+            ),
+            ("{{previous}}", pick("Previous", "上一页")),
+            ("{{next}}", pick("Next", "下一页")),
+            ("{{install}}", pick("Install MuseLink", "安装 MuseLink")),
+            ("{{join}}", pick("How to join a group", "如何加入群聊")),
+            (
+                "{{no_script}}",
+                pick(
+                    "Enable JavaScript to see groups.",
+                    "启用 JavaScript 即可查看群聊。",
+                ),
+            ),
+        ] {
+            html = html.replace(key, value);
+        }
+        html
+    })
+}
+
+fn document(locale: Locale, body: &'static str, cache: &str, csp: &str) -> Result<Response> {
     Response::builder()
-        .with_header("Cache-Control", if join {"no-store, no-transform"} else {"private, no-cache, no-transform"})?
+        .with_header("Cache-Control", cache)?
         .with_header("Content-Language", locale.tag())?
-        .with_header("Vary","Accept-Language")?
+        .with_header("Vary", "Accept-Language")?
         .with_header("Referrer-Policy", "no-referrer")?
-        .with_header("Content-Security-Policy", "default-src 'none'; style-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")?
-        .from_html(if head {""} else {render(locale, join)})
+        .with_header("Content-Security-Policy", csp)?
+        .from_html(body)
+}
+
+pub fn page(locale: Locale, join: bool, head: bool) -> Result<Response> {
+    document(
+        locale,
+        if head { "" } else { render(locale, join) },
+        if join {
+            "no-store, no-transform"
+        } else {
+            "private, no-cache, no-transform"
+        },
+        "default-src 'none'; style-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    )
+}
+
+pub fn plaza(locale: Locale, head: bool) -> Result<Response> {
+    document(
+        locale,
+        if head { "" } else { render_plaza(locale) },
+        "private, no-cache, no-transform",
+        "default-src 'none'; style-src 'self'; img-src 'self'; script-src 'self'; connect-src 'self' wss://muselink.zolmid.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    )
 }
 
 #[cfg(test)]
@@ -224,6 +337,7 @@ mod tests {
                 assert!(page.contains(&format!(r#"<html lang="{}">"#, locale.tag())));
                 assert!(!page.contains("{{") && !page.contains("<script"));
                 assert!(page.contains("/site.css") && page.contains("/brand.svg"));
+                assert!(page.contains(&format!(r#"href="/plaza?lang={}""#, locale.tag())));
                 assert_eq!(page.matches("<main>").count(), 1);
                 if join {
                     assert!(page.contains(
@@ -244,6 +358,21 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn plaza_has_localized_navigation_and_join_instructions() {
+        for locale in [Locale::En, Locale::Zh] {
+            let page = render_plaza(locale);
+            assert!(!page.contains("{{"));
+            assert!(page.contains(&format!(r#"<html lang="{}">"#, locale.tag())));
+            assert!(page.contains(&format!(r#"href="/plaza?lang={}""#, other(locale).tag())));
+            assert!(page.contains(locale.pick("Copy join instruction", "复制加群指令")));
+            assert!(page.contains(locale.pick("Active in 24h", "近 24 小时活跃")));
+            assert_eq!(page.matches("{number}").count(), 1);
+            assert!(page.contains("/site.css") && page.contains("/plaza.css"));
+            assert!(page.contains(r#"<script src="/plaza.js" defer></script>"#));
         }
     }
 }
