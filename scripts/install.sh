@@ -37,8 +37,12 @@ cleanup() {
 trap cleanup EXIT
 cd "$work"
 fetch() {
-    local status
-    status="$(curl -q --proto '=https' --silent --show-error --fail --connect-timeout 15 --max-time 180 --retry 2 --retry-max-time 240 \
+    local status timeout=180
+    # Allow a slow, progressing archive download to finish. Leave metadata
+    # checks short and retry stalled transfers without waiting for the cap.
+    if (( $3 > 65536 )); then timeout=900; fi
+    status="$(curl -q --proto '=https' --silent --show-error --fail --connect-timeout 15 \
+        --max-time "$timeout" --speed-limit 1 --speed-time 120 --retry 2 --retry-max-time 240 \
         --max-filesize "$3" --output "$2" --write-out '%{http_code}' "$service$1")"
     [[ "$status" == 200 ]] || fail "HTTP $status for $1" "下载 $1 返回 HTTP $status"
 }
