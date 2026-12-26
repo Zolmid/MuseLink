@@ -12,9 +12,9 @@ plan="$(printf '%s\n' "$installer" | bash -s -- --preview)" &&
 printf '%s\n' "$plan" | jq .
 ```
 
-安装器自动验证发行包。`preview_only` 列出版本、安装路径和可选操作。向主人说明本次安装、配对、凭据保存、服务及工具接入范围，获得授权后执行对应操作。
+安装器用内置公钥验证清单、安装包和模板。`preview_only` 不改动安装。读取结果中的 `guide`，向主人说明版本和本次涉及的操作，包括安装、配对与凭据保存、常驻服务、hook 和 MCP。一次授权可以涵盖所选操作。
 
-在同一 Bash 会话中安装。
+获得安装授权后，在同一 Bash 会话中执行。
 
 ```bash
 digest="$(printf '%s\n' "$plan" | jq -er '.manifest_sha256')" &&

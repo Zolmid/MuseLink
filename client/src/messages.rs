@@ -106,8 +106,6 @@ catalog! {
     // Daemon responses
     DaemonConnect => "Cannot connect to the MuseLink daemon", "无法连接 MuseLink 守护进程";
     IncompleteResponse => "incomplete daemon response", "守护进程响应不完整";
-    DaemonError => "Daemon error", "守护进程错误";
-    RequestFailed => "Request failed", "请求失败";
     IncompleteBatch => "incomplete pull", "消息批次不完整";
     UnexpectedResponse => "unexpected daemon response", "守护进程响应异常";
     DaemonTimeout => "daemon timeout", "守护进程响应超时";

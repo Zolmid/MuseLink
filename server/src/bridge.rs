@@ -3,7 +3,7 @@
 use crate::control::{Tx, err, field, id, now, one, rows};
 use crate::messages::Msg;
 use serde_json::{Value, json};
-use worker::{Result, Url};
+use worker::{D1Database, Result, Url};
 
 // Use the current_connection partial index. Leaving a group ends the private
 // handoff but does not change an official result reported by either Muse.
@@ -148,6 +148,112 @@ fn view(row: &Value, actor: &str, at: i64) -> Value {
     }
     value
 }
+// Hints describe the official observation available to this side. They
+// neither start a native action nor infer that a missing report is a refusal.
+fn describe(mut answer: Value, row: &Value) -> Value {
+    let (tool, message) = match field(&answer, "status") {
+        "expired" => (None, Msg::HandoffExpired),
+        "pending" => (None, Msg::Unconfirmed),
+        "unknown" => (Some("connection.list"), Msg::OfficialUnknown),
+        "verified" if answer["official_status"] == "both_reported_connected" => {
+            let msg = if answer["official_connection_id"].is_string() {
+                Msg::Connected
+            } else {
+                Msg::ConnectionId
+            };
+            (Some("connection.get"), msg)
+        }
+        "official" if answer["handoff_closed"] == true => (None, Msg::HandoffClosed),
+        "official" => {
+            let list = Some("connection.list");
+            match field(&answer, "my_report") {
+                "pending" => (list, Msg::OfficialPending),
+                "unknown" => (list, Msg::OfficialUnknown),
+                "connected" => (list, Msg::OneReported),
+                "unreported"
+                    if answer["method"] == "name"
+                        && row["a_state"] == "unreported"
+                        && row["c_state"] == "unreported" =>
+                {
+                    let msg = if answer["side"] == "initiator" {
+                        Msg::NameReady
+                    } else {
+                        Msg::NamePending
+                    };
+                    (list, msg)
+                }
+                "unreported"
+                    if answer["method"] == "link"
+                        && answer["side"] == "recipient"
+                        && row["link"].is_string() =>
+                {
+                    let msg = if answer["official_link"].is_string() {
+                        Msg::LinkAvailable
+                    } else {
+                        answer["retrieve_with"] = json!("connect_link");
+                        Msg::LinkReady
+                    };
+                    (Some("connection.invite accept"), msg)
+                }
+                _ => (list, Msg::Unconfirmed),
+            }
+        }
+        _ => return answer,
+    };
+    if let Some(tool) = tool {
+        answer["next_tool"] = json!(tool);
+    }
+    answer["message"] = json!(message.en());
+    answer
+}
+
+async fn connection(db: &D1Database, group: &str, actor: &str, rid: &str) -> Result<Option<Value>> {
+    one(
+        db,
+        "SELECT c.*, EXISTS(SELECT 1 FROM live_groups WHERE group_id=?2) AS group_live
+         FROM connections c WHERE request_id=?1 AND group_id=?2 AND (initiator=?3 OR target_muse_id=?3)",
+        &[rid, group, actor],
+    ).await
+}
+
+// Keep the original operation result. Only an open handoff could replay
+// obsolete instructions, so only those retries read the current request.
+pub async fn replay(db: &D1Database, actor: &str, answer: Value) -> Result<Value> {
+    let row = if answer["status"] == "official" {
+        connection(
+            db,
+            field(&answer, "group_id"),
+            actor,
+            field(&answer, "request_id"),
+        )
+        .await?
+    } else {
+        None
+    };
+    Ok(replay_at(answer, row.as_ref(), actor, now()))
+}
+
+fn replay_at(mut answer: Value, row: Option<&Value>, actor: &str, at: i64) -> Value {
+    if let Some(fields) = answer.as_object_mut() {
+        for key in ["next_tool", "retrieve_with", "message"] {
+            fields.remove(key);
+        }
+    }
+    if answer["status"] == "official" {
+        let current = row.map(|r| view(r, actor, at)).unwrap_or_default();
+        if current["version"] != answer["version"]
+            || current["status"] != "official"
+            || (current["handoff_closed"] == true && answer["handoff_closed"] != true)
+        {
+            answer["stale"] = json!(true);
+            answer["message"] = json!(Msg::OldReceipt.en());
+            return answer;
+        }
+        answer["handoff_closed"] = current["handoff_closed"].clone();
+    }
+    describe(answer, row.unwrap_or(&Value::Null))
+}
+
 // Restore only the caller's own previously matched IDs after a VM change.
 // Verified records outlive group membership. They are not live presence data.
 pub async fn history(tx: &Tx<'_>) -> Result<Value> {
@@ -184,7 +290,7 @@ pub async fn history(tx: &Tx<'_>) -> Result<Value> {
         .collect();
     Ok(
         json!({"op":"connect_history","items":items,"next_after_id":next,
-        "requires_official_recheck":true}),
+        "requires_official_recheck":true,"next_tool":"connection.list","message":Msg::ConnectionHistory.en()}),
     )
 }
 
@@ -225,12 +331,9 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
         );
     }
     let rid = field(b, "request_id");
-    let Some(row) = one(
-        tx.db,
-        "SELECT c.*, EXISTS(SELECT 1 FROM live_groups WHERE group_id=?2) AS group_live
-         FROM connections c WHERE request_id=?1 AND group_id=?2 AND (initiator=?3 OR target_muse_id=?3)",
-        &[rid,g,a],
-    ).await? else {return Ok(forbidden())};
+    let Some(row) = connection(tx.db, g, a, rid).await? else {
+        return Ok(forbidden());
+    };
     let mut result = view(&row, a, now());
     result["op"] = json!(op);
     if op == "connect_status" {
@@ -247,7 +350,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
             Some(_) => "retired",
             None => "unknown",
         });
-        return Ok(result);
+        return Ok(describe(result, &row));
     }
     let peer = field(&result, "peer_muse_id").to_owned();
     let sender = row["initiator"] == a;
@@ -263,7 +366,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
             return Ok(forbidden());
         }
         result["official_link"] = row["link"].clone();
-        return Ok(result);
+        return Ok(describe(result, &row));
     }
     if result["version"] != b["version"]
         || !matches!(field(&result, "status"), "pending" | "official")
@@ -327,16 +430,66 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
     )?;
     result["status"] = json!(status);
     result["version"] = json!(next);
+    if status == "official" && op == "connect_decide" {
+        result["handoff_closed"] = json!(false);
+    }
     if status == "verified" {
         result["requires_official_recheck"] = json!(true);
         result["official_status"] = json!("both_reported_connected");
     }
-    Ok(result)
+    Ok(describe(result, &row))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn shown(row: &Value, actor: &str, at: i64) -> Value {
+        describe(view(row, actor, at), row)
+    }
+
+    #[test]
+    fn old_receipts_keep_current_hints_but_never_restart_a_retired_handoff() {
+        let row = json!({"initiator":"a","target_muse_id":"c","group_live":1,"version":2,
+            "status":"official","method":"link","link":"https://pair.invalid/one","handoff_closed":0,
+            "a_state":"unreported","c_state":"unreported","expires_at":50});
+        let receipt = json!({"op":"connect_decide","status":"official","version":2,
+            "side":"recipient","method":"link","my_report":"unreported","next_tool":"old",
+            "retrieve_with":"connect_link","message":"old"});
+        let active = replay_at(receipt.clone(), Some(&row), "c", 49);
+        assert_eq!(active["retrieve_with"], "connect_link");
+        assert_eq!(active["next_tool"], "connection.invite accept");
+        assert_eq!(active["message"], Msg::LinkReady.en());
+        assert!(active.get("official_link").is_none());
+        let mut newer = row.clone();
+        newer["version"] = json!(3);
+        let mut closed = row.clone();
+        closed["group_live"] = json!(0);
+        for (row, now) in [
+            (None, 49),
+            (Some(&row), 50),
+            (Some(&newer), 49),
+            (Some(&closed), 49),
+        ] {
+            let stale = replay_at(receipt.clone(), row, "c", now);
+            assert_eq!(stale["version"], 2);
+            assert_eq!(stale["status"], "official");
+            assert_eq!(stale["stale"], true);
+            assert_eq!(stale["message"], Msg::OldReceipt.en());
+            assert!(stale.get("next_tool").is_none());
+            assert!(stale.get("retrieve_with").is_none());
+        }
+        let confirmed = replay_at(
+            json!({"op":"connect_report","status":"verified",
+            "official_status":"both_reported_connected","next_tool":"old"}),
+            None,
+            "a",
+            51,
+        );
+        assert_eq!(confirmed["next_tool"], "connection.get");
+        assert_eq!(confirmed["message"], Msg::ConnectionId.en());
+        assert!(confirmed.get("official_connection_id").is_none());
+    }
+
     #[test]
     fn incomplete_legacy_match_exposes_no_id_or_confirmation_on_either_side() {
         let row = json!({
@@ -353,10 +506,10 @@ mod tests {
             incomplete[key] = value;
             for actor in ["a", "c"] {
                 assert!(matched_contact(&incomplete, actor).is_none());
-                let visible = view(&incomplete, actor, 1);
+                let visible = shown(&incomplete, actor, 1);
                 assert_eq!(visible["status"], "unknown");
                 assert_eq!(visible["official_status"], "unverified");
-                assert!(visible.get("next_tool").is_none());
+                assert_eq!(visible["next_tool"], "connection.list");
                 assert!(visible.get("official_connection_id").is_none());
             }
         }
@@ -371,19 +524,21 @@ mod tests {
         });
         assert_eq!(view(&row, "c", 49)["status"], "cancelled");
         row["status"] = json!("official");
-        let current = view(&row, "a", 49);
+        let current = shown(&row, "a", 49);
         assert_eq!(current["status"], "official");
         assert_eq!(current["handoff_closed"], true);
         assert_eq!(current["official_status"], "unverified");
+        assert!(current.get("next_tool").is_none());
+        assert_eq!(current["message"], Msg::HandoffClosed.en());
         row["status"] = json!("verified");
         row["a_state"] = json!("connected");
         row["c_state"] = json!("connected");
         row["a_official_id"] = json!("own");
         row["c_official_id"] = json!("peer");
-        let history = view(&row, "a", 51);
+        let history = shown(&row, "a", 51);
         assert_eq!(history["requires_official_recheck"], true);
         assert_eq!(history["official_connection_id"], "own");
-        assert!(history.get("next_tool").is_none());
+        assert_eq!(history["next_tool"], "connection.get");
     }
 
     #[test]
@@ -397,10 +552,18 @@ mod tests {
             for state in ["unreported", "pending", "unknown", "connected"] {
                 row[key] = json!(state);
                 for side in ["a", "c"] {
-                    let current = view(&row, side, 49);
+                    let current = shown(&row, side, 49);
                     assert_eq!(current["status"], "official");
                     assert_eq!(current["official_status"], "unverified");
-                    assert!(current.get("next_tool").is_none());
+                    assert_eq!(current["next_tool"], "connection.list");
+                    let hint = match state {
+                        "unreported" if side == "a" => Msg::NameReady,
+                        "unreported" => Msg::NamePending,
+                        _ if side != actor => Msg::Unconfirmed,
+                        "pending" => Msg::OfficialPending,
+                        _ => Msg::OfficialUnknown,
+                    };
+                    assert_eq!(current["message"], hint.en());
                     let expected = if side != actor {
                         "unreported"
                     } else if state == "connected" {
@@ -413,7 +576,7 @@ mod tests {
             }
             row[key] = json!("unreported");
         }
-        let expired = view(&row, "a", 50);
+        let expired = shown(&row, "a", 50);
         assert_eq!(expired["status"], "expired");
         assert_eq!(expired["official_status"], "unverified");
         assert!(expired.get("next_tool").is_none());

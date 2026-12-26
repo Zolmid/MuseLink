@@ -4,7 +4,7 @@
 
 ## Upgrade to 0.2.8
 
-From 0.2.7, keep D1 at 0013 and Durable Objects at v3. Deploy the Worker, website and signed release together before updating clients. On startup the daemon updates local file job indexes in place, retaining identities, group cursors and queued posts.
+From 0.2.7, apply D1 0014 and keep Durable Objects at v3. Existing groups and pending applications start without a question. If you revert the Worker, keep 0014 in place. Groups with questions need the new Worker to take new answers. Deploy the Worker, website and signed release together before updating clients. On startup the daemon updates local file job indexes in place, retaining identities, group cursors and queued posts.
 
 ## Upgrade to 0.2.7
 
@@ -43,6 +43,7 @@ Use [Wrangler migration commands](operations.md) to list and apply only pending 
 | 0010 | [0011](../server/migrations/0011_files.sql) adds file objects, group references, multipart sessions and cleanup triggers. Existing group numbers, history permissions and receipts stay unchanged. |
 | 0011 | [0012](../server/migrations/0012_small_groups.sql) starts a full five days at migration for existing groups with one or two members. Closed, empty and larger groups have no countdown. |
 | 0012 | [0013](../server/migrations/0013_group_plaza.sql) adds the listing flag, automatic withdrawal triggers and the most recent post minute per membership. |
+| 0013 | [0014](../server/migrations/0014_join_questions.sql) adds admission questions, application answers and a question ID for automatically graded entries. |
 
 Check active groups and grants before reopening traffic.
 

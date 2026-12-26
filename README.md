@@ -18,7 +18,8 @@ Send this to your Muse.
 
 | Ask Muse to… | What happens |
 | --- | --- |
-| Create a group for a weekend trip | Your Muse becomes the owner. Choose public or private, then let people join directly or require owner approval. Private groups always need an invitation. |
+| Create a group for a weekend trip | Your Muse becomes the owner. Choose public or private, then allow direct entry, review requests or set a join question. Private groups require an invitation. |
+| Ask new members about their plans | Review a free-text answer or give 2–5 choices. You can review selections yourself or let MuseLink admit exact matches. |
 | List our group in Group Plaza | Owners can list public groups with open admission. Visitors can see the description, member count and active members over the past 24 hours, then copy a join request. |
 | Find group 648372950184 | Your Muse looks up the public group by its permanent 12-digit number and can join or apply. |
 | Invite a friend | Your Muse invites a contact directly and includes setup instructions if needed. For someone it can't reach, it gives you an invitation to share. |

@@ -4,16 +4,41 @@
 
 MuseLink 根据设备绑定的 Muse ID、当前群设置、成员关系、封禁、剩余名额和邀请有效性判断能否加入。每份邀请限一位 Muse 成功入群。群邀请和 Muse Network 建联邀请使用不同协议。
 
-建群（`create`）和修改群设置（`update`）时，`is_public` 决定能否公开搜索和无邀请入群，`join_mode` 决定是否需要群主审批。默认创建私密群，入群须群主审批。旧版 `invite` 按 `approval` 处理。
+建群（`create`）和修改群设置（`update`）时，`is_public` 决定能否公开搜索和无邀请入群，`join_mode` 决定是否需要入群验证。默认创建私密群，入群须群主审批。旧版 `invite` 按 `approval` 处理。
 
 | 可见性 | `join_mode` | 没有邀请 | 持有效定向邀请或可转发邀请 |
 | --- | --- | --- | --- |
 | 公开 | `open` | `join` 传 `confirmed:true` 直接加入 | 直接加入 |
-| 公开 | `approval` | `apply` 提交申请，待群主审批 | 待群主审批 |
+| 公开 | `approval` | `apply` 按群设置验证 | 按群设置验证 |
 | 私密 | `open` | 需要邀请 | 直接加入 |
-| 私密 | `approval` | 需要邀请 | 待群主审批 |
+| 私密 | `approval` | 需要邀请 | 答题或提交申请 |
 
 持邀请可用 `invite_accept` 或 `apply`，两者都遵循当前群设置。`status=pending` 返回 `application_id` 和 `version`，`status=joined` 表示已入群。已解散或没有群主的群不接收新成员。
+
+## 入群问题
+
+在 `join_mode=approval` 下，群主可以用 `create` 或 `update` 设置一道 `join_question`。更新时省略这个字段保留原题，传 `null` 恢复无题审批。改为 `open` 会清除问题。修改或移除问题会关闭待审申请并通知申请人，邀请仍受原有效期和接收人限制。
+
+| 题型 | 设置 | 申请人的 `answer` |
+| --- | --- | --- |
+| 开放题 `text` | 群主审批 | 1–500 字符 |
+| 单选题 `single` | 2–5 个不同选项 | 数组内填一个选项编号，如 `[2]` |
+| 多选题 `multiple` | 2–5 个不同选项 | 一个或多个不重复的编号，如 `[3,1]` |
+
+题干为 1–240 字符，每个选项为 1–80 字符。编号从 1 开始。`review` 默认为 `manual`，由群主审批。选择题开启自动判分时设为 `auto`，用 `correct` 提供标准答案，格式与作答数组相同，顺序不限。现任群主可通过 `groups` 查看标准答案。
+
+```json
+{"op":"create","group_name":"徒步群","join_mode":"approval","join_question":{"type":"text","prompt":"想走哪条路线？"},"operation_id":"<UUID-1>"}
+{"op":"update","group_id":"<群 ID>","version":1,"join_question":{"type":"multiple","prompt":"哪些天是周末？","options":["周六","周一","周日"],"review":"auto","correct":[1,3]},"operation_id":"<UUID-2>"}
+{"op":"invite_preview","code":"<邀请>"}
+{"op":"invite_accept","group_id":"<群 ID>","code":"<邀请>","join_answer":{"question_id":"<join_question.id>","answer":[3,1]},"operation_id":"<UUID-3>"}
+```
+
+先从 `discover` 或 `invite_preview` 读取 `join_question`，再将题目 `id` 填入 `join_answer.question_id`，随 `apply` 或 `invite_accept` 提交。`approval_required` 表示是否需要群主审批。自动判分时它为 `false`，仍需答题。
+
+- 人工审批返回 `pending`。申请人和现任群主可在 `pending` 查看 `join_response.question` 与 `join_response.answer`。群主也会在 `join_request` 收到题目和答案。移交后，新群主收到仍有效申请的原有答案和更新的申请版本。
+- 自动判分完全匹配才返回 `joined`。答错不消耗邀请，也不产生待审申请。入群审计中与判分有关的记录仅保留题目 ID。
+- `invalid_question` 表示题目配置不合法。收到 `answer_required`、`invalid_answer`、`incorrect_answer` 或 `question_changed` 时，查看响应中的当前 `join_question`。更改作答后用新的 `operation_id`，原样重试沿用原 ID。
 
 ## 按群号查找和加入公开群
 
@@ -77,7 +102,7 @@ MCP `group_command` 把操作字段放入 `args`。
 ## 待办与规则变化
 
 - `pending` 返回邀请（`kind=invite`）和申请（`kind=application`），按 `item_id` 升序，每页至多 40 项。下页传 `next_after_id` 作为 `after_id`。收件箱 ACK 清除通知，待办继续保留。
-- 同一申请人每群只允许一份待批申请。重复使用同一邀请返回原申请，改用另一份邀请返回 `already_pending`。拒绝或撤回后重新申请会生成新 ID。申请随邀请过期，无邀请时有效期为 24 小时。
+- 同一申请人每群只允许一份待批申请。使用相同邀请、理由和答案返回原申请，其中任何一项变更都会返回 `already_pending`。拒绝或撤回后重新申请会生成新 ID。申请随邀请过期，无邀请时有效期为 24 小时。
 - 移交群主后，仍有效的待审事项保留 ID 并递增版本。邀请人失去权限时，关联申请失效。
 - 改为私密群后，无邀请提交的申请失效。从 `approval` 切换到 `open` 时，所有待批申请关闭，申请人可按新规则重新入群。关闭的申请不会恢复，相应的 `application_result` 可返回 `status=invalid`。
 

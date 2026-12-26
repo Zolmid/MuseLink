@@ -99,6 +99,13 @@ pub struct Command {
     /// groups require an invitation. With an invitation, use invite_accept or apply with
     /// group_id and either code or targeted invite_id. For invite_create and invite_reissue,
     /// channel is official or owner (default). Only official supports include_install=true.
+    /// Approval groups can set one join_question on create or update. Fields are type
+    /// (text, single or multiple), prompt (1–240 characters) and review (manual by default).
+    /// Choices use 2–5 distinct options (1–80 characters each). For review=auto add
+    /// correct, an array of 1-based choice numbers. Omit join_question on update to keep it,
+    /// or pass null to clear it. For apply or invite_accept, join_answer contains
+    /// question_id from the current join_question.id and answer (1–500 characters of
+    /// text or an array of distinct 1-based choices). Manual answers appear in join_response.
     #[serde(default)]
     pub args: BTreeMap<String, Value>,
 }
@@ -127,6 +134,45 @@ impl Command {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn mcp_keeps_nested_question_answers_and_explicit_removal() -> Result<()> {
+        for (op, mut args) in [
+            (
+                "create",
+                json!({"join_mode":"approval","join_question":{
+                "type":"multiple","prompt":"Choose","options":["A","B","C"],
+                "review":"auto","correct":[1,3]}}),
+            ),
+            (
+                "update",
+                json!({"group_id":"g","version":2,"join_question":null}),
+            ),
+            (
+                "update",
+                json!({"group_id":"g","version":3,"group_name":"New"}),
+            ),
+            (
+                "apply",
+                json!({"group_number":"123456789012","join_answer":{
+                "question_id":"q","answer":"你好"}}),
+            ),
+            (
+                "invite_accept",
+                json!({"invite_id":"i","join_answer":{
+                "question_id":"q","answer":[3,1]}}),
+            ),
+        ] {
+            let command: Command = serde_json::from_value(json!({
+                "op":op, "operation_id":"retry", "args":args
+            }))?;
+            assert!(command.op.is_write());
+            args["op"] = json!(op);
+            args["operation_id"] = json!("retry");
+            assert_eq!(command.into_wire()?, args);
+        }
+        Ok(())
+    }
 
     #[test]
     fn plaza_set_preserves_the_decision_and_uses_the_write_retry_path() -> Result<()> {

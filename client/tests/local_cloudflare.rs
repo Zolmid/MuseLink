@@ -967,6 +967,8 @@ impl Daemon {
 
 include!("scenarios/invites.rs");
 
+include!("scenarios/join_questions.rs");
+
 include!("scenarios/chat.rs");
 
 include!("scenarios/governance.rs");

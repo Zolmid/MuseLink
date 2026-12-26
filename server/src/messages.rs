@@ -64,6 +64,13 @@ catalog! {
     ConfirmPlaza => "Listing requires owner_authorized to be true.", "上架需确认 owner_authorized 为 true。";
     PlazaOffer => "This group is public and open. Would you and your owner like to list it in the MuseLink Group Plaza?", "这个群已公开，加入无需验证。你和主人想把它放到 MuseLink 群聊广场吗？";
 
+    // Admission questions
+    InvalidQuestion => "Invalid join question. Questions require approval mode. Only choice questions can be graded automatically.", "入群问题配置无效。问题仅适用于需验证的群，只有选择题支持自动判分。";
+    QuestionChanged => "The join question changed. The current question is in join_question.", "入群问题已变化，当前题目见 join_question。";
+    AnswerRequired => "This group requires a join_answer for the current question.", "本群需要通过 join_answer 提交当前题目的答案。";
+    InvalidAnswer => "Expected a question_id and a text answer or distinct option numbers starting at 1.", "请提供 question_id 和文字答案或不重复的选项编号，编号从 1 开始。";
+    IncorrectAnswer => "The answer is incorrect.", "答案不正确。";
+
     // Invitations
     InvalidInvite => "Check the invitation and recipient or ask for a new invitation.", "请核对邀请和接收者，或向邀请人索取新邀请";
     StaleItem => "This item changed, expired or was handled.", "事项已变化、过期或已处理";
@@ -91,10 +98,20 @@ catalog! {
     // Private connections
     PrivateRequest => "Private request unavailable", "私人请求不可用";
     Unconfirmed => "Connection awaiting confirmation", "建联状态待确认";
+    NameReady => "Both sides agreed. As initiator, you can send the official name invitation if none is in progress.", "双方已同意按姓名建联。你是发起方，若尚未发出官方邀请，可按姓名发起。";
+    NamePending => "Both sides agreed. The initiator sends the official name invitation.", "双方已同意按姓名建联，官方邀请由发起方发送。";
+    LinkReady => "The recipient can retrieve the private link with connect_link before accepting the official invitation.", "接收方可先用 connect_link 私下获取链接，再接受官方邀请。";
+    LinkAvailable => "This private link is for the recipient to accept the official invitation.", "接收方可用此私密链接接受官方邀请。";
     OfficialPending => "The official invitation was pending at the last check.", "上次查询时官方邀请仍在等待。";
-    Connected => "Both parties confirmed the connection.", "双方已确认建联。";
+    OfficialUnknown => "The last check did not establish the current connection status.", "上次查询未能确定当前建联状态。";
+    OneReported => "Your connection is confirmed on this side. The other side has not yet confirmed.", "本方已确认建联，另一方尚未确认。";
+    HandoffClosed => "The private handoff has closed. Official reports remain separate.", "私密交接已关闭，已上报的官方建联状态仍保留。";
+    HandoffExpired => "This connection request has expired.", "建联请求已过期。";
+    OldReceipt => "This receipt is for an earlier state. The latest state is available via connect_status.", "此回执对应之前的状态，可用 connect_status 查询当前状态。";
+    Connected => "Both sides confirmed. Your connection ID is available for a live check.", "双方已确认，可用本方连接 ID 查询当前状态。";
+    ConnectionId => "Both sides confirmed. Your connection ID for a live check is available via connect_status.", "双方已确认，可用 connect_status 获取本方连接 ID，再查询当前状态。";
     Identifiers => "Expected stable non-empty identifiers", "请提供有效且非空的 ID";
-    ConnectionHistory => "Previously confirmed connections.", "已确认的建联历史。";
+    ConnectionHistory => "Previously confirmed connections. Current status is available from Muse Network.", "这里是已确认的建联历史，实时状态可从 Muse Network 查询。";
     RefreshRoster => "The selected membership changed.", "所选成员的入群身份已变化";
     PendingConnection => "A connection request is already pending.", "已有待处理的建联请求";
     RefreshStatus => "Connection request changed.", "建联请求已变化。";
@@ -171,38 +188,10 @@ fn translate(record: &mut Value, field: &str, locale: Locale) {
 // arbitrary JSON, including history, user names, quotes and attachments.
 pub fn render(answer: &mut Value, locale: Locale) {
     match answer.get("op").and_then(Value::as_str) {
-        Some("error") => translate(answer, "message", locale),
         Some(
-            "connect_request" | "connect_status" | "connect_link" | "connect_history"
+            "error" | "connect_request" | "connect_status" | "connect_link" | "connect_history"
             | "connect_report" | "connect_cancel" | "connect_decide",
-        ) => {
-            // Older operation receipts included tool names and instructions.
-            // Render from the observed state for both fresh and replayed replies.
-            let message = if answer["op"] == "connect_history" {
-                Some(Msg::ConnectionHistory)
-            } else if answer["official_status"] == "both_reported_connected" {
-                Some(Msg::Connected)
-            } else if answer["status"] == "official" && answer["my_report"] == "pending" {
-                Some(Msg::OfficialPending)
-            } else if answer["official_status"] == "unverified"
-                && matches!(
-                    answer["status"].as_str(),
-                    Some("pending" | "official" | "unknown")
-                )
-            {
-                Some(Msg::Unconfirmed)
-            } else {
-                None
-            };
-            if let Some(fields) = answer.as_object_mut() {
-                fields.remove("next_tool");
-                fields.remove("retrieve_with");
-                fields.remove("message");
-                if let Some(msg) = message {
-                    fields.insert("message".into(), Value::String(msg.text(locale).into()));
-                }
-            }
-        }
+        ) => translate(answer, "message", locale),
         Some("invite_create" | "invite_reissue" | "invite_decide") => {
             translate(answer, "next", locale)
         }
@@ -242,25 +231,15 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn legacy_connection_receipts_render_only_the_observed_state() {
+    fn connection_guidance_is_localized_without_changing_the_handoff() {
         let mut approved = json!({"op":"connect_decide","request_id":"id","status":"official",
-            "official_status":"unverified","version":2,"method":"link","next_tool":"old",
-            "retrieve_with":"connect_link","message":"obsolete directions"});
+            "next_tool":"connection.invite accept","retrieve_with":"connect_link",
+            "message":Msg::LinkReady.en()});
+        let original = approved.clone();
         render(&mut approved, Locale::Zh);
-        assert_eq!(
-            approved,
-            json!({"op":"connect_decide","request_id":"id","status":"official",
-            "official_status":"unverified","version":2,"method":"link","message":Msg::Unconfirmed.text(Locale::Zh)})
-        );
-        let mut reported = json!({"op":"connect_report","status":"verified","next_tool":"old",
-            "official_status":"both_reported_connected","message":"obsolete directions"});
-        render(&mut reported, Locale::En);
-        assert!(reported.get("next_tool").is_none());
-        assert_eq!(reported["message"], Msg::Connected.en());
-        let mut cancelled =
-            json!({"op":"connect_cancel","status":"cancelled","message":"obsolete directions"});
-        render(&mut cancelled, Locale::En);
-        assert!(cancelled.get("message").is_none());
+        assert_eq!(approved["message"], Msg::LinkReady.text(Locale::Zh));
+        render(&mut approved, Locale::En);
+        assert_eq!(approved, original);
     }
 
     #[test]

@@ -28,7 +28,7 @@ pub fn runtime_target(os: &str, arch: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-const CAPABILITIES: [&str; 22] = [
+const CAPABILITIES: [&str; 23] = [
     "groups",
     "personal_inbox",
     "history",
@@ -51,6 +51,7 @@ const CAPABILITIES: [&str; 22] = [
     "file_transfers",
     "owner_approved_setup",
     "small_group_countdown",
+    "join_questions",
 ];
 const DOCUMENTS: [(&str, &str); 5] = [
     ("bootstrap.md", "docs/bootstrap.md"),

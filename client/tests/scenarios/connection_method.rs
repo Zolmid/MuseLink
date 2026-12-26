@@ -97,14 +97,15 @@ async fn v2_private_named_handoff_and_membership_lifetime() -> Result<()> {
     let mut query = check();
     query["locale"] = json!("zh-CN");
     let zh = command(port, &a, query).await?;
-    assert_eq!(zh["message"], "建联状态待确认");
+    assert!(zh["message"].as_str().is_some_and(|m| m.contains("你是发起方") && m.contains("若尚未发出")));
     assert_eq!(zh["method"], "name");
-    assert!(zh.get("next_tool").is_none());
+    assert_eq!(zh["next_tool"], "connection.list");
     ensure!(
         offered["official_status"] == "unverified"
             && offered["status"] == "official"
             && offered["peer_muse_id"] == *aid
-            && offered.get("next_tool").is_none()
+            && offered["next_tool"] == "connection.list"
+            && offered["message"].as_str().is_some_and(|m| m.contains("The initiator"))
             && offered.get("retrieve_with").is_none()
     );
     for (dir, side) in [(&a, "initiator"), (&c, "recipient")] {
@@ -135,8 +136,12 @@ async fn v2_private_named_handoff_and_membership_lifetime() -> Result<()> {
         .await?;
     for dir in [&a, &c] {
         let state = command(port, dir, check()).await?;
-        ensure!(state["message"] == unknown["message"] && state["status"] == "official");
+        ensure!(state["status"] == "official" && state["next_tool"] == "connection.list");
         ensure!(state["official_status"] == "unverified");
+        ensure!(state["message"] != offered["message"]);
+        if state["side"] == "initiator" {
+            ensure!(state["my_report"] == "unknown" && state["message"] == unknown["message"]);
+        }
     }
     let peer = matrix
         .verify(&c, report(&unknown["version"], aid, "temp-observation"))
@@ -152,6 +157,7 @@ async fn v2_private_named_handoff_and_membership_lifetime() -> Result<()> {
                  "version":peer["version"],"official_state":"pending"}),
         )
         .await?;
+    ensure!(pending["my_report"] == "pending" && pending["message"] != unknown["message"]);
     // Leaving ends the ability to initiate a new exchange through this grant.
     // Reports on an independently established official connection remain valid.
     matrix
@@ -196,13 +202,13 @@ async fn v2_private_named_handoff_and_membership_lifetime() -> Result<()> {
         both["status"] == "verified"
             && both["official_status"] == "both_reported_connected"
             && both["requires_official_recheck"] == true
-            && both.get("next_tool").is_none()
+            && both["next_tool"] == "connection.get"
             && both.get("official_connection_id").is_none()
     );
     let verified = command(port, &a, check()).await?;
     ensure!(verified["delivery"] == "acknowledged");
     ensure!(verified["official_connection_id"] == "first-side");
-    ensure!(verified.get("next_tool").is_none());
+    ensure!(verified["next_tool"] == "connection.get");
     ensure!(command(port, &c, check()).await?["official_connection_id"] == "other-side");
     ensure!(command(port, &c, check()).await?["requires_official_recheck"] == true);
     ensure!(command(port, &a, write_op(req)).await?["code"] == "conflict");
@@ -282,6 +288,7 @@ async fn private_link_closes_on_decline_cancellation_or_membership_end() -> Resu
             matrix.verify(&c, join()).await?;
             let state = command(port, &c, status()).await?;
             ensure!(state["handoff_closed"] == true && state["official_status"] == "unverified");
+            ensure!(state.get("next_tool").is_none() && state.get("retrieve_with").is_none());
         } else {
             ensure!(command(port, &c, status()).await?["status"] == end);
         }

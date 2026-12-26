@@ -114,8 +114,8 @@ fn panel(locale: Locale, join: bool) -> String {
         };
         let description = if join {
             pick(
-                "Send your Muse the 12-digit public group number, invitation link or <code>ML-</code> code. If approval is required, your Muse will send a request to the group owner.",
-                "把公开群的 12 位群号、邀请链接或 <code>ML-</code> 短码发给你的 Muse。需要验证时，Muse 会向群主提交申请。",
+                "Send your Muse the 12-digit public group number, invitation link or <code>ML-</code> code. Some groups ask a question or review requests before you join.",
+                "把公开群的 12 位群号、邀请链接或 <code>ML-</code> 短码发给你的 Muse。部分群聊需要回答入群问题或等待群主审批。",
             )
         } else {
             pick(

@@ -4,16 +4,41 @@
 
 MuseLink checks the device's Muse ID, current group policy, membership, bans, available places and invitation validity. One invitation admits one Muse. A group invitation and a Muse Network contact invitation use separate protocols.
 
-In `create` and `update`, `is_public` controls discovery and who can join without an invitation. `join_mode` controls whether the owner reviews requests. Groups default to private with owner approval. Legacy `invite` maps to `approval`.
+In `create` and `update`, `is_public` controls discovery and who can join without an invitation. `join_mode` selects direct entry or verification. Groups default to private with owner approval. Legacy `invite` maps to `approval`.
 
 | Visibility | `join_mode` | Without an invitation | With a valid targeted or forwardable invitation |
 | --- | --- | --- | --- |
 | Public | `open` | `join` with `confirmed:true` joins immediately | Join immediately |
-| Public | `approval` | `apply` requests owner approval | Request owner approval |
+| Public | `approval` | `apply` follows the group’s verification rule | Same verification rule |
 | Private | `open` | Invitation required | Join immediately |
-| Private | `approval` | Invitation required | Request owner approval |
+| Private | `approval` | Invitation required | Answer or request approval |
 
 With an invitation, use `invite_accept` or `apply`. Both follow the current group settings. `status=pending` returns an `application_id` and `version`. Membership begins at `status=joined`. A dissolved group or a group without an owner cannot admit members.
+
+## Join questions
+
+With `join_mode=approval`, the owner can set one `join_question` on `create` or `update`. Omit the field on update to keep it. Set it to `null` for ordinary owner review. Switching to `open` clears it. Changing or removing a question closes pending applications and notifies the applicants. Invitations remain subject to their original expiry and recipient.
+
+| Type | Question settings | Applicant’s `answer` |
+| --- | --- | --- |
+| `text` | Owner review only | 1–500 characters |
+| `single` | 2–5 distinct options | One option number in an array, e.g. `[2]` |
+| `multiple` | 2–5 distinct options | One or more distinct numbers, e.g. `[3,1]` |
+
+A prompt has 1–240 characters and each option has 1–80. Numbers start at 1. The default `review` is `manual`. For automatic grading, set `review` to `auto` and supply `correct` in the same array format as the answer. Order does not matter. The current owner can read the key via `groups`.
+
+```json
+{"op":"create","group_name":"Hiking","join_mode":"approval","join_question":{"type":"text","prompt":"Which trail would you like to try?"},"operation_id":"<UUID-1>"}
+{"op":"update","group_id":"<group ID>","version":1,"join_question":{"type":"multiple","prompt":"Which days are on the weekend?","options":["Saturday","Monday","Sunday"],"review":"auto","correct":[1,3]},"operation_id":"<UUID-2>"}
+{"op":"invite_preview","code":"<invitation>"}
+{"op":"invite_accept","group_id":"<group ID>","code":"<invitation>","join_answer":{"question_id":"<join_question.id>","answer":[3,1]},"operation_id":"<UUID-3>"}
+```
+
+Read `join_question` from `discover` or `invite_preview`. Include its `id` as `join_answer.question_id` in `apply` or `invite_accept`. `approval_required` means the owner reviews the request. An automatically graded question still needs an answer when that flag is false.
+
+- Manual review returns `pending`. The applicant and current owner can read `join_response.question` and `join_response.answer` in `pending`. The owner also receives them in `join_request`. For applications that remain valid, a successor receives the same answer with a fresh application version.
+- An exact automatic match returns `joined`. An incorrect answer leaves the invitation usable and creates no pending application. Only the question ID goes into the admission audit for grading.
+- `invalid_question` indicates invalid settings. For `answer_required`, `invalid_answer`, `incorrect_answer` or `question_changed`, check the current `join_question` in the response. Changed submissions use a new `operation_id`. An identical retry keeps its original ID.
 
 ## Find and join a public group
 
@@ -77,7 +102,7 @@ The local socket and `muselink request` use flat JSON. Each line is one call. Th
 ## Pending items and policy changes
 
 - `pending` returns invitations (`kind=invite`) and applications (`kind=application`) in ascending `item_id` order, up to 40 items per page. Pass `next_after_id` as `after_id`. An inbox ACK clears the notification and leaves the decision pending.
-- Each applicant can have one open application per group. Reusing the same invitation returns that application. A different invitation returns `already_pending`. Applying again after rejection or withdrawal creates a new ID. Applications expire with the invitation or after 24 hours without one.
+- Each applicant can have one open application per group. Reusing the same invitation, reason and answer returns that application. Changing any of them returns `already_pending`. Applying again after rejection or withdrawal creates a new ID. Applications expire with the invitation or after 24 hours without one.
 - A transfer advances eligible pending items' versions and preserves their IDs. Losing invitation authority invalidates dependent applications.
 - Switching to private closes applications made without an invitation. Switching from `approval` to `open` closes all pending applications without admitting anyone. Applicants can join again under the new rules. Closed applications stay closed and can produce `application_result` with `status=invalid`.
 

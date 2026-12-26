@@ -18,7 +18,11 @@ async fn main() -> ExitCode {
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{} {error:#}", Msg::Error.text());
+            if let Some(reply) = error.downcast_ref::<serde_json::Value>() {
+                eprintln!("{reply}");
+            } else {
+                eprintln!("{} {error:#}", Msg::Error.text());
+            }
             ExitCode::FAILURE
         }
     }

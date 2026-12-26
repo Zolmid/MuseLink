@@ -1,6 +1,6 @@
 use crate::control::{Tx, err, field, id, now, one, rows};
 use crate::messages::Msg;
-use crate::{admission, bridge, digest};
+use crate::{admission, bridge, digest, question};
 use serde_json::{Value, json};
 use worker::Result;
 
@@ -51,6 +51,7 @@ fn settings_receipt(mut answer: Value, previous: &Value) -> Value {
 
 pub(crate) fn memberships(mut groups: Vec<Value>) -> Vec<Value> {
     for group in &mut groups {
+        group["join_question"] = question::for_member(group);
         let eligible = plaza_eligible(group);
         group["plaza_eligible"] = json!(eligible);
         group["plaza_listed"] = json!(eligible && group["plaza_listed"] == 1);
@@ -122,10 +123,14 @@ fn number_candidates() -> Result<String> {
 
 // Choose the first free candidate in the same D1 write that creates the
 // group. If every candidate collides the CHECK constraint cancels the batch.
-const CREATE_GROUP:&str = "INSERT INTO chat_groups(group_id,group_name,creator_muse_id,owner_muse_id,is_public,join_mode,group_number)
+const CREATE_GROUP:&str = "INSERT INTO chat_groups(group_id,group_name,creator_muse_id,owner_muse_id,is_public,join_mode,group_number,join_question)
     VALUES(?1,?2,?3,?3,?4,?5,coalesce((SELECT c.value FROM json_each(?6) c
       WHERE NOT EXISTS (SELECT 1 FROM chat_groups g WHERE g.group_number=c.value)
-      ORDER BY c.key LIMIT 1),''))";
+      ORDER BY c.key LIMIT 1),''),NULLIF(?7,'null'))";
+
+const UPDATE_GROUP: &str = "UPDATE chat_groups SET group_name=?,description=?,announcement=?,
+    is_public=?,join_mode=?,member_invites=?,history_mode=?,history_count=?,join_question=NULLIF(?,'null'),
+    version=version+1 WHERE group_id=?";
 
 // These mutations change the caller's directory without creating a personal
 // event. Return only the affected Muse so other devices can refresh promptly.
@@ -189,6 +194,10 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
         let Some((public, join)) = policy(b, &Value::Null) else {
             return Ok(err("invalid_settings", Msg::Settings));
         };
+        let question = match question::configure(&Value::Null, b, join) {
+            Ok(question) => question,
+            Err(error) => return Ok(error),
+        };
         let group = id("g");
         let file_limits: Value = serde_json::from_str(crate::files::LIMITS)?;
         tx.sql(
@@ -200,12 +209,13 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
                 if public { "1" } else { "0" },
                 join,
                 &number_candidates()?,
+                &question.encoded,
             ],
         )?;
         let epoch = id("epoch");
         tx.sql(CREATE_OWNER, &[&group, a, &epoch])?;
         return Ok(settings_receipt(
-            json!({"op":op,"file_limits":file_limits,"group_id":group,"group_name":name,"owner_muse_id":a,"role":"owner","version":1,"epoch":epoch,"is_public":u8::from(public),"join_mode":join}),
+            json!({"op":op,"file_limits":file_limits,"group_id":group,"group_name":name,"owner_muse_id":a,"role":"owner","version":1,"epoch":epoch,"is_public":u8::from(public),"join_mode":join,"join_question":question.visible}),
             &Value::Null,
         ));
     }
@@ -420,12 +430,21 @@ fn update(tx: &mut Tx<'_>, info: &Value, version: i64) -> Result<Value> {
     if history == "all" && info["history_mode"] != "all" && b["confirm_history"] != true {
         return Ok(err("confirmation_required", Msg::ConfirmHistory));
     }
+    let question = match question::configure(info, b, join) {
+        Ok(question) => question,
+        Err(error) => return Ok(error),
+    };
     tx.plaza_changed = info["plaza_listed"] == 1
         && (info["group_name"] != name
             || info["description"] != description
             || !public
             || join != "open");
     settle_transfer(tx, "", "group_updated")?;
+    // Retire old answers once, before any concurrent policy changes select
+    // their own recipients. Switching to open closes reviews in changing_policy.
+    if question.changed && join == "approval" {
+        admission::question_changed(tx)?;
+    }
     admission::changing_policy(
         tx,
         info,
@@ -434,8 +453,21 @@ fn update(tx: &mut Tx<'_>, info: &Value, version: i64) -> Result<Value> {
         join == "approval",
         member_invites,
     )?;
-    tx.sql("UPDATE chat_groups SET group_name=?,description=?,announcement=?,is_public=?,join_mode=?,member_invites=?,history_mode=?,history_count=?,version=version+1 WHERE group_id=?",
-        &[name,description,announcement,if public{"1"}else{"0"},join,if member_invites{"1"}else{"0"},history,&count.to_string(),g])?;
+    tx.sql(
+        UPDATE_GROUP,
+        &[
+            name,
+            description,
+            announcement,
+            if public { "1" } else { "0" },
+            join,
+            if member_invites { "1" } else { "0" },
+            history,
+            &count.to_string(),
+            &question.encoded,
+            g,
+        ],
+    )?;
     let event = json!({"group_name":name,"version":version+1});
     if info["group_name"] != name {
         tx.broadcast("group_renamed", event.clone())?
@@ -447,7 +479,7 @@ fn update(tx: &mut Tx<'_>, info: &Value, version: i64) -> Result<Value> {
         tx.broadcast("group_updated", event)?
     }
     Ok(settings_receipt(
-        json!({"op":"update","group_id":g,"version":version+1,"group_number":info["group_number"],"is_public":u8::from(public),"join_mode":join}),
+        json!({"op":"update","group_id":g,"version":version+1,"group_number":info["group_number"],"is_public":u8::from(public),"join_mode":join,"join_question":question.visible}),
         info,
     ))
 }
@@ -601,6 +633,72 @@ mod tests {
         }
     }
 
+    fn group_fixture() -> rusqlite::Result<rusqlite::Connection> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        db.execute_batch(include_str!("../migrations/0001_directory.sql"))?;
+        db.execute_batch(include_str!("../migrations/0004_self_service.sql"))?;
+        db.execute_batch(include_str!("../migrations/0010_group_numbers.sql"))?;
+        // This focused fixture omits the application tables used by 0014.
+        db.execute_batch(
+            "ALTER TABLE chat_groups ADD COLUMN join_question TEXT;
+             INSERT INTO people VALUES('p','Owner'); INSERT INTO muses VALUES('m','p','Owner');",
+        )?;
+        Ok(db)
+    }
+
+    #[test]
+    fn only_owner_memberships_include_the_answer_key_and_open_clears_it() -> rusqlite::Result<()> {
+        let db = group_fixture()?;
+        let settings = json!({"join_question":{"type":"single","prompt":"Pick one",
+            "options":["A","B"],"review":"auto","correct":[2]}});
+        let question = question::configure(&Value::Null, &settings, "approval").unwrap();
+        db.execute(
+            CREATE_GROUP,
+            [
+                "g",
+                "Trip",
+                "m",
+                "0",
+                "approval",
+                "[\"815923417803\"]",
+                &question.encoded,
+            ],
+        )?;
+        let read = || {
+            db.query_row(
+                "SELECT join_question FROM chat_groups WHERE group_id='g'",
+                [],
+                |row| row.get::<_, Option<String>>(0),
+            )
+        };
+        let project = |role: &str| -> rusqlite::Result<Value> {
+            let row = json!({"join_mode":"approval","join_question":read()?,"role":role});
+            Ok(memberships(vec![row]).remove(0)["join_question"].take())
+        };
+        assert_eq!(project("owner")?["correct"], json!([2]));
+        assert_eq!(project("member")?, question.visible);
+        assert!(question.visible.get("correct").is_none());
+        let update = |mode: &str, encoded: &str| {
+            db.execute(
+                UPDATE_GROUP,
+                ["Trip", "", "", "0", mode, "0", "since", "0", encoded, "g"],
+            )
+        };
+        let mut replacement = settings;
+        replacement["join_question"]["correct"] = json!([1]);
+        let changed =
+            question::configure(&json!({"join_question":read()?}), &replacement, "approval")
+                .unwrap();
+        update("approval", &changed.encoded)?;
+        assert_eq!(project("owner")?["correct"], json!([1]));
+        assert_ne!(project("member")?["id"], question.visible["id"]);
+        let clear =
+            question::configure(&json!({"join_question":read()?}), &json!({}), "open").unwrap();
+        update("open", &clear.encoded)?;
+        assert_eq!(read()?, None);
+        Ok(())
+    }
+
     #[test]
     fn group_numbers_use_uniform_digits_and_skip_claimed_candidates() -> rusqlite::Result<()> {
         assert_eq!(decimal_candidate(0).as_deref(), Some("100000000000"));
@@ -609,17 +707,11 @@ mod tests {
             Some("999999999999")
         );
         assert_eq!(decimal_candidate(u64::MAX), None);
-        let db = rusqlite::Connection::open_in_memory()?;
-        db.execute_batch(include_str!("../migrations/0001_directory.sql"))?;
-        db.execute_batch(include_str!("../migrations/0004_self_service.sql"))?;
-        db.execute_batch(include_str!("../migrations/0010_group_numbers.sql"))?;
-        db.execute_batch(
-            "INSERT INTO people VALUES('p','Owner'); INSERT INTO muses VALUES('m','p','Owner');",
-        )?;
+        let db = group_fixture()?;
         let insert = |id: &str, pool: Value| {
             db.execute(
                 CREATE_GROUP,
-                [id, "Trip", "m", "0", "approval", &pool.to_string()],
+                [id, "Trip", "m", "0", "approval", &pool.to_string(), "null"],
             )
         };
         let taken = "815923417803";

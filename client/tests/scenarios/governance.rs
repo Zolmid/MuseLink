@@ -344,16 +344,19 @@ mod governance {
         }
         let accept = json!({"op":"connect_decide","request_id":rid,"group_id":gid,"version":1,"approve":true,"owner_authorized":true});
         forbidden(port, &b, accept.clone()).await?;
-        let accepted = run(port, &c, accept).await?;
+        let accept = write_op(accept);
+        let accepted = command(port, &c, accept.clone()).await?;
+        assert_eq!(accepted, command(port, &c, accept.clone()).await?);
         assert_eq!(accepted["official_status"], "unverified");
         assert_eq!(accepted["status"], "official");
-        assert!(accepted.get("next_tool").is_none());
-        assert!(accepted.get("retrieve_with").is_none());
+        assert_eq!(accepted["next_tool"], "connection.invite accept");
+        assert_eq!(accepted["retrieve_with"], "connect_link");
         assert!(accepted.get("official_link").is_none());
         let handoff = command(port, &c, link.clone()).await?;
         assert_eq!(handoff["official_link"], "https://pair.example.invalid/placeholder");
         assert_eq!(handoff["peer_muse_id"], aid);
-        assert!(handoff.get("next_tool").is_none());
+        assert_eq!(handoff["next_tool"], "connection.invite accept");
+        assert!(handoff.get("retrieve_with").is_none());
         assert_eq!(command(port, &b, link).await?["op"], "error");
         let report = |v: u64, peer: &Value, conn: &str| {
             json!({"op":"connect_report","group_id":gid,"request_id":rid,"version":v,
@@ -364,16 +367,21 @@ mod governance {
             json!({"op":"connect_report","group_id":gid,"request_id":rid,"version":2,"official_state":"unknown","locale":"zh-CN"}),
         );
         let unknown = command(port, &a, request.clone()).await?;
-        assert_eq!(unknown["message"], "建联状态待确认");
+        assert_eq!(unknown["message"], "上次查询未能确定当前建联状态。");
         request["locale"] = json!("en-US");
         let mut retry = command(port, &a, request).await?;
-        assert_eq!(retry["message"], "Connection awaiting confirmation");
+        assert_eq!(retry["message"], "The last check did not establish the current connection status.");
         retry["message"] = unknown["message"].clone();
         assert_eq!(retry, unknown);
         let only = run(port, &a, report(3, &cid, "a-official")).await?;
         assert_eq!(only["official_status"], "unverified");
         let both = run(port, &c, report(4, &aid, "c-official")).await?;
         assert_eq!(both["official_status"], "both_reported_connected");
+        assert_eq!(both["next_tool"], "connection.get");
+        let old = command(port, &c, accept).await?;
+        assert_eq!(old["version"], accepted["version"]);
+        assert_eq!(old["stale"], true);
+        assert!(old.get("next_tool").is_none() && old.get("retrieve_with").is_none());
 
         let owner_leave = json!({"op":"leave","group_id":gid,"epoch":group["epoch"]});
         forbidden(port, &a, owner_leave.clone()).await?;
@@ -469,10 +477,10 @@ mod governance {
         ] {
             let v = command(port, dir, check.clone()).await?;
             assert_eq!(v["official_connection_id"], own);
-            assert!(v.get("next_tool").is_none());
+            assert_eq!(v["next_tool"], "connection.get");
             let history = command(port, dir, json!({"op":"connect_history"})).await?;
             assert_eq!(history["items"][0]["official_connection_id"], own);
-            assert!(history.get("next_tool").is_none());
+            assert_eq!(history["next_tool"], "connection.list");
             assert!(!v.to_string().contains(other));
         }
         Ok(())

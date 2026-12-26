@@ -39,6 +39,10 @@ async fn exchange(request: &Value) -> Result<Value> {
     let stream = UnixStream::connect(socket_path()?)
         .await
         .context(Msg::DaemonConnect.text())?;
+    exchange_on(stream, request).await
+}
+
+async fn exchange_on(stream: UnixStream, request: &Value) -> Result<Value> {
     let mut frames = Framed::new(stream, LinesCodec::new_with_max_length(2 * 1024 * 1024));
     frames.send(request.to_string()).await?;
     let mut messages = vec![];
@@ -49,14 +53,8 @@ async fn exchange(request: &Value) -> Result<Value> {
             .context(Msg::IncompleteResponse.text())??;
         let value: Value = serde_json::from_str(&line)?;
         match value["op"].as_str() {
-            Some("error") => bail!(
-                "{} [{}] {}",
-                Msg::DaemonError.text(),
-                value["code"].as_str().unwrap_or("unknown"),
-                value["message"]
-                    .as_str()
-                    .unwrap_or(Msg::RequestFailed.text())
-            ),
+            // The caller needs the full reply to act on a new question or retry hint.
+            Some("error") => return Err(anyhow::Error::msg(value)),
             Some("msg") if request["op"] == "pull" => messages.push(value["data"].clone()),
             Some("end") if request["op"] == "pull" => {
                 ensure!(
@@ -313,7 +311,7 @@ impl Bridge {
     }
 
     #[tool(
-        description = "Query or manage groups, membership, invitations, ownership and private connections. Pass fields in args and a stable operation_id for writes. For invite_create or invite_reissue, choose channel=official to send the returned text directly to a reachable Muse. Add include_install=true on that channel if MuseLink is missing or installation is unknown. If direct contact is unavailable, use channel=owner (default) for the owner to forward the text.",
+        description = "Query or manage groups, membership, invitations, join questions, ownership and private connections. Pass fields in args and a stable operation_id for writes. For a join_question from discover or invite_preview, pass join_answer to apply or invite_accept. Invitation channels are official for direct contact (optional include_install=true) and owner for forwarding (default).",
         annotations(read_only_hint = false)
     )]
     async fn group_command(&self, Parameters(args): Parameters<Command>) -> Result<String, String> {
@@ -347,4 +345,36 @@ pub async fn run(args: &[String]) -> Result<()> {
         ),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmcp::handler::server::tool::IntoCallToolResult;
+
+    #[tokio::test]
+    async fn structured_errors_survive_the_socket_and_tool_error_channel() -> Result<()> {
+        for reply in [
+            json!({"op":"error","code":"answer_required","join_question":{
+                "id":"q","type":"single","options":["A","B"],"prompt":"选一项"}}),
+            json!({"op":"error","code":"question_changed","join_question":null}),
+            json!({"op":"error","code":"rate_limited","retry_after":12}),
+        ] {
+            let (client, server) = UnixStream::pair()?;
+            let mut peer = Framed::new(server, LinesCodec::new());
+            peer.send(reply.to_string()).await?;
+            let error = exchange_on(client, &json!({"op":"apply"}))
+                .await
+                .unwrap_err();
+            assert_eq!(error.downcast_ref::<Value>(), Some(&reply));
+            let mcp = Err::<String, _>(error.to_string()).into_call_tool_result()?;
+            let rmcp::model::CallToolResponse::Complete(result) = mcp else {
+                bail!("expected a completed tool error");
+            };
+            let response = serde_json::to_value(result)?;
+            assert_eq!(response["isError"], true);
+            assert_eq!(response["content"][0]["text"], reply.to_string());
+        }
+        Ok(())
+    }
 }

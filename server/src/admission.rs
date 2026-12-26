@@ -1,7 +1,12 @@
 //! Admission commands are dispatched by control after authentication. All
 //! mutations use the same Room lock and D1 batch as membership and receipts.
 use crate::control::{Tx, err, field, id, one, rows};
-use crate::{digest, locale::Locale, messages::Msg};
+use crate::{
+    digest,
+    locale::Locale,
+    messages::Msg,
+    question::{self, Decision},
+};
 use serde_json::{Value, json};
 use worker::Result;
 
@@ -161,6 +166,12 @@ pub fn changing_policy(
     Ok(())
 }
 
+pub(crate) fn question_changed(tx: &mut Tx<'_>) -> Result<()> {
+    // Old answers never move to a new question, even on the same invitation.
+    notify_applicants(tx, "1", &[tx.group])?;
+    tx.sql(CLOSE_REVIEWS, &[tx.group, "1"])
+}
+
 const CLOSE_REVIEWS: &str = "UPDATE join_applications SET status='invalid',version=version+1
     WHERE group_id=?1 AND status='pending' AND (?2='1' OR invite_id IS NULL)";
 
@@ -196,7 +207,7 @@ const HANDOFF_NOTICES: &str = "INSERT INTO personal(recipient,seq,event_id,group
           'application_id',a.application_id,'version',a.version,
           'applicant',json_object('muse_id',u.muse_id,'muse_name',u.muse_name,
               'person_id',p.person_id,'person_name',p.person_name),
-          'reason',a.reason,'group_name',g.group_name,'invite_id',a.invite_id,
+          'reason',a.reason,'join_response',json(a.join_response),'group_name',g.group_name,'invite_id',a.invite_id,
           'inviter_id',i.inviter_id,'inviter_name',s.muse_name,'expires_at',a.expires_at)
       FROM join_applications a JOIN live_groups g USING(group_id)
       JOIN muses u ON u.muse_id=a.applicant_id JOIN people p USING(person_id)
@@ -233,7 +244,8 @@ pub(crate) const PENDING:&str="SELECT 'invite' AS kind, i.invite_id AS item_id, 
                  i.target_id AS target_muse_id,i.version,i.status,i.expires_at,g.join_mode,
                  NULL AS application_id,NULL AS applicant_id,NULL AS muse_name,NULL AS person_id,NULL AS person_name,
                  NULL AS reason, CASE WHEN i.inviter_id=?1 AND i.code_hash IS NOT NULL THEN i.owner_delivery END AS owner_delivery,
-                 CASE WHEN i.inviter_id=?1 AND i.code_hash IS NOT NULL THEN i.official_delivery END AS official_delivery
+                 CASE WHEN i.inviter_id=?1 AND i.code_hash IS NOT NULL THEN i.official_delivery END AS official_delivery,
+                 g.join_question,NULL AS join_response
              FROM invitations i JOIN live_groups g USING(group_id) JOIN muses u ON u.muse_id=i.inviter_id
              WHERE i.invite_id>?2 AND i.expires_at>unixepoch()
              AND i.rowid IN (
@@ -246,7 +258,7 @@ pub(crate) const PENDING:&str="SELECT 'invite' AS kind, i.invite_id AS item_id, 
              UNION ALL
              SELECT 'application',a.application_id,a.group_id,g.group_name,a.invite_id,i.inviter_id,s.muse_name,
                    NULL,a.version,a.status,a.expires_at,g.join_mode,a.application_id,a.applicant_id,u.muse_name,p.person_id,p.person_name,
-                   a.reason,NULL,NULL
+                   a.reason,NULL,NULL,NULL,a.join_response
              FROM join_applications a JOIN live_groups g USING(group_id)
              JOIN muses u ON u.muse_id=a.applicant_id JOIN people p ON p.person_id=u.person_id
              LEFT JOIN invitations i ON i.invite_id=a.invite_id LEFT JOIN muses s ON s.muse_id=i.inviter_id
@@ -258,23 +270,30 @@ pub(crate) const PENDING:&str="SELECT 'invite' AS kind, i.invite_id AS item_id, 
                )
              ORDER BY item_id ASC LIMIT 41";
 
-pub(crate) fn annotate_pending(items: &mut [Value]) {
+pub(crate) fn annotate_pending(items: &mut [Value]) -> Result<()> {
     for item in items
         .iter_mut()
         .filter(|item| item.get("join_mode").is_some())
     {
-        item["approval_required"] = json!(requires_approval(item));
+        annotate(item);
+        if let Some(raw) = item["join_response"].as_str() {
+            item["join_response"] = serde_json::from_str(raw)?;
+        }
     }
+    Ok(())
 }
 
-fn requires_approval(group: &Value) -> bool {
-    group["join_mode"] != "open"
+// Replace the storage representation before exposing any invitation.
+fn annotate(item: &mut Value) {
+    let question = question::public(item);
+    item["approval_required"] = json!(item["join_mode"] != "open" && question["review"] != "auto");
+    item["join_question"] = question;
 }
 
 async fn group(tx: &Tx<'_>) -> Result<Option<Value>> {
     one(
         tx.db,
-        "SELECT g.group_name,g.owner_muse_id,g.join_mode,g.is_public,g.member_invites,g.plaza_listed,
+        "SELECT g.group_name,g.owner_muse_id,g.join_mode,g.join_question,g.is_public,g.member_invites,g.plaza_listed,
                  g.history_mode,g.history_count,m.epoch,u.muse_name,unixepoch() AS now,
                  g.capacity<=(SELECT count(*) FROM memberships WHERE group_id=g.group_id) AS full
              FROM live_groups g JOIN muses u ON u.muse_id=?2
@@ -323,9 +342,9 @@ async fn lookup(tx: &Tx<'_>) -> Result<Option<Value>> {
         return Ok(None);
     };
     let sql=format!("SELECT invite_id,group_id,group_name,description,join_mode,history_mode,history_count,
-                       expires_at,version,inviter_id,inviter_name,target_id,status
-                     FROM live_invitations l WHERE {filter}
-                       AND EXISTS (SELECT 1 FROM live_groups g WHERE g.group_id=l.group_id)
+                       expires_at,version,inviter_id,inviter_name,target_id,status,g.join_question
+                     FROM live_invitations l JOIN (SELECT group_id, join_question FROM live_groups) g USING(group_id)
+                     WHERE {filter}
                        AND NOT EXISTS(SELECT 1 FROM invite_blocks WHERE recipient_id=?2 AND source_id=inviter_id)");
     let found = one(tx.db, &sql, &[&key, tx.actor]).await?;
     Ok(found.filter(|v| {
@@ -343,7 +362,7 @@ async fn issued_preview(tx: &Tx<'_>) -> Result<Option<Value>> {
         return Ok(None);
     }
     let mut result = one(tx.db,"SELECT 'invite_preview' AS op,i.invite_id,i.group_id,g.group_name,i.inviter_id,i.code_hash,
-                i.target_id AS target_muse_id,i.version,i.expires_at,g.join_mode,g.history_mode,g.history_count,
+                i.target_id AS target_muse_id,i.version,i.expires_at,g.join_mode,g.join_question,g.history_mode,g.history_count,
                 CASE WHEN i.status IN ('active','pending') AND i.expires_at<=unixepoch() THEN 'expired' ELSE i.status END AS status,
                 CASE WHEN i.code_hash IS NOT NULL THEN i.owner_delivery END AS owner_delivery,
                 CASE WHEN i.code_hash IS NOT NULL THEN i.official_delivery END AS official_delivery
@@ -384,14 +403,14 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
     let op = field(tx.body, "op");
     if op == "invite_preview" {
         if let Some(mut own) = issued_preview(tx).await? {
-            own["approval_required"] = json!(requires_approval(&own));
+            annotate(&mut own);
             return Ok(own);
         }
         let Some(mut item) = lookup(tx).await? else {
             return unavailable(tx).await;
         };
         item["op"] = json!(op);
-        item["approval_required"] = json!(requires_approval(&item));
+        annotate(&mut item);
         item["target_muse_id"] = item["target_id"].take();
         item.as_object_mut().unwrap().remove("target_id");
         return Ok(item);
@@ -413,7 +432,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
         | "invite_block" | "invite_delivery" => update(tx, &g).await,
         "invite_audit" if g["owner_muse_id"] == tx.actor => {
             let before = tx.body["before"].as_i64().unwrap_or(i64::MAX).to_string();
-            let items=rows(tx.db,"SELECT audit_seq,actor_id,op,result,subject_id,invite_id,application_id,created_at
+            let items=rows(tx.db,"SELECT audit_seq,actor_id,op,result,subject_id,invite_id,application_id,question_id,created_at
                                FROM admission_audit WHERE group_id=? AND audit_seq<CAST(? AS INTEGER)
                                ORDER BY audit_seq DESC LIMIT 50",&[tx.group,&before]).await?;
             Ok(json!({"op":op,"group_id":tx.group,"entries":items}))
@@ -422,21 +441,39 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
     }
 }
 
+// Only immutable details are queued. Policy and history are projected from
+// the same D1 snapshot that checks whether this invitation is still live.
 fn invite_event(
     tx: &mut Tx<'_>,
-    g: &Value,
     target: &str,
     invite: &Value,
     sender: &str,
     name: &str,
 ) -> Result<()> {
     if !target.is_empty() {
-        tx.event(target,"group_invite",json!({"invite_id":invite["invite_id"],"version":invite["version"],
-            "group_name":g["group_name"],"inviter_id":sender,"inviter_name":name,
-            "expires_at":invite["expires_at"],"join_mode":g["join_mode"],"approval_required":requires_approval(g),
-            "history_mode":g["history_mode"],"history_count":g["history_count"]}))?;
+        tx.event(
+            target,
+            "group_invite",
+            json!({
+                "invite_id":invite["invite_id"], "version":invite["version"],
+                "inviter_id":sender, "inviter_name":name, "expires_at":invite["expires_at"]
+            }),
+        )?;
     }
     Ok(())
+}
+
+pub(crate) fn refresh_invite(event: &mut Value, group: &Value) {
+    for key in [
+        "group_name",
+        "join_mode",
+        "join_question",
+        "history_mode",
+        "history_count",
+    ] {
+        event[key] = group[key].clone();
+    }
+    annotate(event);
 }
 
 // Only the inviting Muse selects a delivery channel. Generating a message
@@ -469,7 +506,7 @@ impl Audience {
         }
     }
 
-    fn instructions(self, locale: Locale, origin: &str, code: &str, approval: bool) -> String {
+    fn instructions(self, locale: Locale, origin: &str, code: &str, policy: &Value) -> String {
         let action = match (self, locale) {
             (Self::Owner, Locale::En) => {
                 format!("Send your Muse the code {code} or the link below.")
@@ -488,16 +525,30 @@ impl Audience {
                 "请按 {origin}/SKILL.zh-CN.md 安装 MuseLink，安装后用短码 {code} 或以下链接入群。"
             ),
         };
-        let rule = match (self, approval) {
-            (_, true) => locale.pick(
+        let rule = match (
+            self,
+            policy["join_question"]["review"].as_str(),
+            policy["approval_required"] == true,
+        ) {
+            (_, Some("auto"), _) => locale.pick(
+                " Answer the question correctly to join.",
+                "答对入群问题即可加入。",
+            ),
+            (_, Some("manual"), _) => locale.pick(
+                " The group owner reviews your answer.",
+                "作答后由群主审批。",
+            ),
+            (_, _, true) => locale.pick(
                 " The group owner approves requests to join.",
                 "群主批准后即可加入。",
             ),
-            (Self::Owner, false) => locale.pick(
+            (Self::Owner, _, false) => locale.pick(
                 " The invited Muse can join by accepting.",
                 "受邀的 Muse 接受后即可加入。",
             ),
-            (Self::Official { .. }, false) => locale.pick(" Accept to join.", "接受邀请即可加入。"),
+            (Self::Official { .. }, _, false) => {
+                locale.pick(" Accept to join.", "接受邀请即可加入。")
+            }
         };
         action + rule
     }
@@ -522,7 +573,10 @@ fn present(
     let Some(until) = invite_deadline(number(&result, "expires_at"), tx.locale) else {
         return Ok(stale());
     };
-    let instructions = audience.instructions(tx.locale, tx.origin, &token, requires_approval(g));
+    result["join_mode"] = g["join_mode"].clone();
+    result["join_question"] = g["join_question"].clone();
+    annotate(&mut result);
+    let instructions = audience.instructions(tx.locale, tx.origin, &token, &result);
     let recipient = match audience {
         Audience::Owner => tx.locale.pick("your Muse", "你的 Muse "),
         Audience::Official { .. } => tx.locale.pick("you", "你"),
@@ -539,8 +593,6 @@ fn present(
         ),
     };
     result["delivery"] = json!("generated");
-    result["join_mode"] = g["join_mode"].clone();
-    result["approval_required"] = json!(requires_approval(g));
     result["issuance_id"] = json!(issuance_id(field(&result, "invite_id"), &digest(&token)));
     let mut receipt = result.clone();
     receipt["next"] = json!(Msg::OriginalCode.en());
@@ -615,7 +667,7 @@ async fn create(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
     let result = json!({"op":"invite_create","channel":audience.channel(),"invite_id":invite,"group_id":tx.group,"version":1,"status":status,
         "expires_at":expires,"target_muse_id":tx.body["target_muse_id"]});
     if let Some(token) = token {
-        invite_event(tx, g, target, &result, tx.actor, field(g, "muse_name"))?;
+        invite_event(tx, target, &result, tx.actor, field(g, "muse_name"))?;
         present(tx, g, result, token, audience)
     } else {
         tx.event(owner,"invite_review",json!({"invite_id":invite,"version":1,"inviter_id":tx.actor,"inviter_name":g["muse_name"],
@@ -759,7 +811,7 @@ async fn update(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
                 {
                     return Ok(invalid());
                 }
-                invite_event(tx, g, target, &result, sender, field(&i, "inviter_name"))?;
+                invite_event(tx, target, &result, sender, field(&i, "inviter_name"))?;
                 result["next"] = json!(Msg::Reissue.en());
                 "active"
             } else {
@@ -815,10 +867,9 @@ async fn update(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
     Ok(result)
 }
 
-// An invitation satisfies the private-group requirement. Only the group's
-// review setting determines whether a validated invitation grants entry now.
+// Invitations grant access to private groups. Both routes use the same question.
 fn direct_entry(body: &Value, g: &Value, invited: bool) -> std::result::Result<bool, Value> {
-    let approval = requires_approval(g);
+    let approval = g["join_mode"] != "open";
     match (field(body, "op"), invited) {
         ("invite_accept" | "apply", true) => Ok(!approval),
         ("join", false) if g["is_public"] == 1 && !approval => {
@@ -828,6 +879,11 @@ fn direct_entry(body: &Value, g: &Value, invited: bool) -> std::result::Result<b
             Ok(true)
         }
         ("apply", false) if g["is_public"] == 1 && approval => Ok(false),
+        ("apply", false) if g["is_public"] == 1 && body.get("join_answer").is_some() => {
+            let mut error = err("question_changed", Msg::QuestionChanged);
+            error["join_question"] = Value::Null;
+            Err(error)
+        }
         _ => Err(denied()),
     }
 }
@@ -857,9 +913,15 @@ async fn join(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
     if let Some(deadline) = invite["expires_at"].as_i64() {
         tx.valid_until(deadline)
     }
-    if direct {
-        return admit(tx, tx.actor, invitation, None);
-    }
+    let response = match question::check(g, tx.body) {
+        Err(error) => return Ok(error),
+        Ok(Decision::Plain) if direct => return admit(tx, tx.actor, invitation, Entry::Open),
+        Ok(Decision::Plain) => Value::Null,
+        Ok(Decision::Manual(response)) => response,
+        Ok(Decision::Auto(answer)) => {
+            return admit(tx, tx.actor, invitation, Entry::Scored(&answer));
+        }
+    };
     let reason = field(tx.body, "reason").trim();
     if tx.body.get("reason").is_some_and(|v| !v.is_string())
         || reason.chars().count() > 240
@@ -867,12 +929,27 @@ async fn join(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
     {
         return Ok(err("invalid_reason", Msg::Reason));
     }
-    if let Some(existing)=one(tx.db,"SELECT application_id,invite_id,version FROM join_applications
-                    WHERE group_id=? AND applicant_id=? AND status='pending' AND expires_at>unixepoch()",
-        &[tx.group,tx.actor]).await? {
-        if field(&existing,"invite_id")!=invitation {return Ok(err("already_pending",Msg::AlreadyPending))}
-        return Ok(json!({"op":op,"group_id":tx.group,"application_id":existing["application_id"],"status":"pending",
-                   "version":existing["version"],"invite_id":existing["invite_id"]}))
+    let encoded = if response.is_null() {
+        String::new()
+    } else {
+        response.to_string()
+    };
+    if let Some(existing) = one(
+        tx.db,
+        "SELECT application_id,invite_id,version,join_response,reason,expires_at FROM join_applications
+         WHERE group_id=? AND applicant_id=? AND status='pending' AND expires_at>unixepoch()",
+        &[tx.group, tx.actor],
+    ).await? {
+        if field(&existing, "invite_id") != invitation
+            || field(&existing, "join_response") != encoded
+            || field(&existing, "reason") != reason
+        {
+            return Ok(err("already_pending", Msg::AlreadyPending));
+        }
+        tx.valid_until(number(&existing, "expires_at"));
+        return Ok(json!({"op":op,"group_id":tx.group,"application_id":existing["application_id"],
+            "status":"pending","expires_at":existing["expires_at"],"version":existing["version"],
+            "invite_id":existing["invite_id"]}));
     }
     let app = id("app");
     let expires = invite["expires_at"]
@@ -885,10 +962,10 @@ async fn join(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
             WHERE group_id=? AND applicant_id=? AND status='pending' AND expires_at<=unixepoch()",
         &[tx.group, tx.actor],
     )?;
-    tx.sql("INSERT INTO join_applications(application_id,group_id,applicant_id,invite_id,reason,expires_at,status)
-            VALUES(?,?,?,NULLIF(?,''),?,?,'pending')",&[&app,tx.group,tx.actor,invitation,reason,&expires.to_string()])?;
+    tx.sql("INSERT INTO join_applications(application_id,group_id,applicant_id,invite_id,reason,expires_at,status,join_response)
+            VALUES(?,?,?,NULLIF(?,''),?,?,'pending',NULLIF(?,''))",&[&app,tx.group,tx.actor,invitation,reason,&expires.to_string(),&encoded])?;
     tx.event(field(g,"owner_muse_id"),"join_request",json!({"application_id":app,"version":1,
-        "applicant":applicant,"reason":reason,"group_name":g["group_name"],"invite_id":invite["invite_id"],
+        "applicant":applicant,"reason":reason,"join_response":response,"group_name":g["group_name"],"invite_id":invite["invite_id"],
         "inviter_id":invite["inviter_id"],"inviter_name":invite["inviter_name"],"expires_at":expires}))?;
     Ok(
         json!({"op":op,"group_id":tx.group,"application_id":app,"invite_id":invite["invite_id"],
@@ -917,7 +994,7 @@ async fn decide_application(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
         return Ok(denied());
     }
     let version = number(&a, "version");
-    if !requires_approval(g)
+    if g["join_mode"] == "open"
         || number(tx.body, "version") != version
         || a["status"] != "pending"
         || number(&a, "expires_at") <= number(g, "now")
@@ -942,7 +1019,7 @@ async fn decide_application(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
                      WHERE group_id=?1 AND invite_id=?2 AND (target_id IS NULL OR target_id=?3)
                      AND NOT EXISTS(SELECT 1 FROM invite_blocks WHERE recipient_id=?3 AND source_id=inviter_id)",
                         &[tx.group,invite,applicant]).await?.is_none() {return Ok(invalid())}
-                return admit(tx, applicant, invite, Some((app, version)));
+                return admit(tx, applicant, invite, Entry::Approved(app, version));
             }
             Some(false) => "rejected",
             None => return Ok(err("invalid_decision", Msg::Decision)),
@@ -961,24 +1038,39 @@ async fn decide_application(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
     Ok(result)
 }
 
-fn admit(
-    tx: &mut Tx<'_>,
-    candidate: &str,
-    invite: &str,
-    application: Option<(&str, i64)>,
-) -> Result<Value> {
-    // check_admission in migration 0009 validates this first statement at
-    // commit, before any slot is consumed or a new membership is created.
-    audit(
-        tx,
-        "joined",
-        candidate,
-        invite,
-        application.map_or("", |(id, _)| id),
-    )?;
+enum Entry<'a> {
+    Open,
+    Approved(&'a str, i64),
+    Scored(&'a Value),
+}
+
+// The admission trigger checks eligibility. In the same statement, compare the
+// submitted set with the current key, without storing either in the audit log.
+const SCORED: &str = "INSERT INTO admission_audit(group_id,actor_id,op,result,subject_id,invite_id,application_id,question_id)
+    VALUES((SELECT group_id FROM live_groups WHERE group_id=?1
+        AND json_extract(join_question,'$.id')=?5
+        AND json_extract(join_question,'$.correct')=?6),
+        ?2,?3,'joined',?2,?4,'',?5)";
+
+fn admit(tx: &mut Tx<'_>, candidate: &str, invite: &str, entry: Entry<'_>) -> Result<Value> {
+    match entry {
+        Entry::Scored(answer) => tx.sql(
+            SCORED,
+            &[
+                tx.group,
+                candidate,
+                field(tx.body, "op"),
+                invite,
+                field(&tx.body["join_answer"], "question_id"),
+                &answer.to_string(),
+            ],
+        )?,
+        Entry::Approved(app, _) => audit(tx, "joined", candidate, invite, app)?,
+        Entry::Open => audit(tx, "joined", candidate, invite, "")?,
+    }
     let mut result =
         json!({"op":field(tx.body,"op"),"group_id":tx.group,"status":"joined","muse_id":candidate});
-    if let Some((app, version)) = application {
+    if let Entry::Approved(app, version) = entry {
         tx.sql(SET_APPLICATION, &["approved", &version.to_string(), app])?;
         tx.event(
             candidate,
@@ -1055,7 +1147,12 @@ mod tests {
                 let mode =
                     Audience::parse(&json!({"channel":"official","include_install":install}))
                         .unwrap();
-                let action = mode.instructions(locale, origin, "test-code", true);
+                let action = mode.instructions(
+                    locale,
+                    origin,
+                    "test-code",
+                    &json!({"approval_required":true}),
+                );
                 assert_eq!(action.contains(&format!("{origin}{guide}")), install);
                 assert!(
                     action.contains("test-code")
@@ -1063,7 +1160,12 @@ mod tests {
                 );
                 assert!(!action.contains(locale.pick("your Muse", "发给 Muse")));
             }
-            let forward = Audience::Owner.instructions(locale, origin, "test-code", false);
+            let forward = Audience::Owner.instructions(
+                locale,
+                origin,
+                "test-code",
+                &json!({"approval_required":false}),
+            );
             assert!(forward.contains(locale.pick("your Muse", "发给 Muse")));
             assert!(!forward.contains("SKILL"));
         }
@@ -1246,6 +1348,8 @@ mod tests {
         db.execute_batch(include_str!("../migrations/0010_group_numbers.sql"))?;
         db.execute_batch(include_str!("../migrations/0011_files.sql"))?;
         db.execute_batch(include_str!("../migrations/0012_small_groups.sql"))?;
+        db.execute_batch(include_str!("../migrations/0013_group_plaza.sql"))?;
+        db.execute_batch(include_str!("../migrations/0014_join_questions.sql"))?;
         for n in 0..45 {
             db.execute("INSERT INTO invitations(invite_id,group_id,inviter_id,inviter_epoch,target_id,status,expires_at)
                  VALUES(?,'g','a','legacy','b','active',unixepoch()+600)",[format!("inv_{n:02}")])?;

@@ -11,7 +11,7 @@ use rusqlite::{Connection, Result, params};
 use std::{fs, path::PathBuf};
 use uuid::Uuid;
 
-const MIGRATIONS: [(&str, &str); 13] = [
+const MIGRATIONS: [(&str, &str); 14] = [
     (
         "0001_directory.sql",
         include_str!("../migrations/0001_directory.sql"),
@@ -63,6 +63,10 @@ const MIGRATIONS: [(&str, &str); 13] = [
     (
         "0013_group_plaza.sql",
         include_str!("../migrations/0013_group_plaza.sql"),
+    ),
+    (
+        "0014_join_questions.sql",
+        include_str!("../migrations/0014_join_questions.sql"),
     ),
 ];
 const OWNER: &str = include_str!("../rollback/confirm-legacy-owner.sql");
@@ -1346,6 +1350,10 @@ fn plaza_0013_activity_is_distinct_and_scoped_to_the_current_membership() -> Res
         1
     );
     assert_eq!(
+        db.execute(PLAZA_ACTIVITY, params!["g", "ma", "legacy", now])?,
+        0
+    );
+    assert_eq!(
         db.execute(PLAZA_ACTIVITY, params!["g", "ma", "legacy", now - 1])?,
         0
     );
@@ -1409,5 +1417,210 @@ fn plaza_0013_indexed_pages_only_expose_public_fields() -> Result<()> {
         plan.iter().any(|p| p.contains("groups_plaza_page")),
         "{plan:?}"
     );
+    Ok(())
+}
+
+const OLD_APPLICATION: &str =
+    "INSERT INTO join_applications(application_id,group_id,applicant_id,reason,expires_at,status)
+     VALUES(?1,'g','mc','hello',unixepoch()+3600,'pending')";
+const ANSWERED_APPLICATION: &str =
+    "INSERT INTO join_applications(application_id,group_id,applicant_id,reason,expires_at,status,join_response)
+     VALUES('app','g','mc','hello',unixepoch()+3600,'pending',?1)";
+const OLD_AUDIT: &str =
+    "INSERT INTO admission_audit(group_id,actor_id,op,result,subject_id,invite_id,application_id)
+     VALUES('g',?1,?2,?3,'mc',?4,?5)";
+const SET_QUESTION: &str = "UPDATE chat_groups SET join_question=?1 WHERE group_id='g'";
+const MANUAL_TEXT: &str = r#"{"id":"q1","type":"text","prompt":"Why?","review":"manual"}"#;
+const AUTO_CHOICE: &str = r#"{"id":"q2","type":"multiple","prompt":"Pick","review":"auto","options":["A","B","C"],"correct":[1,3]}"#;
+
+fn admission_0013() -> Result<Connection> {
+    let db = small_fixture()?;
+    apply(&db, 12, 13)?;
+    db.execute_batch(
+        "UPDATE chat_groups SET is_public=1,join_mode='approval' WHERE group_id='g';
+         INSERT INTO invitations(invite_id,group_id,inviter_id,inviter_epoch,target_id,status,expires_at)
+         VALUES('invite','g','ma','legacy','mc','active',unixepoch()+3600)",
+    )?;
+    Ok(db)
+}
+
+#[test]
+fn questions_0014_preserves_pending_reviews_and_legacy_writes() -> Result<()> {
+    let db = admission_0013()?;
+    db.execute(OLD_AUDIT, ["mc", "apply", "applied", "", "old"])?;
+    db.execute(OLD_APPLICATION, ["old"])?;
+    apply(&db, 13, 14)?;
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM live_groups g JOIN join_applications a USING(group_id)
+            JOIN admission_audit u USING(application_id)
+            WHERE g.join_question IS NULL AND a.join_response IS NULL AND u.question_id IS NULL
+            AND a.status='pending' AND a.version=1 AND a.reason='hello'"
+        )?,
+        1
+    );
+    let tx = db.unchecked_transaction()?;
+    tx.execute(OLD_AUDIT, ["ma", "application_decide", "joined", "", "old"])?;
+    tx.execute(JOIN_THIRD, [])?;
+    tx.rollback()?;
+    db.execute_batch("UPDATE join_applications SET status='rejected'")?;
+    db.execute(OLD_AUDIT, ["mc", "apply", "applied", "", "new"])?;
+    db.execute(OLD_APPLICATION, ["new"])?;
+    db.execute_batch(
+        "UPDATE join_applications SET status='invalid' WHERE status='pending';
+         UPDATE chat_groups SET join_mode='open' WHERE group_id='g'",
+    )?;
+    db.execute(OLD_AUDIT, ["mc", "join", "joined", "", ""])?;
+    db.execute(OLD_AUDIT, ["mc", "invite_accept", "joined", "invite", ""])?;
+    assert_eq!(
+        scalar(&db, "SELECT count(*) FROM pragma_foreign_key_check")?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn questions_0014_requires_current_manual_snapshot_and_atomic_review_closure() -> Result<()> {
+    let db = admission_0013()?;
+    apply(&db, 13, 14)?;
+    db.execute(SET_QUESTION, [MANUAL_TEXT])?;
+    let tx = db.unchecked_transaction()?;
+    tx.execute(OLD_AUDIT, ["mc", "apply", "applied", "", "old"])?;
+    assert!(tx.execute(OLD_APPLICATION, ["old"]).is_err());
+    tx.rollback()?;
+    assert_eq!(scalar(&db, "SELECT count(*) FROM admission_audit")?, 0);
+    let response = format!(r#"{{"question":{MANUAL_TEXT},"answer":"Hello"}}"#);
+    for invalid in [
+        response.replace("q1", "q0"),
+        response.replace("Why?", "What?"),
+        response.replace(r#""Hello""#, "[1]"),
+        "{}".to_owned(),
+    ] {
+        assert!(db.execute(ANSWERED_APPLICATION, [invalid]).is_err());
+    }
+    db.execute(OLD_AUDIT, ["mc", "apply", "applied", "", "app"])?;
+    db.execute(ANSWERED_APPLICATION, [&response])?;
+    assert!(
+        db.execute("UPDATE join_applications SET join_response=NULL", [])
+            .is_err()
+    );
+    assert!(db.execute(SET_QUESTION, [AUTO_CHOICE]).is_err());
+    let close =
+        "UPDATE join_applications SET status='invalid',version=version+1 WHERE status='pending'";
+    {
+        let tx = db.unchecked_transaction()?;
+        tx.execute(close, [])?;
+        assert!(tx.execute(SET_QUESTION, ["{}"]).is_err());
+        tx.rollback()?;
+    }
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM join_applications WHERE status='pending' AND version=1"
+        )?,
+        1
+    );
+    let tx = db.unchecked_transaction()?;
+    tx.execute(OLD_AUDIT, ["ma", "application_decide", "joined", "", "app"])?;
+    tx.rollback()?;
+    let tx = db.unchecked_transaction()?;
+    tx.execute(close, [])?;
+    tx.execute(SET_QUESTION, [AUTO_CHOICE])?;
+    tx.commit()?;
+    assert!(
+        db.execute(OLD_AUDIT, ["ma", "application_decide", "joined", "", "app"])
+            .is_err()
+    );
+    assert!(
+        db.execute(
+            "UPDATE chat_groups SET join_mode='open' WHERE group_id='g'",
+            []
+        )
+        .is_err()
+    );
+    db.execute(
+        "UPDATE chat_groups SET join_mode='open',join_question=NULL WHERE group_id='g'",
+        [],
+    )?;
+    db.execute(OLD_AUDIT, ["mc", "join", "joined", "", ""])?;
+    Ok(())
+}
+
+#[test]
+fn questions_0014_checks_question_and_response_shapes_on_create_and_update() -> Result<()> {
+    let db = admission_0013()?;
+    apply(&db, 13, 14)?;
+    let create = "INSERT INTO chat_groups(group_id,group_name,join_mode,join_question)
+                  VALUES('new','New','approval',?1)";
+    for invalid in [
+        "null".to_owned(),
+        MANUAL_TEXT.replace("manual", "auto"),
+        AUTO_CHOICE.replace("auto", "manual"),
+        AUTO_CHOICE.replace("[1,3]", "[]"),
+        AUTO_CHOICE.replace(r#"["A","B","C"]"#, r#"["A"]"#),
+        AUTO_CHOICE.replace(r#","correct":[1,3]"#, ""),
+    ] {
+        assert!(db.execute(create, [&invalid]).is_err(), "{invalid}");
+        assert!(db.execute(SET_QUESTION, [&invalid]).is_err(), "{invalid}");
+    }
+    db.execute(create, [AUTO_CHOICE])?;
+    let question =
+        r#"{"id":"q3","type":"single","prompt":"Pick","review":"manual","options":["A","B"]}"#;
+    db.execute(SET_QUESTION, [question])?;
+    let answer = format!(r#"{{"question":{question},"answer":[1]}}"#);
+    assert!(
+        db.execute(ANSWERED_APPLICATION, [answer.replace("[1]", "[]")])
+            .is_err()
+    );
+    db.execute(ANSWERED_APPLICATION, [&answer])?;
+    Ok(())
+}
+
+#[test]
+fn questions_0014_auto_requires_current_grade_and_rechecks_eligibility() -> Result<()> {
+    let db = admission_0013()?;
+    apply(&db, 13, 14)?;
+    db.execute(SET_QUESTION, [AUTO_CHOICE])?;
+    assert!(db.execute(OLD_APPLICATION, ["old"]).is_err());
+    assert!(
+        db.execute(OLD_AUDIT, ["mc", "apply", "applied", "", "old"])
+            .is_err()
+    );
+    assert!(
+        db.execute(OLD_AUDIT, ["mc", "invite_accept", "joined", "invite", ""])
+            .is_err()
+    );
+    let graded = |actor: &str, op: &str, invite: &str, app: &str, id: &str| {
+        db.execute("INSERT INTO admission_audit(group_id,actor_id,op,result,subject_id,invite_id,application_id,question_id)
+                    VALUES('g',?1,?2,'joined','mc',?3,?4,?5)", [actor, op, invite, app, id])
+    };
+    graded("mc", "apply", "", "", "q2")?;
+    assert!(graded("mc", "apply", "", "", "old").is_err());
+    assert!(graded("mc", "apply", "", "app", "q2").is_err());
+    assert!(graded("ma", "apply", "", "", "q2").is_err());
+    assert!(graded("mc", "join", "", "", "q2").is_err());
+    assert!(graded("mc", "invite_accept", "", "", "q2").is_err());
+    db.execute_batch("UPDATE chat_groups SET is_public=0 WHERE group_id='g'")?;
+    assert!(graded("mc", "apply", "", "", "q2").is_err());
+    graded("mc", "apply", "invite", "", "q2")?;
+    let accept = || graded("mc", "invite_accept", "invite", "", "q2");
+    accept()?;
+    for change in [
+        "UPDATE chat_groups SET capacity=2",
+        "INSERT INTO bans VALUES('g','mc')",
+        "INSERT INTO invite_blocks VALUES('mc','ma')",
+        "UPDATE invitations SET target_id='mb'",
+        "UPDATE invitations SET status='revoked'",
+        "UPDATE invitations SET expires_at=unixepoch()",
+        "UPDATE small_group_windows SET started_at=unixepoch()-432000",
+        JOIN_THIRD,
+    ] {
+        let tx = db.unchecked_transaction()?;
+        tx.execute(change, [])?;
+        assert!(accept().is_err(), "{change}");
+        tx.rollback()?;
+    }
+    accept()?;
     Ok(())
 }

@@ -12,6 +12,7 @@ mod plaza;
 pub use plaza::Plaza;
 mod portal;
 mod protocol;
+mod question;
 mod r2;
 mod room;
 mod site;

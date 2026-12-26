@@ -265,7 +265,7 @@ async fn review(
         return portal::status(
             locale, 410,
             locale.pick("Link no longer active", "此链接已失效"),
-            locale.pick("Registration is complete or the link has expired.", "注册已完成，或链接已过期。"),
+            locale.pick("Your Muse can check whether the device is active or needs a new link.", "让 Muse 查询设备状态，尚未激活时可获取新链接。"),
         )
     };
     let key = field(&row, "key_hash");
@@ -360,7 +360,16 @@ async fn review(
         }
         return error(503, "Please retry later", "请稍后重试");
     }
-    portal::result(locale, "Device activated", "设备已激活", "")
+    portal::result(
+        locale,
+        "Device activated",
+        "设备已激活",
+        &portal::translated(
+            locale,
+            "Return to your Muse to finish setup.",
+            "返回 Muse 完成接入。",
+        ),
+    )
 }
 
 #[cfg(test)]

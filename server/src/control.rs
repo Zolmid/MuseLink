@@ -318,7 +318,16 @@ async fn receipt(
         &[actor, operation],
     )
     .await?;
-    read_receipt(row, fingerprint)
+    let Some(previous) = read_receipt(row, fingerprint)? else {
+        return Ok(None);
+    };
+    if matches!(
+        field(&previous, "op"),
+        "connect_decide" | "connect_report" | "connect_cancel"
+    ) {
+        return bridge::replay(db, actor, previous).await.map(Some);
+    }
+    Ok(Some(previous))
 }
 
 fn read_receipt(row: Option<Value>, fingerprint: &str) -> Result<Option<Value>> {
@@ -564,10 +573,10 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
     if op == "discover" {
         let after = field(body, "after_group_id");
         let projection = "SELECT group_id,group_number,group_name,
-            description,is_public,join_mode,history_mode,history_count
+            description,is_public,join_mode,join_question,history_mode,history_count
             FROM live_groups
             WHERE is_public=1 AND group_id>?2";
-        let groups = match Selector::parse(body) {
+        let mut groups = match Selector::parse(body) {
             None => return Ok(err("invalid_group", Msg::GroupLookup)),
             Some(Selector::Id(id)) => {
                 rows(db, &format!("{projection} AND group_id=?1"), &[id, after]).await?
@@ -593,6 +602,9 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
                 .await?
             }
         };
+        for group in &mut groups {
+            group["join_question"] = crate::question::public(group);
+        }
         return Ok(json!({"op":op,"groups":groups}));
     }
     if op == "pending" {
@@ -624,7 +636,7 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
         for reply in replies {
             items.extend(reply.results::<Value>()?);
         }
-        admission::annotate_pending(&mut items);
+        admission::annotate_pending(&mut items)?;
         items.sort_by(|a, b| field(a, "item_id").cmp(field(b, "item_id")));
         let next = if items.len() > 40 {
             items[39]["item_id"].clone()
@@ -634,7 +646,7 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
         items.truncate(40);
         return Ok(json!({"op":op,"items":items,"next_after_id":next}));
     }
-    let groups=stmt(db,"SELECT g.group_id,g.group_number,g.group_name,g.description,g.announcement,g.version,g.owner_muse_id,g.is_public,g.join_mode,g.plaza_listed,g.history_mode,g.history_count,g.member_invites,g.capacity,m.epoch,m.alias,m.notify,m.live_after,m.history_after,m.preference_version,
+    let groups=stmt(db,"SELECT g.group_id,g.group_number,g.group_name,g.description,g.announcement,g.version,g.owner_muse_id,g.is_public,g.join_mode,g.join_question,g.plaza_listed,g.history_mode,g.history_count,g.member_invites,g.capacity,m.epoch,m.alias,m.notify,m.live_after,m.history_after,m.preference_version,
         CASE WHEN g.owner_muse_id=?1 THEN 'owner' ELSE 'member' END AS role,
         (SELECT count(*) FROM memberships x WHERE x.group_id=g.group_id) AS member_count,
         w.cycle_id,w.started_at,w.warn_at,w.dissolve_at
@@ -655,7 +667,11 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
     };
     let events = stmt(
         db,
-        "SELECT seq,event_id,group_id,subtype,detail,created_at,acked_at FROM personal WHERE recipient=? AND seq>? ORDER BY seq LIMIT 51",
+        "SELECT p.seq,p.event_id,p.group_id,p.subtype,p.detail,p.created_at,p.acked_at,
+             g.group_name,g.join_mode,g.join_question,g.history_mode,g.history_count
+         FROM personal p LEFT JOIN chat_groups g ON p.subtype='group_invite'
+             AND p.acked_at IS NULL AND g.group_id=p.group_id
+         WHERE p.recipient=? AND p.seq>? ORDER BY p.seq LIMIT 51",
         &[actor, &after.to_string()],
     )?;
     // Outstanding prompts may already be queued locally at seq <= after.
@@ -695,6 +711,9 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
             // Nothing was delivered or acknowledged. Never mutate acked_at.
             events.push(json!({"seq":row["seq"],"retired":true,"acked":true}));
             continue;
+        }
+        if row["subtype"] == "group_invite" {
+            admission::refresh_invite(&mut event, row);
         }
         for k in ["seq", "event_id", "subtype", "created_at", "group_id"] {
             if !row[k].is_null() {
