@@ -11,15 +11,17 @@ rmcp = { version = "3.17", default-features = false, features = ["server", "macr
 schemars = "1"
 anyhow = "1"
 futures-util = { version = "0.3", features = ["sink"] }
+getrandom = "0.3"
+hex = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
+sha2 = "0.10"
+tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 toml = "0.8"
 uuid = { version = "1", features = ["v4"] }
-
-[dev-dependencies]
-tempfile = "3"
+zeroize = "1"

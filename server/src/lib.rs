@@ -3,6 +3,7 @@ mod admission;
 mod bridge;
 mod control;
 mod directory;
+mod enrollment;
 mod lifecycle;
 mod protocol;
 mod room;
@@ -58,6 +59,9 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         .success
     {
         return Response::error("Too many requests", 429);
+    }
+    if path == "/v1/enroll" || path.starts_with("/register/") {
+        return enrollment::handle(req, &env, &ip).await;
     }
     if path == "/admin" || path.starts_with("/admin/") {
         return admin::handle(req, env).await;

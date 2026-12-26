@@ -1,0 +1,248 @@
+//! Standalone CLI tests. The only network peer is this process's loopback listener.
+use anyhow::{Context, Result, ensure};
+use muselink_auth::{DeviceKey, verify_post};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+    process::{Output, Stdio},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+    process::Command,
+    time::timeout,
+};
+
+const NAMES: &str = r#"{"person_name":"Test owner","muse_name":"阿一"}"#;
+const CLIENT: &str = env!("CARGO_BIN_EXE_muselink");
+
+struct Session(TempDir);
+impl Session {
+    fn new(server: &str) -> Result<Self> {
+        let session = Self(tempfile::tempdir()?);
+        session.config(server)?;
+        Ok(session)
+    }
+    fn config(&self, server: &str) -> Result<()> {
+        fs::write(
+            self.0.path().join("config.toml"),
+            format!(
+                "server='{server}'\ntoken_file='~/private/device.token'\nsocket_path='~/queue/bridge.sock'"
+            ),
+        )?;
+        Ok(())
+    }
+    async fn run(&self, args: &[&str], input: &str) -> Result<Output> {
+        let mut child = Command::new(CLIENT)
+            .current_dir(self.0.path())
+            .env("HOME", self.0.path())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        if !input.is_empty() {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .await?;
+        }
+        Ok(timeout(Duration::from_secs(10), child.wait_with_output()).await??)
+    }
+    async fn register(&self, input: &str) -> Result<Output> {
+        self.run(&["register", "config.toml", "--owner-approved"], input)
+            .await
+    }
+    fn token(&self) -> std::path::PathBuf {
+        self.0.path().join("private/device.token")
+    }
+}
+
+fn failed(out: Output) -> Result<()> {
+    ensure!(
+        !out.status.success() && out.stdout.is_empty(),
+        "expected private failure"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn absent_consent_invalid_profile_and_invalid_origin_leave_no_state() -> Result<()> {
+    let s = Session::new("wss://muselink.invalid")?;
+    failed(s.run(&["register", "config.toml"], "").await?)?;
+    for input in [
+        r#"{"person_name":"  ","muse_name":"C"}"#,
+        r#"{"person_name":"Owner","muse_name":"C\n"}"#,
+        r#"{"person_name":"Owner","muse_name":"C","owner_authorized":true}"#,
+        &json!({"person_name":"Owner","muse_name":"呦".repeat(65)}).to_string(),
+    ] {
+        failed(s.register(input).await?)?;
+    }
+    for address in [
+        "ws://example.invalid",
+        "ws://127.0.0.2:7777",
+        "wss://user@example.invalid",
+        "wss://example.invalid/join",
+        "wss://example.invalid?x",
+        "wss://example.invalid#x",
+    ] {
+        s.config(address)?;
+        failed(s.register(NAMES).await?)?;
+    }
+    ensure!(!s.0.path().join("private").exists() && !s.0.path().join("queue").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn unbound_keys_and_symlinks_cannot_be_adopted_or_overwritten() -> Result<()> {
+    let s = Session::new("wss://muselink.invalid")?;
+    let path = s.token();
+    fs::create_dir(path.parent().unwrap())?;
+    fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o700))?;
+    fs::write(&path, "example")?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    failed(s.register(NAMES).await?)?;
+    ensure!(fs::read_to_string(&path)? == "example");
+    let original = s.0.path().join("original");
+    fs::rename(&path, &original)?;
+    symlink(&original, &path)?;
+    failed(s.register(NAMES).await?)?;
+    ensure!(path.is_symlink() && fs::read_to_string(original)? == "example");
+    Ok(())
+}
+
+fn now() -> Result<i64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64)
+}
+
+async fn serve(listener: &TcpListener, origin: &str, case: &str) -> Result<String> {
+    let mut conn = BufReader::new(timeout(Duration::from_secs(8), listener.accept()).await??.0);
+    let mut lines = String::new();
+    conn.read_line(&mut lines).await?;
+    ensure!(lines.trim_end() == "POST /v1/enroll HTTP/1.1");
+    let mut content_length = 0;
+    let mut proof = String::new();
+    loop {
+        lines.clear();
+        ensure!(conn.read_line(&mut lines).await? != 0);
+        if lines.trim().is_empty() {
+            break;
+        }
+        let (key, value) = lines.trim().split_once(": ").context("header")?;
+        match key.to_ascii_lowercase().as_str() {
+            "authorization" => proof = value.strip_prefix("MuseLink ").context("auth")?.to_string(),
+            "content-length" => content_length = value.parse()?,
+            _ => {}
+        }
+    }
+    ensure!((1..4096).contains(&content_length));
+    let mut data = vec![0; content_length];
+    conn.read_exact(&mut data).await?;
+    let verified =
+        verify_post(&proof, origin, "/v1/enroll", now()?, &data).context("proof invalid")?;
+    let request: Value = serde_json::from_slice(&data)?;
+    ensure!(
+        request == json!({"person_name":"Test owner","muse_name":"阿一","owner_authorized":true})
+    );
+    let fingerprint = hex::encode(Sha256::digest(verified.public_key));
+    let mut response = json!({
+      "op":"enroll","status":"pending","fingerprint":&fingerprint[..16],
+      "approval_url":format!("{origin}/register/{}","a".repeat(32)),
+      "expires_at":now()?+600,"untrusted":"DO-NOT-PRINT"
+    });
+    let mut status = "200 OK";
+    match case {
+        "pending" => {}
+        "active" => {
+            response["status"] = json!("active");
+            response["muse_id"] = json!("mu_test");
+            response["device_id"] = json!("d_test");
+        }
+        "fingerprint" => response["fingerprint"] = json!("invalid"),
+        "origin" => {
+            response["approval_url"] = json!(format!(
+                "https://invalid.example/register/{}",
+                "a".repeat(32)
+            ))
+        }
+        "expired" => response["expires_at"] = json!(now()? - 10),
+        "query" => {
+            response["approval_url"] = json!(format!("{origin}/register/{}?other", "a".repeat(32)))
+        }
+        "redirect" => status = "307 Temporary Redirect",
+        "error" => status = "429 Too Many Requests",
+        _ => unreachable!(),
+    }
+    let body = response.to_string();
+    let reply = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nLocation: {origin}/must-not-follow\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    conn.get_mut().write_all(reply.as_bytes()).await?;
+    Ok(verified.nonce)
+}
+
+#[tokio::test]
+async fn signed_retry_preserves_device_and_accepts_only_bound_approval() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server = format!("ws://{}", listener.local_addr()?);
+    let origin = format!("http://{}", listener.local_addr()?);
+    let s = Session::new(&server)?;
+    let mut nonces = std::collections::HashSet::new();
+    let mut first = None;
+    for case in [
+        "pending",
+        "fingerprint",
+        "origin",
+        "expired",
+        "query",
+        "redirect",
+        "error",
+        "active",
+    ] {
+        let (out, nonce) = tokio::try_join!(s.register(NAMES), serve(&listener, &origin, case))?;
+        ensure!(nonces.insert(nonce));
+        let secret = fs::read_to_string(s.token())?;
+        ensure!(DeviceKey::from_hex(&secret).is_some());
+        ensure!(
+            first.get_or_insert_with(|| secret.clone()) == &secret,
+            "device changed"
+        );
+        for file in ["private/device.token", "private/device.token.enroll"] {
+            ensure!(fs::metadata(s.0.path().join(file))?.permissions().mode() & 0o777 == 0o600);
+        }
+        for stream in [&out.stdout, &out.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            ensure!(!text.contains("DO-NOT-PRINT") && !text.contains(&secret));
+        }
+        if matches!(case, "active" | "pending") {
+            ensure!(out.status.success(), "expected a valid response");
+            let reply: Value = serde_json::from_slice(&out.stdout)?;
+            assert_eq!(reply["status"], case);
+            assert_eq!(reply.get("approval_url").is_some(), case == "pending");
+        } else {
+            failed(out)?
+        }
+    }
+    failed(
+        s.register(r#"{"person_name":"Changed","muse_name":"C"}"#)
+            .await?,
+    )?;
+    s.config("wss://elsewhere.invalid")?;
+    failed(s.register(NAMES).await?)?;
+    failed(s.run(&["daemon", "config.toml"], "").await?)?;
+    ensure!(!s.0.path().join("queue").exists());
+    ensure!(
+        timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}

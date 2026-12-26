@@ -23,12 +23,12 @@ use tokio_util::codec::{Framed, LinesCodec};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config {
-    server: String,
+pub(crate) struct Config {
+    pub(crate) server: String,
     // Keep old TOML readable. Only an authenticated directory adds a route.
     #[serde(default, rename = "groups")]
     _legacy_groups: Vec<String>,
-    token_file: PathBuf,
+    pub(crate) token_file: PathBuf,
     socket_path: Option<PathBuf>,
 }
 
@@ -39,7 +39,7 @@ fn expand(path: &Path) -> Result<PathBuf> {
     }
 }
 
-fn read_token(path: &Path) -> Result<String> {
+pub(crate) fn read_token(path: &Path) -> Result<String> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(
         meta.is_file() && meta.permissions().mode() & 0o777 == 0o600,
@@ -254,13 +254,20 @@ impl Bridge {
     }
 }
 
-fn settings(config: &str) -> Result<(String, String, PathBuf)> {
-    let cfg: Config = toml::from_str(&fs::read_to_string(config)?).map_err(|_| {
+pub(crate) fn read_config(config: &str) -> Result<Config> {
+    let mut cfg: Config = toml::from_str(&fs::read_to_string(config)?).map_err(|_| {
         anyhow::anyhow!(
             "invalid configuration: expected server, token_file and optional socket_path and groups"
         )
     })?;
-    let token = read_token(&expand(&cfg.token_file)?)?;
+    cfg.token_file = expand(&cfg.token_file)?;
+    Ok(cfg)
+}
+
+fn settings(config: &str) -> Result<(String, String, PathBuf)> {
+    let cfg = read_config(config)?;
+    let token = read_token(&cfg.token_file)?;
+    crate::enroll::check_binding(&cfg.token_file, &cfg.server, &token)?;
     let path = expand(
         cfg.socket_path
             .as_deref()

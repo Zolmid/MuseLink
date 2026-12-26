@@ -31,7 +31,7 @@ tool="$root/bootstrap/target/release/muselink-bootstrap"
 [[ "$(worker-build --version)" == "0.10.0" ]] || { echo 'Expected worker-build 0.10.0' >&2; exit 1; }
 mkdir -p "$tmp/auth" "$tmp/server/public"
 cp LICENSE "$tmp/"
-cp server/public/_headers "$tmp/server/public/"
+cp server/public/{_headers,index.html,brand.svg} "$tmp/server/public/"
 cp -R auth/{Cargo.toml,Cargo.lock,src} "$tmp/auth/"
 cp -R server/{Cargo.toml,Cargo.lock,src,migrations,package.json,package-lock.json} "$tmp/server/"
 # Compile once with --locked. Both Wrangler commands must use that same module.
@@ -119,10 +119,13 @@ for target in "${targets[@]}"; do
     check_cache "$package_path" 'public, max-age=300, must-revalidate, no-transform'
 done
 check_cache /join no-store
+curl -q --noproxy '*' --fail --silent --max-time 10 "$origin/" > "$tmp/home.html"
+cmp "$tmp/home.html" "$tmp/server/public/index.html"
+
 tests=(cargo test --locked --manifest-path client/Cargo.toml --test local_cloudflare)
 "${tests[@]}" -- --list > "$tmp/scenarios"
-[[ "$(grep -c ': test$' "$tmp/scenarios")" -ge 15 ]]
-for scenario in governance::v2_governance_handoff_refreshes_reviews_and_closes_invalid_requests interrupted_worker_redelivery v2_all_writes v2_watch_zero_group_gets_private_hint_and_automatic_delivery; do
+[[ "$(grep -c ': test$' "$tmp/scenarios")" -ge 16 ]]
+for scenario in enrollment::public_enrollment_confirms_once_then_creates_first_group governance::v2_governance_handoff_refreshes_reviews_and_closes_invalid_requests interrupted_worker_redelivery v2_all_writes v2_watch_zero_group_gets_private_hint_and_automatic_delivery; do
     grep -Fxq "$scenario: test" "$tmp/scenarios" || {
         echo "Required integration scenario missing: $scenario" >&2
         exit 1

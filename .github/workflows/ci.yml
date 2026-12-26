@@ -56,6 +56,7 @@ jobs:
           cargo test --locked --manifest-path auth/Cargo.toml
           cargo test --locked --manifest-path server/Cargo.toml
           cargo test --locked --manifest-path client/Cargo.toml --bin muselink
+          cargo test --locked --manifest-path client/Cargo.toml --test enroll
           cargo test --locked --manifest-path bootstrap/Cargo.toml -- --include-ignored
 
       - name: Build and run packaged Muse clients on Linux x86_64 and emulated ARM64

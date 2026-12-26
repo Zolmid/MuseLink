@@ -6,7 +6,7 @@ use rusqlite::{Connection, Result, params};
 use std::{fs, path::PathBuf};
 use uuid::Uuid;
 
-const MIGRATIONS: [(&str, &str); 6] = [
+const MIGRATIONS: [(&str, &str); 7] = [
     (
         "0001_directory.sql",
         include_str!("../migrations/0001_directory.sql"),
@@ -31,10 +31,14 @@ const MIGRATIONS: [(&str, &str); 6] = [
         "0006_connection_reports.sql",
         include_str!("../migrations/0006_connection_reports.sql"),
     ),
+    (
+        "0007_public_enrollment.sql",
+        include_str!("../migrations/0007_public_enrollment.sql"),
+    ),
 ];
 const OWNER: &str = include_str!("../rollback/confirm-legacy-owner.sql");
 const CHECK_ROOM: &str = include_str!("../rollback/verify-room.sql");
-const RESTORE: &str = include_str!("../rollback/0006-0004_to_0003.sql");
+const RESTORE: &str = include_str!("../rollback/0007-0004_to_0003.sql");
 
 fn apply(db: &Connection, from: usize, to: usize) -> Result<()> {
     db.execute_batch(
@@ -229,7 +233,7 @@ fn no_change_rebuilds_an_isolated_v1_copy_and_allows_reupgrade() -> Result<()> {
     out.execute_batch(CHECK_ROOM)?;
     out.execute_batch(RESTORE)?;
     assert_eq!(scalar(&out, "SELECT count(*) FROM main.d1_migrations")?, 3);
-    assert_eq!(scalar(&out, "SELECT count(*) FROM v2.d1_migrations")?, 6);
+    assert_eq!(scalar(&out, "SELECT count(*) FROM v2.d1_migrations")?, 7);
     for table in [
         "people",
         "muses",
@@ -305,7 +309,10 @@ fn downgrade_rejects_new_groups_grants_receipts_and_revocation_changes() -> Resu
         "INSERT INTO operations(muse_id,operation_id,fingerprint,response) VALUES('mc','o','mock','{}')",
         "INSERT INTO invite_blocks VALUES('ma','mb')",
         "INSERT INTO bans VALUES('g','mc')",
-        "INSERT INTO d1_migrations(name) VALUES('0006_unknown.sql')",
+        "INSERT INTO enrollment_proofs VALUES('hash','nonce',1)",
+        "INSERT INTO enrollment_quota VALUES('bucket',1,1)",
+        "INSERT INTO enrollments VALUES(printf('%064d',1),printf('%032d',2),printf('%032d',3),'person','muse',1)",
+        "INSERT INTO d1_migrations(name) VALUES('0008_unknown.sql')",
     ] {
         let input = Exports::new()?;
         input.open("current")?.execute_batch(sql)?;
@@ -368,5 +375,27 @@ fn old_official_reports_keep_private_ids_without_guessing() -> Result<()> {
         )?,
         1
     );
+    Ok(())
+}
+
+#[test]
+fn activation_quota_and_one_use_proposal_are_transactional() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    apply(&db, 0, MIGRATIONS.len())?;
+    db.execute_batch("INSERT INTO enrollment_quota VALUES('hour',10,3600);
+      INSERT INTO enrollments VALUES(printf('%064d',1),printf('%032d',2),printf('%032d',3),'person','muse',900)")?;
+    {
+        let tx = db.unchecked_transaction()?;
+        tx.execute("DELETE FROM enrollments", [])?;
+        assert!(
+            tx.execute(
+                "UPDATE enrollment_quota SET accepted=accepted+1 WHERE bucket='hour'",
+                []
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(scalar(&db, "SELECT count(*) FROM enrollments")?, 1);
+    assert_eq!(scalar(&db, "SELECT accepted FROM enrollment_quota")?, 10);
     Ok(())
 }

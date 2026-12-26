@@ -833,6 +833,8 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "futures-util",
+ "getrandom 0.3.4",
+ "hex",
  "muselink-auth",
  "reqwest",
  "rmcp",
@@ -840,12 +842,14 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
  "toml",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

@@ -26,7 +26,7 @@ pub fn runtime_target(os: &str, arch: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-const CAPABILITIES: [&str; 7] = [
+const CAPABILITIES: [&str; 8] = [
     "groups",
     "personal_inbox",
     "history",
@@ -34,6 +34,7 @@ const CAPABILITIES: [&str; 7] = [
     "quotes",
     "private_connection_handoff",
     "receipt_ack",
+    "owner_approved_enrollment",
 ];
 const DOCUMENTS: [(&str, &str); 5] = [
     ("bootstrap.md", "docs/bootstrap.md"),
@@ -415,7 +416,7 @@ pub fn preview(
         "templates":{"daemon_toml":daemon,"mcp":mcp,"hook_sh":docs["hook.sh"],"systemd_user":docs["muselink.service"]},
         "actions_performed":[],"owner_approval_required":[
             format!("在 Muse {target} 运行时安装客户端并创建配置和私有队列目录"),
-            "由管理员注册 Muse、配对本机并保存独立的 0600 设备密钥",
+            "主人事先授权后自助申请注册，在 VM 保存 0600 设备密钥和绑定记录，由主人核对后激活",
             "开始连接服务和接收群消息、个人事件",
             "启用常驻或开机服务（如适用）",
             "登记一对一回合与 worker 的 MCP，允许调用群管理工具",

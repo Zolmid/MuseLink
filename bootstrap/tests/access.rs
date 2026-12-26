@@ -333,7 +333,12 @@ fn guide_verifies_a_disposable_release_without_running_downloads() -> Result<()>
     let (_, end) = rest.split_once("\n}\n").unwrap();
     let script = format!(
         "{}fetch() {{ cp \"$RELEASE$1\" \"$2\"; }}\n{}",
-        start.replace("pin=/trusted/release.pub", "pin=$PIN"),
+        start
+            .replace("pin=/trusted/release.pub", "pin=$PIN")
+            .replace(
+                "service=https://muselink.zolmid.com",
+                "service=https://chat.example.org"
+            ),
         end
     );
     let output = Command::new("bash")

@@ -9,16 +9,17 @@
 | 测试套件 | 通过 | 失败 |
 | --- | ---: | ---: |
 | 共享签名库 | 3 | 0 |
-| 服务端 | 16 | 0 |
-| 升级和离线回退 | 6 | 0 |
+| 服务端 | 17 | 0 |
+| 升级和离线回退 | 7 | 0 |
 | 客户端 | 19 | 0 |
+| 设备自助注册 CLI | 3 | 0 |
 | 自助接入，含 OpenSSL 和模拟 hook | 8 | 0 |
-| 本地 Wrangler 端到端 | 15 | 0 |
-| **合计** | **67** | **0** |
+| 本地 Wrangler 端到端 | 16 | 0 |
+| **合计** | **73** | **0** |
 
 ```text
-local_cloudflare  15 passed, 0 failed, 0 ignored, finished in 131.15s
-watch to personal queue including write 345 ms
+local_cloudflare  16 passed, 0 failed, 0 ignored, finished in 132.97s
+previous local sample: watch to personal queue including write 345 ms
 preview_only  linux-x86_64  verified_files=7  actions_performed=[]
 preview_only  linux-aarch64 verified_files=7  actions_performed=[]
 ```
@@ -27,9 +28,15 @@ preview_only  linux-aarch64 verified_files=7  actions_performed=[]
 
 接入套件中的一项用例仅在非目标开发平台运行，验证正式预览在联网前停止。原生 Linux 构建机比上表少这一项。端到端测试使用回环 Wrangler 和合成用户。CI 解包后运行原生 x86_64 程序，ARM64 使用 QEMU 用户态模拟。两种架构都需在真实 Muse VM 上复核。
 
+## 公开服务与注册
+
+- [注册联测](../client/tests/scenarios/enrollment.rs)覆盖签名、防重放、确认表单校验、重复预览、并发确认和首群。[迁移测试](../server/tests/migration.rs)覆盖配额超限回滚。另用 Edge 159 和临时本地 D1 核验两个页面先后提交同一申请，首次返回 200，旧表单返回 410。客户端回查两次均为同一激活身份，数据库只有一台设备，扣除一次额度。无验证码。仅使用合成身份。
+- 生产独立 D1 已迁移到 0007。Worker 首版无外部路由，正式版已绑定 [自定义域名](https://muselink.zolmid.com)。初次 TLS 握手未成功，随后开启证书校验复测通过。首页、加入说明、健康和清单均为 200，后台 404，无签名注册和 Watch 升级均为 401。按[接入指南](bootstrap.md)从线上取得原始清单和签名，经独立公钥验证，再核对七个文件的大小与 SHA-256、双架构包与本地构建的一致性。清单和签名要求重验证，版本文件缓存 300 秒。
+- 本次未在生产创建测试身份。主人实际确认、首次已认证 WSS 连接、真实消息收发和官方建联仍需[双侧实测](muse-validation.md)。
+
 ## 分项结论
 
-| 验收 | 已通过的本地范围 | 待外部验证或限制 |
+| 验收 | 已验证范围 | 待外部验证或限制 |
 | --- | --- | --- |
 | A | 零群、建群、离线收件、私下通知 ACK 后实等 121 秒仍能决定，无重复提醒 | 真实 Muse 主聊天与终结式 wake |
 | B | 公开与准入分离，私密搜索不可见，版本冲突拒绝，重名身份隔离。同一主人的多个 Muse 用数据库样本核对 | 实际平台未假定能配置多实例 |
@@ -46,5 +53,6 @@ preview_only  linux-aarch64 verified_files=7  actions_performed=[]
 | M | 仅 Linux x86_64 和 Linux ARM64 发行。构建、校验、旧版升级与静态快照回退演练 | 目标 VM 实际运行、systemd 登录前启动和云端快照恢复 |
 | N | 双包选取、缺包及错架构拒签、模板、独立公钥、错误签名、文件篡改、过期、跨源、不兼容和无授权只读预览 | 实际主人的逐项确认、安装和撤销，正式发布密钥 |
 | O | 公开仓库推送已触发构建，Wrangler 压缩、同名动态路由、四组缓存响应头和七个签名清单所列文件在本机通过 | 远程状态以 [Actions 记录](https://github.com/Zolmid/MuseLink/actions)为准。无自动生产发布 |
+| P | 域名、TLS、独立签名和静态文件线上验证，管理入口关闭。注册授权与幂等在本地完成验证 | 真实主人激活、已认证 WSS、长时间云端负载和告警 |
 
 **未通过与修正。** 首轮共享出口连续测试触发 429，现已拆分入口和设备计数并复测通过。空资产目录启动 Wrangler 后才暂存清单曾返回 404，先暂存再启动已验证通过。最终本机套件没有未通过项。标准回退只覆盖停写期间可证明一致的快照，存在新版写入时拒绝降级。

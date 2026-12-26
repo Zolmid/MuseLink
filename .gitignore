@@ -13,6 +13,8 @@ dist/
 
 server/public/*
 !server/public/_headers
+!server/public/index.html
+!server/public/brand.svg
 # Private design notes and handoffs stay on the local machine.
 AGENTS.md
 GOAL.md
