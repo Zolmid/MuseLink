@@ -86,10 +86,16 @@ mod enrollment {
             .await
             .map_err(reqwest::Error::without_url)?;
         ensure!(page.status().is_success(), "approval preview unavailable");
+        ensure!(
+            page.headers()
+                .get(reqwest::header::CACHE_CONTROL)
+                .is_some_and(|h| h == "private, no-store, no-transform"),
+            "approval page must remain private and unmodified"
+        );
         let html = page.text().await.map_err(reqwest::Error::without_url)?;
         let lower = html.to_ascii_lowercase();
         ensure!(
-            !lower.contains("captcha") && !lower.contains("turnstile"),
+            !lower.contains("captcha") && !lower.contains("turnstile") && !lower.contains("<script"),
             "unexpected human verification challenge"
         );
         ensure!(

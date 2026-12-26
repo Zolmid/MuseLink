@@ -24,7 +24,7 @@ async fn page(db: &D1Database, content: &str) -> Result<Response> {
             .replace("<!--result-->", content),
     )?;
     let headers = response.headers_mut();
-    headers.set("Cache-Control", "private, no-store")?;
+    headers.set("Cache-Control", "private, no-store, no-transform")?;
     headers.set("Referrer-Policy", "no-referrer")?;
     headers.set("X-Content-Type-Options", "nosniff")?;
     headers.set("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")?;

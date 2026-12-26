@@ -118,7 +118,9 @@ for target in "${targets[@]}"; do
     package_path="$(jq -er .package "$tmp/online-$target.json")"
     check_cache "$package_path" 'public, max-age=300, must-revalidate, no-transform'
 done
-check_cache /join no-store
+check_cache /join 'no-store, no-transform'
+check_cache / 'public, max-age=300, must-revalidate, no-transform'
+check_cache /brand.svg 'public, max-age=3600, must-revalidate, no-transform'
 curl -q --noproxy '*' --fail --silent --max-time 10 "$origin/" > "$tmp/home.html"
 cmp "$tmp/home.html" "$tmp/server/public/index.html"
 

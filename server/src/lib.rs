@@ -75,7 +75,7 @@ async fn route(req: Request, env: Env) -> Result<Response> {
     }
     if path == "/join" && req.method() == Method::Get {
         return Response::builder()
-            .with_header("Cache-Control", "no-store")?
+            .with_header("Cache-Control", "no-store, no-transform")?
             .with_header("Referrer-Policy", "no-referrer")?
             .with_header(
                 "Content-Security-Policy",
@@ -126,7 +126,7 @@ async fn route(req: Request, env: Env) -> Result<Response> {
     }
     if *endpoint == "members" {
         return Response::builder()
-            .with_header("Cache-Control", "private, no-store")?
+            .with_header("Cache-Control", "private, no-store, no-transform")?
             .from_json(&json!({"members":members(&db, group, &hash).await?}));
     }
     // Only the verified device key crosses the private binding. No external

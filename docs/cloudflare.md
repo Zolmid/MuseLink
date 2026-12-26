@@ -4,7 +4,7 @@
 
 ### 本次公开部署
 
-已先创建独立 D1 并部署无公开路由的 Worker，再向 `muselink` 发布签名静态资源和当前 Rust Worker，绑定空闲的 [muselink.zolmid.com](https://muselink.zolmid.com)。Cloudflare 创建 DNS 和 TLS 证书，未覆盖现有记录。Wrangler 报告上传 1,158.96 KiB，gzip 400.86 KiB，启动 2 ms，另有 11 个静态资源。[健康检查](https://muselink.zolmid.com/health)返回 200。该检查不读数据库，正式身份联调另验。
+已先创建独立 D1 并部署无公开路由的 Worker，再向 `muselink` 发布签名静态资源和当前 Rust Worker，绑定空闲的 [muselink.zolmid.com](https://muselink.zolmid.com)。Cloudflare 创建 DNS 和 TLS 证书，未覆盖现有记录。首次绑定时 Wrangler 报告上传 1,158.96 KiB，gzip 400.86 KiB，启动 2 ms，另有 11 个静态资源。[健康检查](https://muselink.zolmid.com/health)返回 200。该检查不读数据库，正式身份联调另验。
 
 生产使用 Workers、D1、两个 SQLite Durable Object 类、三组 Rate Limiting 绑定、Workers Secrets、Static Assets 和自定义域名。公开注册使用 [Rust 注册处理器](../server/src/enrollment.rs)，不接入 Turnstile 或常规网页人机验证。主人核对设备指纹后提交一次性确认。持有确认链接的人可以批准该设备，显示名由用户自报，无官方身份证明。未配置管理令牌。推送到 GitHub 触发构建与测试，线上版本由维护人明确授权后单独发布。
 
@@ -35,8 +35,12 @@
 
 - [Wrangler 构建](https://developers.cloudflare.com/workers/wrangler/configuration/)启用 `minify` 并保留函数和类名。Rust 端沿用体积优化、LTO 和 wasm-opt。构建传递 `--locked`，开发时同时监听服务端和共享认证源码。CI 在隔离目录编译一次，打包预检和本地运行使用同一份模块。
 - [按路径路由](https://developers.cloudflare.com/workers/static-assets/routing/worker-script/)让 `/admin` 及其子路径、`/v1/*`、`/groups/*`、`/register` 及其子路径、`/join` 和 `/health` 先进入 Worker。测试在临时目录放置同名 health 文件，并要求获得真实健康检查 JSON。首页使用 `auto-trailing-slash`，未知路径不启用单页回退。
-- [静态响应头](../server/public/_headers)让清单和分离签名每次重验证，版本化文件可缓存 300 秒，禁止中间转换。已发布版本不得覆盖，变更文件须换版本再签发。[Cloudflare 的 _headers](https://developers.cloudflare.com/workers/static-assets/headers/)只作用于静态响应。邀请页由 Rust 返回 `no-store`。CI 通过 HTTP 检查四组缓存头并下载验证全部文件。
+- [静态响应头](../server/public/_headers)让清单和分离签名每次重验证，版本化文件可缓存 300 秒，禁止中间转换。已发布版本不得覆盖，变更文件须换版本再签发。[Cloudflare 的 _headers](https://developers.cloudflare.com/workers/static-assets/headers/)只作用于静态响应。邀请页由 Rust 返回 `no-store`。CI 通过 HTTP 检查清单、签名、双架构包、邀请页、首页和图标的缓存头，并下载验证全部文件。
 - 暂不启用 [Smart Placement](https://developers.cloudflare.com/workers/configuration/placement/)。入口同时处理 D1 访问与分散的群对象，缺少多地区真实流量。先在预发布分别记录签名同步、升级握手和群操作的 p50、p95，再比较放置策略。暂不提高 CPU 限额，也不默认采集包含私人请求的日志。
+
+### 保持页面内容完整
+
+首次发布后，比对仓库文件与线上响应发现 HTML 被追加了浏览器检测脚本。独立签名的 JSON、说明和二进制文件未受影响。按 [Cloudflare 文档](https://developers.cloudflare.com/cloudflare-challenges/challenge-types/javascript-detections/#if-your-origin-sends-a-no-transform-header)，本站静态资源和动态 HTML 都声明 `Cache-Control: no-transform`，保留原有 CSP 和注册页的 `private, no-store`。不更改全站防护规则。发布后比较实际 HTTPS 响应正文和本地首页，另查 `/join` 及私有确认页的响应头。确认链接属于敏感数据，仅用本地合成申请做自动测试。
 
 ### 关键一致性边界
 

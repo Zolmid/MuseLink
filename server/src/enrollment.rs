@@ -78,7 +78,7 @@ pub async fn handle(req: Request, env: &Env, ip: &str) -> Result<Response> {
         review(req, env, &db, &url, local, ip).await?
     };
     let h = out.headers_mut();
-    h.set("Cache-Control", "private, no-store")?;
+    h.set("Cache-Control", "private, no-store, no-transform")?;
     h.set("Referrer-Policy", "strict-origin")?;
     h.set("X-Content-Type-Options", "nosniff")?;
     h.set("X-Robots-Tag", "noindex, nofollow, noarchive")?;
