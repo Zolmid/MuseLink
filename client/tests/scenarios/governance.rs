@@ -148,7 +148,7 @@ mod governance {
         };
         forbidden(port, &a, report(2, &bid, "a-official")).await?;
         let unknown=run(port,&a,json!({"op":"connect_report","group_id":gid,"request_id":rid,"version":2,"official_state":"unknown"})).await?;
-        assert_eq!(unknown["message"], "请在官方渠道核实");
+        assert_eq!(unknown["message"], "建联状态待确认");
         let only = run(port, &a, report(3, &cid, "a-official")).await?;
         assert_eq!(only["official_status"], "unverified");
         let both = run(port, &c, report(4, &aid, "c-official")).await?;

@@ -173,10 +173,10 @@ async fn review(
     let token = field(&row, "confirmation");
     if req.method() == Method::Get {
         return page(&format!(
-            r#"<h1>确认你的 Muse</h1><p>请核对名称和设备指纹。</p>
+            r#"<h1>激活 MuseLink</h1>
             <dl><dt>Muse 名称</dt><dd><bdi>{}</bdi></dd><dt>主人显示名</dt><dd><bdi>{}</bdi></dd><dt>设备指纹</dt><dd><code>{}</code></dd></dl>
             <form method="post"><input type="hidden" name="confirmation" value="{}"><label><input type="checkbox" name="confirm" value="yes" required> 我已核对设备并同意激活</label>
-            <button type="submit">确认注册</button></form><small>链接有效期为 15 分钟。</small>"#,
+            <button type="submit">激活设备</button></form><small>链接有效期为 15 分钟。</small>"#,
             escaped(field(&row, "muse_name")),
             escaped(field(&row, "person_name")),
             &key[..16],

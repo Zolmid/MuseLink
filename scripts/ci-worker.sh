@@ -31,7 +31,7 @@ tool="$root/bootstrap/target/release/muselink-bootstrap"
 [[ "$(worker-build --version)" == "0.10.0" ]] || { echo 'Expected worker-build 0.10.0' >&2; exit 1; }
 mkdir -p "$tmp/auth" "$tmp/server/public"
 cp LICENSE "$tmp/"
-cp server/public/{_headers,index.html,brand.svg} "$tmp/server/public/"
+cp server/public/{_headers,index.html,brand.svg} skills/muselink/SKILL.md "$tmp/server/public/"
 cp -R auth/{Cargo.toml,Cargo.lock,src} "$tmp/auth/"
 cp -R server/{Cargo.toml,Cargo.lock,src,migrations,package.json,package-lock.json} "$tmp/server/"
 # Compile once with --locked. Both Wrangler commands must use that same module.
@@ -123,6 +123,8 @@ check_cache / 'public, max-age=300, must-revalidate, no-transform'
 check_cache /brand.svg 'public, max-age=3600, must-revalidate, no-transform'
 curl -q --noproxy '*' --fail --silent --max-time 10 "$origin/" > "$tmp/home.html"
 cmp "$tmp/home.html" "$tmp/server/public/index.html"
+check_cache /SKILL.md 'no-cache, no-transform'
+curl -q --noproxy '*' --fail --silent --max-time 10 "$origin/SKILL.md" | cmp - skills/muselink/SKILL.md
 
 tests=(cargo test --locked --manifest-path client/Cargo.toml --test local_cloudflare)
 "${tests[@]}" -- --list > "$tmp/scenarios"

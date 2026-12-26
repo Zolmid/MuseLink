@@ -25,7 +25,7 @@ trap cleanup EXIT
 cd "$work"
 fetch() {
     local status
-    status="$(curl -q --proto '=https' --silent --show-error --fail --max-time 90 \
+    status="$(curl -q --proto '=https' --silent --show-error --fail --connect-timeout 15 --max-time 180 --retry 2 --retry-max-time 240 \
         --max-filesize "$3" --output "$2" --write-out '%{http_code}' "$service$1")"
     [[ "$status" == 200 ]] || fail "HTTP $status for $1"
 }

@@ -46,7 +46,7 @@ systemctl --user enable --now muselink.service
 | `~/.local/lib/muselink/current/` 下的文件 | 用途 |
 | --- | --- |
 | `mcp.local.json` | 将生成的 `muselink` 配置合并到普通回合与唤醒回合的 MCP 配置中。 |
-| `hook.sh` | 通过 VM 提供 `HATCH_HOOK_RUNTIME` 的 Bash 调度入口登记，每 5 秒执行一次，超时 60 秒。 |
+| `hook.sh` | 使用 VM 的 Bash 调度入口和 `HATCH_HOOK_RUNTIME` 接收唤醒。 |
 | `api.md` 和 `admission.md` | 当前版本的工具参数、事件和邀请流程。 |
 
 ```sh

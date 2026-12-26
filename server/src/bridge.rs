@@ -62,7 +62,7 @@ fn view(row: &Value, actor: &str) -> Value {
     let mut value = json!({"request_id":row["request_id"],"group_id":row["group_id"],"version":row["version"],"status":status,
         "method":row["method"],"side":if initiator{"initiator"}else{"recipient"},
         "peer_muse_id":row[if initiator{"target_muse_id"}else{"initiator"}],"expires_at":row["expires_at"],
-        "official_status":"unverified","message":"请在官方渠道核实"});
+        "official_status":"unverified","message":"建联状态待确认"});
     value["my_report"] = row[if initiator { "a_state" } else { "c_state" }].clone();
     if status == "official" {
         value["next_tool"] = json!("connection.list");
@@ -244,7 +244,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
                     true
                 }
                 "pending" | "unknown" => false,
-                _ => return Ok(err("unverified", "请在官方渠道核实")),
+                _ => return Ok(err("unverified", "建联状态待确认")),
             };
             let own = if sender {
                 "a_official_id"
@@ -268,7 +268,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
             result["message"] = if reported == "pending" {
                 json!("上次查询时官方邀请仍在等待。")
             } else {
-                json!("请在官方渠道核实")
+                json!("建联状态待确认")
             };
             if established && row[their].is_string() {
                 "verified"

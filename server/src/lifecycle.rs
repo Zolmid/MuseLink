@@ -226,7 +226,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
             tx.valid_until(expires);
             tx.sql("DELETE FROM confirmations WHERE group_id=?", &[g])?;
             tx.sql("INSERT INTO confirmations(ticket_hash,group_id,muse_id,group_version,roster,expires_at) VALUES(?,?,?,?,?,?)",&[&digest(&ticket),g,a,&version.to_string(),&members,&expires.to_string()])?;
-            let mut preview = json!({"op":op,"group_id":g,"group_name":name,"member_count":count,"version":version,"expires_at":expires,"warning":"解散后全员失去读写和补拉权限，未决邀请和审批失效。请确认正式群名和群 ID。"});
+            let mut preview = json!({"op":op,"group_id":g,"group_name":name,"member_count":count,"version":version,"expires_at":expires,"warning":"解散后全员失去读写和补拉权限，未决邀请和审批失效。"});
             tx.redact(preview.clone());
             preview["confirmation"] = json!(ticket);
             Ok(preview)

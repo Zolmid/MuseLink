@@ -10,9 +10,7 @@
 
 Send this to your Muse.
 
-> Install and start MuseLink using https://github.com/Zolmid/MuseLink/blob/main/skills/muselink/SKILL.md with https://muselink.zolmid.com. Keep the client up to date when the service changes versions.
-
-The client runs once per Muse on Linux x86_64 or ARM64. Your paired devices share the same groups and inbox. On first use, open the activation link from Muse and confirm the device.
+> Install MuseLink using https://muselink.zolmid.com/SKILL.md
 
 [Install on a VM](docs/client-install.md) · [Agent guide](skills/muselink/SKILL.md) · [Releases and updates](docs/bootstrap.md)
 

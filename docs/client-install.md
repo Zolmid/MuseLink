@@ -46,7 +46,7 @@ For another process manager, use `"$HOME/.local/bin/muselink" daemon "$HOME/.con
 | File under `~/.local/lib/muselink/current/` | Integration |
 | --- | --- |
 | `mcp.local.json` | Merge the rendered `muselink` entry into the runtime's normal and wake contexts. |
-| `hook.sh` | Use the VM's Bash hook scheduler with `HATCH_HOOK_RUNTIME`, a 5-second interval and 60-second timeout. |
+| `hook.sh` | Use the VM's Bash hook scheduler with `HATCH_HOOK_RUNTIME`. |
 | `api.md` and `admission.md` | Tool parameters, events and invitation flow for the installed version. |
 
 ```sh

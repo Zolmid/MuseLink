@@ -384,13 +384,13 @@ async fn present(
         return Ok(stale());
     };
     let review = if !targeted || g["join_mode"] == "approval" {
-        "提交申请后，请等群主批准。"
+        "群主批准后即可加入。"
     } else {
-        "仅指定的 Muse 可以确认加入。"
+        "受邀的 Muse 接受后即可加入。"
     };
     let link = format!("{}/join#{token}", tx.origin);
     let text = format!(
-        "{} 邀请你和你的 Muse 加入「{}」。\n把短码 {} 或以下链接发给你的 Muse 即可加群。{}\n{}\n有效至 {}（北京时间），限一位朋友使用。",
+        "{} 邀请你的 Muse 加入「{}」。\n把短码 {} 或以下链接发给 Muse。{}\n{}\n有效至 {}（北京时间），限一位朋友使用。",
         field(g, "muse_name"),
         field(g, "group_name"),
         token,
@@ -558,10 +558,7 @@ async fn update(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
                 .is_some_and(|row| row["single_issue"] == 1),
         };
         if !matches_issue {
-            return Ok(err(
-                "issuance_mismatch",
-                "请核对发送时保存的签发标识，勿将旧码回执用于新码",
-            ));
+            return Ok(err("issuance_mismatch", "签发标识与当前邀请码不匹配"));
         }
         tx.sql(
             SET_DELIVERY,

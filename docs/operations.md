@@ -51,7 +51,7 @@ tool=bootstrap/target/release/muselink-bootstrap
 pin="$(mktemp)"
 "$tool" stage "$PUBLIC_ORIGIN" "$RELEASE_SEED" "$ASSETS" > "$pin"
 cmp "$RELEASE_PIN" "$pin"
-cp server/public/index.html server/public/brand.svg server/public/_headers "$ASSETS/"
+cp server/public/index.html server/public/brand.svg server/public/_headers skills/muselink/SKILL.md "$ASSETS/"
 jq -e --arg origin "$PUBLIC_ORIGIN" '
   .mode == "release" and .service_origin == $origin and
   .websocket == ($origin | sub("^https:";"wss:")) and

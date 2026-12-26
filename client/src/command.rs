@@ -76,7 +76,7 @@ pub struct Command {
     /// For every write, generate a new UUID and reuse it only for an exact retry.
     pub operation_id: Option<String>,
     /// Operation fields, e.g. group_id, version or epoch from groups, target_muse_id,
-    /// or a pending item's ID and version. Never supply credentials or a sender here.
+    /// or a pending item's ID and version.
     #[serde(default)]
     pub args: BTreeMap<String, Value>,
 }

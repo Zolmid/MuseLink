@@ -79,7 +79,7 @@ struct Pull {
     limit: Option<u32>,
     /// Personal system events only, including when this Muse has no groups.
     personal_only: Option<bool>,
-    /// Hooks should set this to honor mute and mention/reply preferences.
+    /// Filter by mute and mention/reply preferences.
     wake_only: Option<bool>,
 }
 

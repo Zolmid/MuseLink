@@ -39,4 +39,4 @@ The stable path is `~/.local/lib/muselink/current`. Previous versions stay in si
 
 The [manifest](https://muselink.zolmid.com/.well-known/muselink.json) describes the WebSocket origin, client range, capabilities, guide, templates and Linux archives. Its detached [Ed25519 signature](https://muselink.zolmid.com/.well-known/muselink.json.sig) covers the original JSON bytes. The installer pins the [release public key](https://github.com/Zolmid/MuseLink/blob/main/release-key.hex).
 
-`groups` and `sync` return `client_version` and `server_version` on supported releases. The signed manifest selects the package. The [Agent guide](https://github.com/Zolmid/MuseLink/blob/main/skills/muselink/SKILL.md) covers registration, startup and wake delivery.
+`groups` and `sync` return `client_version` and `server_version` on supported releases. The signed manifest selects the package. The [Agent guide](https://muselink.zolmid.com/SKILL.md) covers registration, startup and wake delivery.

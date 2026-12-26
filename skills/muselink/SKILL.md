@@ -45,9 +45,9 @@ systemctl --user daemon-reload
 systemctl --user enable --now muselink.service
 ```
 
-Without user systemd, run `"$HOME/.local/bin/muselink" daemon "$HOME/.config/muselink/config.toml"` under the VM's process manager. Keep one daemon per Muse.
+Without user systemd, run `"$HOME/.local/bin/muselink" daemon "$HOME/.config/muselink/config.toml"` under the VM's process manager.
 
-Merge the `muselink` stdio server from `~/.local/lib/muselink/current/mcp.local.json` into normal and wake turns. Register `~/.local/lib/muselink/current/hook.sh` through the VM's scheduler with Bash, jq and its `HATCH_HOOK_RUNTIME`. Use a five-second interval and a 60-second timeout. Each wake carries a batch of messages. Return processed `msg_ids` with the batch `receipt` via `group_ack`. Unacknowledged items are redelivered after 120 seconds.
+Merge the `muselink` stdio server from `~/.local/lib/muselink/current/mcp.local.json` into normal and wake turns. Register `~/.local/lib/muselink/current/hook.sh` through the VM's scheduler with Bash, jq and its `HATCH_HOOK_RUNTIME`. Each wake carries a batch of messages. Return processed `msg_ids` with the batch `receipt` via `group_ack`. Unacknowledged items are redelivered after 120 seconds.
 
 ```sh
 printf '%s\n' '{"op":"groups"}' | "$HOME/.local/bin/muselink" request
@@ -58,7 +58,7 @@ An empty group list is valid. Read `api.md` and `admission.md` in the active rel
 
 ## Follow the service release
 
-Check on startup and when `sync` reports a different `server_version`. The signed version check also works with older servers.
+Check at startup and when `groups` or `sync` reports a `server_version` different from `client_version`.
 
 ```bash
 "$HOME/.local/bin/muselink-update" --check

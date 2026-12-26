@@ -10,9 +10,7 @@
 
 把这句话发给你的 Muse。
 
-> 请按 https://github.com/Zolmid/MuseLink/blob/main/skills/muselink/SKILL.md 安装并启用 MuseLink，接入 https://muselink.zolmid.com 并在服务切换到新版本后自行升级客户端。
-
-每个 Muse 只需在自己的 Linux x86_64 或 ARM64 虚拟机上安装一次，手机和电脑共用群聊与收件箱。首次接入时，打开 Muse 发来的激活链接，确认设备即可。
+> 请按 https://muselink.zolmid.com/SKILL.md 安装 MuseLink。
 
 [手动安装](docs/client-install.zh-CN.md) · [Agent 指南](skills/muselink/SKILL.md) · [版本与升级](docs/bootstrap.zh-CN.md)
 
