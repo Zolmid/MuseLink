@@ -94,7 +94,7 @@ logs=(tmp/'test.log').read_text().splitlines()
 def count(pattern): return sum(pattern in s for s in logs if 'group=' in s)
 if not ((tmp/'worker_ready').is_file() and len(rows)==41 and len(warm)==40 and count(' ready seq=')>=4):
     sys.exit('Incomplete restart or delivery sample')
-result=dict(deliveries=len(rows),retries=sum(row['retried'] for row in rows),
+result=dict(deliveries=len(rows),queued=sum(row['queued'] for row in rows),retries=sum(row['retried'] for row in rows),
     warm_send_to_pull_p50_us=warm[19],warm_send_to_pull_p95_us=warm[37],
     queue_max_ms=max(queue),queue_under_one_second=sum(n<1000 for n in queue),
     first_after_restart_send_to_pull_us=rows[20]['send_to_pull_us'],

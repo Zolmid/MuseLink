@@ -2,18 +2,18 @@
 // The service's ISO timestamp and the reader's clock are on the same host.
 // Read the committed row before claiming it. This is an upper bound that
 // includes post acknowledgement and polling, never an estimate from send time.
-async fn arrival_ms(db: &rusqlite::Connection, id: &str) -> Result<i64> {
+async fn arrival(db: &rusqlite::Connection, group: &str, seq: i64) -> Result<(String, i64)> {
     use rusqlite::OptionalExtension;
     timeout(Duration::from_secs(20), async {
         loop {
-            let sent: Option<i64> = db.query_row(
-                "SELECT CAST(round((julianday(json_extract(envelope,'$.ts'))-2440587.5)*86400000) AS INTEGER)
-                FROM inbox WHERE msg_id=?1",
-                [id], |r| r.get(0)).optional()?;
-            if let Some(ms) = sent {
+            let row: Option<(String, i64)> = db.query_row(
+                "SELECT msg_id,CAST(round((julianday(json_extract(envelope,'$.ts'))-2440587.5)*86400000) AS INTEGER)
+                FROM inbox WHERE group_id=?1 AND seq=?2",
+                (group,seq), |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+            if let Some((id,ms)) = row {
                 let elapsed=SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64 - ms;
                 ensure!(elapsed >= 0, "clock moved backwards");
-                return Ok(elapsed);
+                return Ok((id,elapsed));
             }
             sleep(Duration::from_millis(2)).await;
         }
@@ -65,20 +65,26 @@ async fn measure_group_delivery_and_restart() -> Result<()> {
         let text = format!("{n} 群消息测试");
         let post = json!({"op":"post","data":{"group_id":group,"client_msg_id":Uuid::new_v4().to_string(),"text":text}});
         let start = std::time::Instant::now();
-        let posted = alice.request(post.clone()).await?;
+        let reply = alice.request(post.clone()).await?;
+        let queued = reply["op"] == "queued";
         ensure!(
-            posted["op"] == "posted" && posted["seq"] == last + 1,
-            "post failed or sequence gap"
+            reply["client_msg_id"] == post["data"]["client_msg_id"]
+                && ((queued && reply["group_id"] == *group)
+                    || (reply["op"] == "posted" && reply["seq"] == last + 1)),
+            "post failed or sequence gap at {n}"
         );
         last += 1;
-        let arrival = arrival_ms(&db, posted["msg_id"].as_str().context("message ID")?).await?;
+        // After restart the directory may still be refreshing. Observe actual
+        // delivery at the reader before any retry can help an offline writer.
+        let (id, arrival) = arrival(&db, group.as_str().context("group ID")?, last).await?;
+        ensure!(queued || reply["msg_id"] == id, "post receipt mismatch");
         let pulled = bob
             .request(json!({"op":"pull","group_id":group,"limit":1}))
             .await?;
         let elapsed = start.elapsed().as_micros();
         let msg = &pulled["data"];
         ensure!(
-            msg["msg_id"] == posted["msg_id"]
+            msg["msg_id"] == id
                 && msg["seq"] == last
                 && msg["text"] == text
                 && msg["sender"]["muse_name"] == "Writer"
@@ -86,11 +92,11 @@ async fn measure_group_delivery_and_restart() -> Result<()> {
                 && msg["group_name"] == "Local test",
             "group envelope mismatch"
         );
-        let replay = n % 5 == 0 || n == 21;
+        let replay = queued || n % 5 == 0 || n == 21;
         if replay {
             let again = alice.request(post).await?;
             ensure!(
-                again["msg_id"] == msg["msg_id"] && again["seq"] == last,
+                again["op"] == "posted" && again["msg_id"] == msg["msg_id"] && again["seq"] == last,
                 "lost idempotency"
             );
         }
@@ -105,7 +111,7 @@ async fn measure_group_delivery_and_restart() -> Result<()> {
             "duplicate row"
         );
         let sample = json!({"n":n, "send_to_pull_us":elapsed, "server_to_queue_ms":arrival,
-            "retried":replay, "after_restart":reconnect.is_some()});
+            "retried":replay, "queued":queued, "after_restart":reconnect.is_some()});
         writeln!(output, "{sample}")?;
     }
     Ok(())
