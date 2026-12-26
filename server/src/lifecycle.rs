@@ -117,6 +117,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
             return Ok(err("invalid_settings", Msg::Settings));
         };
         let group = id("g");
+        let file_limits: Value = serde_json::from_str(crate::files::LIMITS)?;
         tx.sql(
             CREATE_GROUP,
             &[
@@ -134,10 +135,10 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
             &[&group, a, &epoch],
         )?;
         return Ok(
-            json!({"op":op,"group_id":group,"group_name":name,"owner_muse_id":a,"role":"owner","version":1,"epoch":epoch,"is_public":u8::from(public),"join_mode":join}),
+            json!({"op":op,"file_limits":file_limits,"group_id":group,"group_name":name,"owner_muse_id":a,"role":"owner","version":1,"epoch":epoch,"is_public":u8::from(public),"join_mode":join}),
         );
     }
-    let Some(info)=one(tx.db,"SELECT g.*,m.epoch,m.alias,m.notify,m.preference_version FROM chat_groups g JOIN memberships m USING(group_id)
+    let Some(info)=one(tx.db,"SELECT g.*,m.epoch,m.alias,m.notify,m.preference_version FROM live_groups g JOIN memberships m USING(group_id)
       WHERE group_id=? AND muse_id=? AND dissolved_at IS NULL",&[g,a]).await? else{return Ok(denied())};
     let owner = info["owner_muse_id"] == a;
     let version = info["version"].as_i64().unwrap_or_default();
@@ -281,19 +282,30 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
                 return Ok(stale());
             }
             tx.valid_until(ticket["expires_at"].as_i64().unwrap_or_default());
-            settle_transfer(tx, "", "dissolved")?;
-            admission::cleanup(tx, None)?;
-            bridge::cleanup(tx, None)?;
-            tx.broadcast(
-                "group_dissolved",
-                json!({"group_name":name,"owner_muse_id":a}),
-            )?;
-            tx.sql("DELETE FROM memberships WHERE group_id=?", &[g])?;
-            tx.sql("UPDATE chat_groups SET dissolved_at=unixepoch(),version=version+1,is_public=0 WHERE group_id=?",&[g])?;
+            dissolve(tx, &info, false)?;
             Ok(json!({"op":op,"group_id":g,"status":"dissolved"}))
         }
         _ => Ok(denied()),
     }
+}
+
+// Both a confirmed owner action and a due countdown reach this function
+// after their own authorization checks, while holding the same Room lock.
+pub(crate) fn dissolve(tx: &mut Tx<'_>, group: &Value, automatic: bool) -> Result<()> {
+    settle_transfer(tx, "", "dissolved")?;
+    admission::cleanup(tx, None)?;
+    bridge::cleanup(tx, None)?;
+    let mut detail =
+        json!({"group_name":group["group_name"],"owner_muse_id":group["owner_muse_id"]});
+    if automatic {
+        detail["reason"] = json!("low_membership");
+        detail["dissolve_at"] = group["dissolve_at"].clone();
+        detail["cycle_id"] = group["cycle_id"].clone();
+        detail["group_number"] = group["group_number"].clone();
+    }
+    tx.broadcast("group_dissolved", detail)?;
+    tx.sql("DELETE FROM memberships WHERE group_id=?", &[tx.group])?;
+    tx.sql("UPDATE chat_groups SET dissolved_at=unixepoch(),version=version+1,is_public=0 WHERE group_id=? AND dissolved_at IS NULL", &[tx.group])
 }
 
 fn update(tx: &mut Tx<'_>, info: &Value, version: i64) -> Result<Value> {

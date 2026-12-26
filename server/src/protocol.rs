@@ -1,7 +1,7 @@
 use crate::directory::Device;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 pub const MAX_FRAME: usize = 64 * 1024;
@@ -24,6 +24,7 @@ pub enum Frame {
 #[serde(deny_unknown_fields)]
 pub struct Post {
     pub client_msg_id: String,
+    #[serde(default)]
     text: String,
     #[serde(default)]
     pub reply_to: Option<String>,
@@ -35,14 +36,51 @@ pub struct Post {
     extra: Map<String, Value>,
 }
 
+// A sender may echo previously displayed metadata. Only the reference
+// identifies the attachment for retries. The Room supplies the other fields.
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Attachment {
+#[serde(untagged, deny_unknown_fields)]
+enum Attachment {
+    File {
+        file_ref: String,
+        #[serde(rename = "name", skip_serializing)]
+        _name: Option<String>,
+        #[serde(rename = "mime", skip_serializing)]
+        _mime: Option<String>,
+        #[serde(rename = "size", skip_serializing)]
+        _size: Option<u64>,
+        #[serde(rename = "sha256", skip_serializing)]
+        _sha256: Option<String>,
+    },
+    // Retain the old payload layout for existing message receipts. A legacy
+    // reference is display-only and never becomes an R2 permission grant.
+    Legacy {
+        name: String,
+        #[serde(rename = "ref")]
+        reference: String,
+        mime: String,
+        size: u64,
+    },
+}
+
+// Whitelist the fields that can travel in an envelope. The file record also
+// contains private storage keys, uploader identity and membership details.
+#[derive(Serialize, Deserialize)]
+pub struct FileMetadata {
+    pub file_ref: String,
     name: String,
-    #[serde(rename = "ref")]
-    reference: String,
     mime: String,
     size: u64,
+    sha256: String,
+}
+
+pub fn valid_file_ref(value: &str) -> bool {
+    value.strip_prefix("f_").is_some_and(|id| {
+        id.len() == 32
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 fn valid_id(s: &str) -> bool {
@@ -58,11 +96,30 @@ impl Post {
             && self.mentions.len() <= 64
             && self.mentions.iter().all(|s| valid_id(s))
             && self.attachments.len() <= 16
-            && self.attachments.iter().all(|a| {
-                (1..=512).contains(&a.name.len())
-                    && (1..=4096).contains(&a.reference.len())
-                    && (1..=256).contains(&a.mime.len())
-                    && a.size <= MAX_SEQ as u64
+            && self.attachments.iter().all(|attachment| match attachment {
+                Attachment::File { file_ref, .. } => valid_file_ref(file_ref),
+                Attachment::Legacy {
+                    name,
+                    reference,
+                    mime,
+                    size,
+                } => {
+                    (1..=512).contains(&name.len())
+                        && reference
+                            .strip_prefix("file:")
+                            .is_some_and(crate::valid_group)
+                        && (1..=256).contains(&mime.len())
+                        && *size <= MAX_SEQ as u64
+                }
+            })
+    }
+
+    pub fn file_refs(&self) -> impl Iterator<Item = &str> {
+        self.attachments
+            .iter()
+            .filter_map(|attachment| match attachment {
+                Attachment::File { file_ref, .. } => Some(file_ref.as_str()),
+                Attachment::Legacy { .. } => None,
             })
     }
 
@@ -88,12 +145,21 @@ impl Post {
         seq: i64,
         msg_id: Uuid,
         ts: &str,
+        files: &HashMap<String, FileMetadata>,
     ) -> Option<String> {
+        let attachments = self
+            .attachments
+            .iter()
+            .map(|attachment| match attachment {
+                Attachment::File { file_ref, .. } => Some(json!(files.get(file_ref)?)),
+                Attachment::Legacy { .. } => Some(json!(attachment)),
+            })
+            .collect::<Option<Vec<_>>>()?;
         let serialized = json!({
             "msg_id":msg_id.to_string(), "group_id":group, "seq":seq, "ts":ts,
             "group_name":device.group_name, "sender":device.sender, "origin":device.origin, "kind":"text",
             "text":self.text, "reply_to":self.reply_to, "mentions":self.mentions,
-            "attachments":self.attachments, "extra":self.extra,
+            "attachments":attachments, "extra":self.extra,
         })
         .to_string();
         (serialized.len() <= MAX_ENVELOPE).then_some(serialized)
@@ -197,7 +263,14 @@ mod tests {
         };
         assert!(post.valid());
         let encoded = post
-            .envelope(&device, "g", 2, Uuid::nil(), "2026-01-01T00:00:00Z")
+            .envelope(
+                &device,
+                "g",
+                2,
+                Uuid::nil(),
+                "2026-01-01T00:00:00Z",
+                &HashMap::new(),
+            )
             .unwrap();
         let msg: Value = serde_json::from_str(&encoded).unwrap();
         assert_eq!(msg["text"], "  一\n二  ");
@@ -209,6 +282,92 @@ mod tests {
         assert!(msg.get("epoch").is_none() && msg.get("alias").is_none());
         assert!(!msg.to_string().contains("仅自己可见"));
         assert!(!msg.to_string().contains("never-send-this"));
+    }
+
+    #[test]
+    fn file_posts_keep_message_order_and_only_emit_server_metadata() {
+        let a = "f_0123456789abcdef0123456789abcdef";
+        let b = "f_abcdef0123456789abcdef0123456789";
+        let decode = |first: Value| {
+            let Frame::Post(post) = serde_json::from_value(json!({
+                "type":"post","client_msg_id":"op","attachments":[first,{"file_ref":b},{"file_ref":a}]
+            })).unwrap() else {
+                panic!()
+            };
+            post
+        };
+        let post = decode(
+            json!({"file_ref":a,"name":"forged","mime":"unknown","size":1,"sha256":"forged"}),
+        );
+        let retry = decode(json!({"file_ref":a}));
+        assert!(post.valid());
+        assert_eq!(post.file_refs().collect::<Vec<_>>(), [a, b, a]);
+        assert_eq!(
+            serde_json::to_vec(&post).unwrap(),
+            serde_json::to_vec(&retry).unwrap()
+        );
+        let device = fixture();
+        let encode = |files: &HashMap<String, FileMetadata>| {
+            post.envelope(&device, "g", 6, Uuid::nil(), "ts", files)
+        };
+        let mut files = HashMap::new();
+        assert!(encode(&files).is_none());
+        for reference in [b, a] {
+            let metadata = serde_json::from_value(json!({
+                "file_ref":reference,"name":"photo.png","mime":"image/png",
+                "size":15000000000_u64,"sha256":"a".repeat(64),
+                "uploader_muse_id":"private","uploader_epoch":"private","object_key":"private"
+            }))
+            .unwrap();
+            files.insert(reference.to_owned(), metadata);
+        }
+        let encoded = encode(&files).unwrap();
+        let message: Value = serde_json::from_str(&encoded).unwrap();
+        assert!(!encoded.contains("forged") && !encoded.contains("private"));
+        assert_eq!(
+            message["attachments"][0],
+            json!({"file_ref":a,"name":"photo.png",
+            "mime":"image/png","size":15000000000_u64,"sha256":"a".repeat(64)})
+        );
+        assert_eq!(message["attachments"][1]["file_ref"], b);
+        assert_eq!(message["attachments"][2], message["attachments"][0]);
+    }
+
+    #[test]
+    fn file_posts_reject_links_inline_bytes_and_mixed_reference_types() {
+        let reference = "f_0123456789abcdef0123456789abcdef";
+        for attachment in [
+            json!({"file_ref":"https://files.invalid/download"}),
+            json!({"file_ref":"data:text/plain;base64,SGVsbG8="}),
+            json!({"file_ref":"f_01234567"}),
+            json!({"file_ref":reference,"data":"SGVsbG8="}),
+            json!({"file_ref":reference,"url":"https://files.invalid/download"}),
+            json!({"file_ref":reference,"ref":"file:42","name":"x","mime":"text/plain","size":1}),
+            json!({"ref":"https://files.invalid/download","name":"x","mime":"text/plain","size":1}),
+            json!({"ref":"file:../x","name":"x","mime":"text/plain","size":1}),
+        ] {
+            let frame = serde_json::from_value::<Frame>(json!({
+                "type":"post","client_msg_id":"op","text":"file","attachments":[attachment]
+            }));
+            assert!(!matches!(frame,Ok(Frame::Post(p)) if p.valid()));
+        }
+    }
+
+    #[test]
+    fn old_receipt_payloads_keep_the_same_bytes_and_create_no_file_grants() {
+        let raw = r#"{"client_msg_id":"old","text":"hi","reply_to":null,"mentions":[],"attachments":[],"extra":{}}"#;
+        for body in [
+            raw.to_owned(),
+            raw.replace(
+                r#""attachments":[]"#,
+                r#""attachments":[{"name":"a","ref":"file:42","mime":"text/plain","size":1}]"#,
+            ),
+        ] {
+            let post: Post = serde_json::from_str(&body).unwrap();
+            assert!(post.valid());
+            assert_eq!(post.file_refs().count(), 0);
+            assert_eq!(serde_json::to_string(&post).unwrap(), body);
+        }
     }
 
     #[test]
@@ -307,8 +466,16 @@ mod tests {
             "client_msg_id":"id", "text":format!("正文{}", "\n".repeat(30000)), "extra":{"padding":""}
         }))
         .unwrap();
-        let encode =
-            |p: &Post| p.envelope(&device, "g", 9, Uuid::nil(), "2026-01-01T00:00:00.000Z");
+        let encode = |p: &Post| {
+            p.envelope(
+                &device,
+                "g",
+                9,
+                Uuid::nil(),
+                "2026-01-01T00:00:00.000Z",
+                &HashMap::new(),
+            )
+        };
         let padding = MAX_ENVELOPE - encode(&post).unwrap().len();
         post.extra
             .insert("padding".into(), json!("x".repeat(padding)));

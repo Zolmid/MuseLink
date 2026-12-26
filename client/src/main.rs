@@ -1,6 +1,7 @@
 mod command;
 mod daemon;
 mod enroll;
+mod files;
 mod inbox;
 mod language;
 mod messages;
@@ -34,7 +35,10 @@ async fn run() -> Result<()> {
             enroll::run(file, true).await
         }
         [command, ..] if command == "register" => {
-            anyhow::bail!("{} muselink register <config.toml>", Msg::Usage.text())
+            anyhow::bail!(
+                "{} muselink register <config.toml> [--owner-approved]",
+                Msg::Usage.text()
+            )
         }
         [command, file] if command == "daemon" => daemon::run(file).await,
         [command, file] if command == "recover" => daemon::recover(file).await,

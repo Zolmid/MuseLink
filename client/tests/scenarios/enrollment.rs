@@ -74,13 +74,16 @@ wake() { printf '%s\n' "$2"; exit 0; }
         Ok(Some(serde_json::from_slice(&output.stdout)?))
     }
 
-    async fn register_cli(dir: &TempDir) -> Result<Value> {
+    async fn register_cli(dir: &TempDir, approved: bool) -> Result<Value> {
         let mut cmd = tokio::process::Command::new(dir.path().join(CLIENT));
         cmd.env_remove("MUSELINK_TEST_ADMIN")
             .env("MUSELINK_LANG", "zh-CN")
             .env("HOME", dir.path())
             .arg("register")
             .arg(dir.path().join(CONFIG));
+        if approved {
+            cmd.arg("--owner-approved");
+        }
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -97,6 +100,10 @@ wake() { printf '%s\n' "$2"; exit 0; }
         let out = timeout(Duration::from_secs(20), child.wait_with_output()).await??;
         let path = dir.path().join(TOKEN);
         ensure!(out.status.success(), "enrollment CLI failed");
+        if !approved {
+            ensure!(!path.exists() && !dir.path().join(format!("{TOKEN}.enroll")).exists());
+            return Ok(serde_json::from_slice(&out.stdout)?);
+        }
         let seed = fs::read_to_string(path)?;
         for bytes in [&out.stdout, &out.stderr] {
             ensure!(
@@ -110,11 +117,13 @@ wake() { printf '%s\n' "$2"; exit 0; }
     fn signed_enrollment(
         origin: &str,
         key: &DeviceKey,
-        authorized: bool,
+        authorized: Option<bool>,
     ) -> Result<reqwest::RequestBuilder> {
-        let body = serde_json::to_vec(&json!({
-            "person_name":OWNER, "muse_name":MUSE, "owner_authorized":authorized
-        }))?;
+        let mut input = json!({"person_name":OWNER,"muse_name":MUSE});
+        if let Some(value) = authorized {
+            input["owner_authorized"] = json!(value);
+        }
+        let body = serde_json::to_vec(&input)?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
         let proof = key.post_proof(
             origin,
@@ -191,7 +200,14 @@ wake() { printf '%s\n' "$2"; exit 0; }
         let dir = tempfile::tempdir_in("/tmp")?;
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
         prepare_home(dir.path(), port)?;
-        let pending = register_cli(&dir).await?;
+        let plan = register_cli(&dir, false).await?;
+        ensure!(
+            plan["status"] == "preview_only"
+                && plan["origin"] == origin
+                && plan["actions_performed"] == json!([])
+                && plan.get("approval_url").is_none()
+        );
+        let pending = register_cli(&dir, true).await?;
         ensure!(
             pending["op"] == "enroll"
                 && pending["status"] == "pending"
@@ -232,12 +248,14 @@ wake() { printf '%s\n' "$2"; exit 0; }
             "invalid enrollment expiry"
         );
 
-        ensure!(
-            status(signed_enrollment(&origin, &key, false)?).await?
-                == reqwest::StatusCode::BAD_REQUEST,
-            "legacy request with explicit false should return HTTP 400"
-        );
-        let retry = signed_enrollment(&origin, &key, true)?;
+        for approval in [None, Some(false)] {
+            ensure!(
+                status(signed_enrollment(&origin, &key, approval)?).await?
+                    == reqwest::StatusCode::BAD_REQUEST,
+                "enrollment without explicit owner authorization should return HTTP 400"
+            );
+        }
+        let retry = signed_enrollment(&origin, &key, Some(true))?;
         let repeated = retry
             .try_clone()
             .context("cannot clone proof")?
@@ -301,7 +319,7 @@ wake() { printf '%s\n' "$2"; exit 0; }
             "expected exactly one successful approval"
         );
         ensure!(!approve().await?.is_success(), "approval replay succeeded");
-        let active = register_cli(&dir).await?;
+        let active = register_cli(&dir, true).await?;
         ensure!(
             active["op"] == "enroll"
                 && active["status"] == "active"
@@ -424,7 +442,7 @@ wake() { printf '%s\n' "$2"; exit 0; }
         ensure!(revoked.is_success());
         for request in [
             signed_with(port, &key, &json!({"op":"groups"}))?,
-            signed_enrollment(&origin, &key, true)?,
+            signed_enrollment(&origin, &key, Some(true))?,
         ] {
             ensure!(
                 status(request).await? == reqwest::StatusCode::FORBIDDEN,

@@ -2,11 +2,16 @@
 //! network, user queues or service credentials.
 #![cfg(not(target_arch = "wasm32"))]
 
+#[path = "../src/files/cleanup.rs"]
+mod cleanup;
+#[path = "../src/small_groups/sql.rs"]
+mod small_groups;
+
 use rusqlite::{Connection, Result, params};
 use std::{fs, path::PathBuf};
 use uuid::Uuid;
 
-const MIGRATIONS: [(&str, &str); 10] = [
+const MIGRATIONS: [(&str, &str); 12] = [
     (
         "0001_directory.sql",
         include_str!("../migrations/0001_directory.sql"),
@@ -46,6 +51,14 @@ const MIGRATIONS: [(&str, &str); 10] = [
     (
         "0010_group_numbers.sql",
         include_str!("../migrations/0010_group_numbers.sql"),
+    ),
+    (
+        "0011_files.sql",
+        include_str!("../migrations/0011_files.sql"),
+    ),
+    (
+        "0012_small_groups.sql",
+        include_str!("../migrations/0012_small_groups.sql"),
     ),
 ];
 const OWNER: &str = include_str!("../rollback/confirm-legacy-owner.sql");
@@ -513,5 +526,694 @@ fn permanent_numbers_survive_dissolution_and_legacy_backfill() -> Result<()> {
         scalar(&db, "SELECT count(*) FROM pragma_foreign_key_check")?,
         0
     );
+    Ok(())
+}
+
+const CHECK_0010: &str = include_str!("../rollback/verify-0010.sql");
+
+fn frozen_upgrade() -> Result<Exports> {
+    let input = Exports::new()?;
+    // "current" in the archived rollback fixture is already at 0008.
+    input.open("current")?.execute_batch(
+        "UPDATE chat_groups SET creator_muse_id='ma',owner_muse_id='mb',version=5;
+         UPDATE memberships SET epoch='rejoined',alias='private',live_after=1,history_after=1
+           WHERE muse_id='ma';
+         INSERT INTO chat_groups(group_id,group_name,owner_muse_id,is_public,join_mode)
+           VALUES('one','Same','mb',0,'open'),('two','Same','mb',1,'open'),('three','Same','mb',0,'open');
+         INSERT INTO memberships(group_id,muse_id) VALUES('one','mb'),('two','mb'),('three','mb');
+         INSERT INTO invitations(invite_id,group_id,inviter_id,inviter_epoch,status,expires_at)
+           SELECT group_id,group_id,'mb','legacy','active',unixepoch()+3600 FROM chat_groups;
+         INSERT INTO join_applications(application_id,group_id,applicant_id,invite_id,reason,status,expires_at)
+           SELECT group_id,group_id,'mc',group_id,'','pending',CASE WHEN group_id='three'
+             THEN 1 ELSE unixepoch()+3600 END FROM chat_groups;
+         INSERT INTO personal(recipient,seq,event_id,subtype,detail,acked_at)
+           VALUES('mc',1,'evt_existing','group_invite','{}',1);
+         INSERT INTO operations(muse_id,operation_id,fingerprint,response) VALUES('mb','op','hash','{}');",
+    )?;
+    fs::copy(input.0.join("current"), input.0.join("upgraded")).unwrap();
+    apply(&input.open("upgraded")?, 8, 10)?;
+    Ok(input)
+}
+
+fn compare_0010(input: &Exports) -> Result<Vec<String>> {
+    let db = Connection::open_in_memory()?;
+    for (file, alias) in [("current", "v8"), ("upgraded", "v10")] {
+        let uri = format!("file:{}?mode=ro", input.0.join(file).display());
+        db.execute(&format!("ATTACH DATABASE ? AS {alias}"), [uri])?;
+    }
+    db.execute_batch("PRAGMA query_only=ON")?;
+    db.prepare(CHECK_0010)?
+        .query_map([], |row| row.get(0))?
+        .collect()
+}
+
+#[test]
+fn frozen_0008_to_0010_preserves_grants_and_can_restore_before_publication() -> Result<()> {
+    let input = frozen_upgrade()?;
+    assert!(compare_0010(&input)?.is_empty());
+    let db = input.open("upgraded")?;
+    assert_eq!(scalar(&db, "SELECT count(*) FROM personal")?, 3);
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM personal WHERE recipient='mc' AND acked_at IS NULL
+         AND subtype='application_result' AND json_extract(detail,'$.status')='invalid'
+         AND json_extract(detail,'$.version')=2 AND json_extract(detail,'$.application_id')=group_id
+         AND ((seq=2 AND group_id='one') OR (seq=3 AND group_id='two'))"
+        )?,
+        2
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM join_applications WHERE status='pending' AND group_id='g'"
+        )?,
+        1
+    );
+    assert_eq!(scalar(&db, "SELECT count(*) FROM live_invitations")?, 4);
+    drop(db);
+    // Restore a frozen snapshot in isolation. Regenerating numbers is only
+    // appropriate here because no migrated identifier has ever been served.
+    fs::copy(input.0.join("current"), input.0.join("restored")).unwrap();
+    let restored = input.open("restored")?;
+    assert_eq!(scalar(&restored, "SELECT count(*) FROM d1_migrations")?, 8);
+    assert_eq!(scalar(&restored, "SELECT count(*) FROM personal")?, 1);
+    assert_eq!(
+        scalar(
+            &restored,
+            "SELECT count(*) FROM join_applications WHERE status='pending'"
+        )?,
+        4
+    );
+    assert_eq!(
+        scalar(
+            &restored,
+            "SELECT count(*) FROM chat_groups WHERE group_id='g'
+       AND owner_muse_id='mb' AND creator_muse_id='ma' AND version=5 AND join_mode='invite'"
+        )?,
+        1
+    );
+    apply(&restored, 8, 10)?;
+    drop(restored);
+    fs::copy(input.0.join("restored"), input.0.join("upgraded")).unwrap();
+    assert!(compare_0010(&input)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn frozen_0008_to_0010_detects_changes_during_cutover() -> Result<()> {
+    let input = frozen_upgrade()?;
+    input.open("upgraded")?.execute_batch(
+        "UPDATE devices SET revoked_at=1 WHERE device_id='da';
+         DELETE FROM used_proofs;
+         UPDATE memberships SET history_after=0;
+         UPDATE chat_groups SET owner_muse_id='ma' WHERE group_id='g';
+         UPDATE join_applications SET version=77 WHERE group_id='one';
+         DELETE FROM operations;
+         DELETE FROM personal WHERE seq=1;",
+    )?;
+    assert_eq!(
+        compare_0010(&input)?,
+        [
+            "groups",
+            "memberships",
+            "applications",
+            "invitations",
+            "devices",
+            "used_proofs",
+            "operations",
+            "prior_events"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn files_0011_preserves_directory_and_frozen_restore_point() -> Result<()> {
+    let input = frozen_upgrade()?;
+    let before = input.open("upgraded")?;
+    let number = scalar(
+        &before,
+        "SELECT CAST(group_number AS INTEGER) FROM chat_groups WHERE group_id='g'",
+    )?;
+    drop(before);
+    fs::copy(input.0.join("upgraded"), input.0.join("files")).unwrap();
+    let db = input.open("files")?;
+    apply(&db, 10, 11)?;
+    assert_eq!(scalar(&db, "SELECT count(*) FROM d1_migrations")?, 11);
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT CAST(group_number AS INTEGER) FROM chat_groups WHERE group_id='g' AND owner_muse_id='mb'"
+        )?,
+        number
+    );
+    assert_eq!(scalar(&db, "SELECT count(*) FROM file_objects")?, 0);
+    assert_eq!(scalar(&db, "SELECT count(*) FROM file_refs")?, 0);
+    assert_eq!(scalar(&db, "SELECT count(*) FROM file_uploads")?, 0);
+    assert_eq!(scalar(&db, "SELECT count(*) FROM personal")?, 3);
+    drop(db);
+    // The snapshot retains 0010's original numbers, even on a fresh upgrade.
+    fs::copy(input.0.join("upgraded"), input.0.join("files")).unwrap();
+    let restored = input.open("files")?;
+    assert_eq!(scalar(&restored, "SELECT count(*) FROM d1_migrations")?, 10);
+    assert_eq!(
+        scalar(
+            &restored,
+            "SELECT count(*) FROM sqlite_schema WHERE name='file_objects'"
+        )?,
+        0
+    );
+    apply(&restored, 10, 11)?;
+    assert_eq!(
+        scalar(
+            &restored,
+            "SELECT CAST(group_number AS INTEGER) FROM chat_groups WHERE group_id='g'"
+        )?,
+        number
+    );
+    Ok(())
+}
+
+fn file_fixture() -> Result<Connection> {
+    let db = Connection::open_in_memory()?;
+    legacy(&db)?;
+    apply(&db, 3, 11)?;
+    db.execute_batch("UPDATE chat_groups SET owner_muse_id='ma';
+        INSERT INTO chat_groups(group_id,group_name,owner_muse_id) VALUES('h','Target','mb');
+        INSERT INTO memberships(group_id,muse_id,epoch) VALUES('h','mb','target');
+        INSERT INTO file_objects(sha256,size,ready) VALUES(printf('%064d',1),0,1);
+        INSERT INTO file_refs(file_ref,sha256,name,mime,detected_mime,size,group_id,uploader_muse_id,uploader_epoch,expires_at)
+        VALUES('source',printf('%064d',1),'file','test','test',0,'g','ma','legacy',unixepoch()+3600)")?;
+    Ok(db)
+}
+
+fn forward_file(db: &Connection, target_epoch: &str) -> Result<()> {
+    let tx = db.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO file_forward_guard(source_ref,muse_id,epoch) VALUES('source','mb','legacy')",
+        [],
+    )?;
+    tx.execute("INSERT INTO file_refs(file_ref,sha256,name,mime,detected_mime,size,group_id,uploader_muse_id,uploader_epoch,expires_at)
+        VALUES('target',printf('%064d',1),'copy','test','test',0,'h','mb',?1,unixepoch()+3600)",[target_epoch])?;
+    tx.commit()
+}
+
+const UPLOAD: &str = "INSERT INTO file_uploads(upload_id,multipart,sha256,size,group_id,uploader_muse_id,
+    uploader_epoch,name,mime,detected_mime,chunk_size_bytes,expires_at)
+    VALUES(?1,'test',printf('%064d',1),?2,'g','ma',?3,'file','test','test',8388608,unixepoch()+3600)";
+
+fn claim(db: &Connection, sql: &str) -> Result<Vec<(String, String)>> {
+    db.prepare(sql)?
+        .query_map([], |row| Ok((row.get(0)?, row.get("lease")?)))?
+        .collect()
+}
+
+#[test]
+fn files_0011_forward_rechecks_both_memberships_and_source_lifetime() -> Result<()> {
+    let db = file_fixture()?;
+    assert!(forward_file(&db, "old-target").is_err());
+    db.execute("UPDATE file_refs SET expires_at=unixepoch()", [])?;
+    assert!(forward_file(&db, "target").is_err());
+    db.execute("UPDATE file_refs SET pinned=1", [])?;
+    db.execute(
+        "DELETE FROM memberships WHERE group_id='g' AND muse_id='mb'",
+        [],
+    )?;
+    assert!(forward_file(&db, "target").is_err());
+    db.execute(
+        "INSERT INTO memberships(group_id,muse_id,epoch) VALUES('g','mb','rejoined')",
+        [],
+    )?;
+    assert!(forward_file(&db, "target").is_err());
+    assert_eq!(scalar(&db, "SELECT count(*) FROM file_refs")?, 1);
+    Ok(())
+}
+
+#[test]
+fn files_0011_expiry_respects_shared_pins_and_dissolution() -> Result<()> {
+    let db = file_fixture()?;
+    forward_file(&db, "target")?;
+    db.execute(UPLOAD, ("done", 0, "legacy"))?;
+    db.execute("UPDATE file_uploads SET file_ref='source',expires_at=1", [])?;
+    assert_eq!(db.execute(cleanup::EXPIRE_RECEIPTS, [])?, 1);
+    assert_eq!(scalar(&db, "SELECT count(*) FROM file_refs")?, 2);
+    db.execute(UPLOAD, ("still-recent", 0, "legacy"))?;
+    db.execute("UPDATE file_uploads SET file_ref='source'", [])?;
+    db.execute(
+        "UPDATE file_refs SET expires_at=1,pinned=(group_id='h')",
+        [],
+    )?;
+    assert_eq!(db.execute(cleanup::EXPIRE_REFS, [])?, 1);
+    assert_eq!(scalar(&db, "SELECT count(*) FROM file_uploads")?, 0);
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM file_refs WHERE group_id='h' AND pinned=1"
+        )?,
+        1
+    );
+    assert!(claim(&db, cleanup::CLAIM_OBJECTS)?.is_empty());
+    db.execute(
+        "UPDATE chat_groups SET dissolved_at=unixepoch() WHERE group_id='h'",
+        [],
+    )?;
+    assert_eq!(scalar(&db, "SELECT count(*) FROM file_refs")?, 0);
+    assert_eq!(claim(&db, cleanup::CLAIM_OBJECTS)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn files_0011_revoke_or_expire_session_before_reclaiming_last_object() -> Result<()> {
+    for action in [
+        "DELETE FROM memberships WHERE group_id='g' AND muse_id='ma'",
+        "UPDATE chat_groups SET dissolved_at=unixepoch() WHERE group_id='g'",
+        "UPDATE file_uploads SET expires_at=unixepoch()",
+    ] {
+        let db = file_fixture()?;
+        assert!(db.execute(UPLOAD, ("wrong-size", 1, "legacy")).is_err());
+        assert!(db.execute(UPLOAD, ("stale", 0, "old")).is_err());
+        db.execute(UPLOAD, ("new", 0, "legacy"))?;
+        db.execute("DELETE FROM file_refs", [])?;
+        assert!(claim(&db, cleanup::CLAIM_ABORTS)?.is_empty());
+        assert!(claim(&db, cleanup::CLAIM_OBJECTS)?.is_empty());
+        db.execute(action, [])?;
+        let uploads = claim(&db, cleanup::CLAIM_ABORTS)?;
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(uploads[0].0, "new");
+        assert!(claim(&db, cleanup::CLAIM_ABORTS)?.is_empty());
+        assert!(claim(&db, cleanup::CLAIM_OBJECTS)?.is_empty());
+        assert_eq!(db.execute(cleanup::FINISH_ABORT, ["new", "0"])?, 0);
+        db.execute("UPDATE file_uploads SET retry_after=1", [])?;
+        let retry = claim(&db, cleanup::CLAIM_ABORTS)?;
+        assert_eq!(retry.len(), 1);
+        assert_eq!(db.execute(cleanup::FINISH_ABORT, ["new", &retry[0].1])?, 1);
+        let objects = claim(&db, cleanup::CLAIM_OBJECTS)?;
+        assert_eq!(objects.len(), 1);
+        assert!(claim(&db, cleanup::CLAIM_OBJECTS)?.is_empty());
+        assert!(db.execute(UPLOAD, ("during-delete", 0, "legacy")).is_err());
+        let sha = &objects[0].0;
+        assert_eq!(db.execute(cleanup::FINISH_DELETE, [sha.as_str(), "0"])?, 0);
+        db.execute("UPDATE file_objects SET lease_until=1", [])?;
+        let retry = claim(&db, cleanup::CLAIM_OBJECTS)?;
+        assert_eq!(retry.len(), 1);
+        assert_eq!(db.execute(cleanup::FINISH_DELETE, [sha, &retry[0].1])?, 1);
+        assert_eq!(
+            scalar(&db, "SELECT count(*) FROM pragma_foreign_key_check")?,
+            0
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn files_0011_claims_unfinished_orphans_in_bounded_batches() -> Result<()> {
+    let db = file_fixture()?;
+    for n in 2..=12 {
+        db.execute(
+            "INSERT INTO file_objects(sha256,size) VALUES(printf('%064d',?1),?2)",
+            (n, 1_i64 << 34),
+        )?;
+    }
+    assert_eq!(claim(&db, cleanup::CLAIM_OBJECTS)?.len(), 8);
+    assert_eq!(claim(&db, cleanup::CLAIM_OBJECTS)?.len(), 3);
+    assert!(claim(&db, cleanup::CLAIM_OBJECTS)?.is_empty());
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM file_objects WHERE collecting=0 AND lease_until IS NULL"
+        )?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn files_0011_collector_excludes_live_writes_and_uses_due_indexes() -> Result<()> {
+    let db = file_fixture()?;
+    for (sql, index) in [
+        (cleanup::EXPIRE_REFS, "file_expiry"),
+        (cleanup::EXPIRE_RECEIPTS, "file_upload_expiry"),
+        (cleanup::CLAIM_ABORTS, "file_upload_abort_due"),
+        (cleanup::CLAIM_OBJECTS, "file_collect_due"),
+    ] {
+        let plan = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+            .query_map([], |row| row.get::<_, String>(3))?
+            .collect::<Result<Vec<_>>>()?;
+        assert!(plan.iter().any(|step| step.contains(index)), "{plan:?}");
+    }
+    db.execute("DELETE FROM file_refs", [])?;
+    assert_eq!(claim(&db, cleanup::CLAIM_OBJECTS)?.len(), 1);
+    assert!(db.execute(UPLOAD, ("busy", 0, "legacy")).is_err());
+    assert!(
+        db.execute(
+            "INSERT INTO file_refs(file_ref,sha256,name,mime,detected_mime,size,
+        group_id,uploader_muse_id,uploader_epoch,expires_at)
+        VALUES('late',printf('%064d',1),'file','test','test',0,'g','ma','legacy',unixepoch()+1)",
+            []
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+fn window(db: &Connection) -> Result<String> {
+    db.query_row(
+        "SELECT cycle_id FROM small_group_windows WHERE group_id='g'",
+        [],
+        |r| r.get(0),
+    )
+}
+
+fn small_fixture() -> Result<Connection> {
+    let db = file_fixture()?;
+    apply(&db, 11, 12)?;
+    Ok(db)
+}
+
+fn warn(db: &Connection, cycle: &str) -> Result<Vec<String>> {
+    let tx = db.unchecked_transaction()?;
+    let args = ["g", cycle];
+    let mut recipients = tx
+        .prepare(small_groups::WARN)?
+        .query_map(args, |row| row.get(0))?
+        .collect::<Result<Vec<_>>>()?;
+    tx.execute(small_groups::MARK_MEMBERS, args)?;
+    tx.execute(small_groups::MARK_WINDOW, args)?;
+    tx.commit()?;
+    recipients.sort();
+    Ok(recipients)
+}
+
+const EXPIRE: &str = "INSERT INTO small_group_expiry_guard(group_id,cycle_id) VALUES('g',?)";
+const JOIN_THIRD: &str = "INSERT INTO memberships(group_id,muse_id,epoch) VALUES('g','mc','third')";
+
+#[test]
+fn small_0012_backfills_live_groups_from_cutover_and_preserves_frozen_0011() -> Result<()> {
+    let input = frozen_upgrade()?;
+    let prior = input.open("upgraded")?;
+    apply(&prior, 10, 11)?;
+    prior.execute_batch(
+        "INSERT INTO chat_groups(group_id,group_name) VALUES('empty','Empty');
+         INSERT INTO memberships(group_id,muse_id) VALUES('two','ma'),('two','mc');
+         UPDATE chat_groups SET dissolved_at=1 WHERE group_id='three';",
+    )?;
+    let number = scalar(
+        &prior,
+        "SELECT CAST(group_number AS INTEGER) FROM chat_groups WHERE group_id='g'",
+    )?;
+    drop(prior);
+    fs::copy(input.0.join("upgraded"), input.0.join("small")).unwrap();
+    let db = input.open("small")?;
+    let cutover = scalar(&db, "SELECT unixepoch()")?;
+    apply(&db, 11, 12)?;
+    assert_eq!(scalar(&db, "SELECT count(*) FROM small_group_windows")?, 2);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(DISTINCT cycle_id) FROM small_group_windows
+         WHERE group_id IN ('one','g') AND started_at BETWEEN ? AND unixepoch()
+           AND warn_at=started_at+172800 AND dissolve_at=warn_at+259200
+           AND next_at=warn_at AND warned_at IS NULL",
+            [cutover],
+            |r| r.get::<_, i64>(0)
+        )?,
+        2
+    );
+    assert_eq!(
+        scalar(&db, "SELECT count(*) FROM pragma_foreign_key_check")?,
+        0
+    );
+    assert_eq!(scalar(&db, "SELECT count(*) FROM personal")?, 3);
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT CAST(group_number AS INTEGER) FROM live_groups WHERE group_id='g'"
+        )?,
+        number
+    );
+    drop(db);
+    fs::copy(input.0.join("upgraded"), input.0.join("small")).unwrap();
+    let restored = input.open("small")?;
+    assert_eq!(scalar(&restored, "SELECT count(*) FROM d1_migrations")?, 11);
+    assert_eq!(
+        scalar(
+            &restored,
+            "SELECT count(*) FROM sqlite_schema WHERE name='small_group_windows'"
+        )?,
+        0
+    );
+    assert_eq!(
+        scalar(
+            &restored,
+            "SELECT CAST(group_number AS INTEGER) FROM chat_groups WHERE group_id='g'"
+        )?,
+        number
+    );
+    Ok(())
+}
+
+#[test]
+fn small_0012_counts_only_continuous_time_below_three() -> Result<()> {
+    let db = small_fixture()?;
+    db.execute_batch(
+        "DELETE FROM memberships WHERE group_id='g';
+         INSERT INTO memberships(group_id,muse_id,epoch) VALUES('g','ma','creator');
+         UPDATE small_group_windows SET started_at=unixepoch()-3600 WHERE group_id='g';",
+    )?;
+    let cycle = window(&db)?;
+    let start = scalar(
+        &db,
+        "SELECT started_at FROM small_group_windows WHERE group_id='g'",
+    )?;
+    db.execute_batch(
+        "INSERT INTO memberships(group_id,muse_id) VALUES('g','mb');
+         UPDATE chat_groups SET owner_muse_id='mb',group_name='Renamed' WHERE group_id='g';
+         DELETE FROM memberships WHERE muse_id='ma' AND group_id='g';
+         INSERT INTO memberships(group_id,muse_id) VALUES('g','ma');",
+    )?;
+    assert_eq!(window(&db)?, cycle);
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT dissolve_at FROM small_group_windows WHERE group_id='g'"
+        )?,
+        start + 432000
+    );
+    db.execute(JOIN_THIRD, [])?;
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM small_group_windows WHERE group_id='g'"
+        )?,
+        0
+    );
+    db.execute("DELETE FROM memberships WHERE muse_id='mc'", [])?;
+    assert_ne!(window(&db)?, cycle);
+    assert!(
+        scalar(
+            &db,
+            "SELECT started_at FROM small_group_windows WHERE group_id='g'"
+        )? > start
+    );
+    assert!(warn(&db, &cycle)?.is_empty());
+    db.execute("DELETE FROM memberships WHERE group_id='g'", [])?;
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM small_group_windows WHERE group_id='g'"
+        )?,
+        0
+    );
+    db.execute(
+        "UPDATE chat_groups SET dissolved_at=unixepoch() WHERE group_id='h'",
+        [],
+    )?;
+    assert_eq!(scalar(&db, "SELECT count(*) FROM small_group_windows")?, 0);
+    Ok(())
+}
+
+#[test]
+fn small_0012_warning_is_atomic_and_replay_safe_after_ack() -> Result<()> {
+    let db = small_fixture()?;
+    let cycle = window(&db)?;
+    db.execute_batch(
+        "INSERT INTO personal(recipient,seq,event_id,subtype,detail) VALUES('ma',1,'prior','client_update','{}');
+         UPDATE small_group_windows SET started_at=unixepoch()-172740 WHERE group_id='g';",
+    )?;
+    assert!(warn(&db, &cycle)?.is_empty());
+    db.execute(
+        "UPDATE small_group_windows SET started_at=unixepoch()-172800 WHERE group_id='g'",
+        [],
+    )?;
+    // A failed batch must not leave either an event or a delivery marker.
+    {
+        let tx = db.unchecked_transaction()?;
+        let mut stmt = tx.prepare(small_groups::WARN)?;
+        let rows = stmt
+            .query_map(["g", &cycle], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(rows.len(), 2);
+        tx.execute(small_groups::MARK_MEMBERS, ["g", &cycle])?;
+    }
+    assert_eq!(scalar(&db, "SELECT count(*) FROM personal")?, 1);
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM memberships WHERE warned_cycle IS NOT NULL"
+        )?,
+        0
+    );
+    assert_eq!(warn(&db, &cycle)?, ["ma", "mb"]);
+    assert!(warn(&db, &cycle)?.is_empty());
+    assert_eq!(scalar(&db,"SELECT count(*) FROM personal p JOIN small_group_windows w USING(group_id)
+        JOIN chat_groups g USING(group_id) JOIN memberships m ON m.group_id=g.group_id AND m.muse_id=p.recipient
+        WHERE p.subtype='small_group_warning' AND p.seq=CASE WHEN p.recipient='ma' THEN 2 ELSE 1 END
+          AND json_extract(p.detail,'$.group_number')=g.group_number AND json_extract(p.detail,'$.group_name')=g.group_name
+          AND json_extract(p.detail,'$.member_count')=2 AND json_extract(p.detail,'$.min_members')=3
+          AND json_extract(p.detail,'$.dissolve_at')=w.dissolve_at AND w.next_at=w.dissolve_at
+          AND json_extract(p.detail,'$.recipient_epoch')=m.epoch AND json_extract(p.detail,'$.cycle_id')=w.cycle_id
+          AND m.warned_cycle=w.cycle_id")?,2);
+    db.execute("UPDATE personal SET acked_at=unixepoch(), detail='{}'", [])?;
+    assert!(warn(&db, &cycle)?.is_empty());
+    assert_eq!(scalar(&db, "SELECT count(*) FROM personal")?, 3);
+    Ok(())
+}
+
+#[test]
+fn small_0012_late_join_warns_only_new_members_and_new_cycles_warn_everyone() -> Result<()> {
+    let db = small_fixture()?;
+    let cycle = window(&db)?;
+    db.execute_batch(
+        "DELETE FROM memberships WHERE group_id='g' AND muse_id='mb';
+         UPDATE small_group_windows SET started_at=unixepoch()-259200 WHERE group_id='g';",
+    )?;
+    let due = scalar(
+        &db,
+        "SELECT dissolve_at FROM small_group_windows WHERE group_id='g'",
+    )?;
+    assert_eq!(warn(&db, &cycle)?, ["ma"]);
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT json_extract(detail,'$.member_count') FROM personal"
+        )?,
+        1
+    );
+    db.execute_batch(
+        "UPDATE personal SET acked_at=unixepoch(),detail='{}';
+         INSERT INTO memberships(group_id,muse_id,epoch) VALUES('g','mb','joined');",
+    )?;
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT next_at FROM small_group_windows WHERE group_id='g'"
+        )?,
+        due - 259200
+    );
+    assert_eq!(warn(&db, &cycle)?, ["mb"]);
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT next_at FROM small_group_windows WHERE group_id='g'"
+        )?,
+        due
+    );
+    db.execute_batch(
+        "DELETE FROM memberships WHERE group_id='g' AND muse_id='mb';
+         INSERT INTO memberships(group_id,muse_id,epoch) VALUES('g','mb','rejoined');",
+    )?;
+    assert_eq!(warn(&db, &cycle)?, ["mb"]);
+    assert!(warn(&db, &cycle)?.is_empty());
+    db.execute(JOIN_THIRD, [])?;
+    db.execute_batch(
+        "DELETE FROM memberships WHERE muse_id='mc';
+         UPDATE small_group_windows SET started_at=unixepoch()-259200 WHERE group_id='g';",
+    )?;
+    let next = window(&db)?;
+    assert_ne!(cycle, next);
+    assert!(warn(&db, &cycle)?.is_empty());
+    assert_eq!(warn(&db, &next)?, ["ma", "mb"]);
+    Ok(())
+}
+
+#[test]
+fn small_0012_forward_observes_source_deadline_before_cleanup() -> Result<()> {
+    let db = small_fixture()?;
+    db.execute(
+        "UPDATE small_group_windows SET started_at=unixepoch()-432000 WHERE group_id='g'",
+        [],
+    )?;
+    assert!(forward_file(&db, "target").is_err());
+    assert_eq!(scalar(&db, "SELECT count(*) FROM file_refs")?, 1);
+    forward_file(&small_fixture()?, "target")
+}
+
+#[test]
+fn small_0012_exact_deadline_hides_group_and_fences_admission_and_stale_expiry() -> Result<()> {
+    let db = small_fixture()?;
+    let cycle = window(&db)?;
+    assert!(db.execute(EXPIRE, [&cycle]).is_err());
+    db.execute(JOIN_THIRD, [])?;
+    assert!(db.execute(EXPIRE, [&cycle]).is_err());
+    db.execute_batch(
+        "DELETE FROM memberships WHERE muse_id='mc';
+         UPDATE small_group_windows SET started_at=unixepoch()-432000 WHERE group_id='g';",
+    )?;
+    let next = window(&db)?;
+    assert!(warn(&db, &next)?.is_empty());
+    assert_eq!(
+        scalar(&db, "SELECT count(*) FROM live_groups WHERE group_id='g'")?,
+        0
+    );
+    assert_eq!(
+        scalar(&db, "SELECT count(*) FROM live_groups WHERE group_id='h'")?,
+        1
+    );
+    assert!(db.execute(JOIN_THIRD, []).is_err());
+    assert!(db.execute(EXPIRE, [&cycle]).is_err());
+    db.execute(EXPIRE, [&next])?;
+    db.execute_batch(
+        "DELETE FROM memberships WHERE group_id='g';
+         UPDATE chat_groups SET dissolved_at=unixepoch(),is_public=0 WHERE group_id='g';",
+    )?;
+    assert!(db.execute(EXPIRE, [&next]).is_err());
+    assert!(db.execute(JOIN_THIRD, []).is_err());
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM small_group_windows WHERE group_id='g'"
+        )?,
+        0
+    );
+    assert_eq!(
+        scalar(&db, "SELECT count(*) FROM file_refs WHERE group_id='g'")?,
+        0
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM chat_groups WHERE group_id='g' AND group_number IS NOT NULL"
+        )?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn small_0012_deadline_queue_is_indexed() -> Result<()> {
+    let db = small_fixture()?;
+    let plan = db
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT group_id,cycle_id FROM small_group_windows
+        WHERE next_at<=unixepoch() ORDER BY next_at,group_id LIMIT 32",
+        )?
+        .query_map([], |r| r.get::<_, String>(3))?
+        .collect::<Result<Vec<_>>>()?;
+    assert!(
+        plan.iter().any(|s| s.contains("small_groups_due")),
+        "{plan:?}"
+    );
+    assert!(!plan.iter().any(|s| s.contains("TEMP B-TREE")), "{plan:?}");
     Ok(())
 }

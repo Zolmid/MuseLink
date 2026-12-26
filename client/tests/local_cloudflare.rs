@@ -50,12 +50,17 @@ async fn register(port: u16, group: &str, name: &str) -> Result<TempDir> {
     getrandom::fill(&mut seed).map_err(|_| anyhow::anyhow!("fixture entropy unavailable"))?;
     let token = hex::encode(seed);
     let key = DeviceKey::from_hex(&token).context("invalid test key")?;
-    let pending: Value = signed_post(port, &key, "/v1/enroll", &json!({"muse_name":name}))?
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let pending: Value = signed_post(
+        port,
+        &key,
+        "/v1/enroll",
+        &json!({"muse_name":name,"owner_authorized":true}),
+    )?
+    .send()
+    .await?
+    .error_for_status()?
+    .json()
+    .await?;
     ensure!(pending["status"] == "pending", "registration did not start");
     let url = pending["approval_url"]
         .as_str()
@@ -232,6 +237,7 @@ impl Daemon {
     fn start(dir: &Path) -> Result<Self> {
         let child = Command::new(env!("CARGO_BIN_EXE_muselink"))
             .env_remove("MUSELINK_TEST_ADMIN")
+            .env("HOME", dir)
             .arg("daemon")
             .arg(dir.join("config.toml"))
             .spawn()?;
@@ -284,6 +290,13 @@ impl Daemon {
     }
 
     async fn cli_pull(&self, request: Value) -> Result<Value> {
+        let batch = self.cli_request(request).await?;
+        assert_eq!(batch["count"], 1);
+        ensure!(batch["receipt"].is_string(), "no receipt");
+        Ok(batch)
+    }
+
+    async fn cli_request(&self, request: Value) -> Result<Value> {
         use tokio::io::AsyncWriteExt;
         let mut cli = tokio::process::Command::new(env!("CARGO_BIN_EXE_muselink"))
             .arg("request")
@@ -299,11 +312,8 @@ impl Daemon {
             .write_all(request.to_string().as_bytes())
             .await?;
         let out = cli.wait_with_output().await?;
-        ensure!(out.status.success(), "hook pull failed");
-        let batch: Value = serde_json::from_slice(&out.stdout)?;
-        assert_eq!(batch["count"], 1);
-        ensure!(batch["receipt"].is_string(), "no receipt");
-        Ok(batch)
+        ensure!(out.status.success(), "CLI request failed");
+        Ok(serde_json::from_slice(&out.stdout)?)
     }
 
     async fn receive(&self, posted: &Value, via_mcp: bool) -> Result<Value> {
@@ -1058,3 +1068,9 @@ include!("scenarios/enrollment.rs");
 include!("scenarios/history_extra.rs");
 
 include!("scenarios/connection_method.rs");
+
+include!("scenarios/file_posts.rs");
+
+include!("scenarios/file_daemon.rs");
+
+include!("scenarios/small_groups.rs");

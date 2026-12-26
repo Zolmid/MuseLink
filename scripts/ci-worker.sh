@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local-only integration runner. Requires the both packaged Linux clients in dist/
+# Local-only integration runner. Requires both packaged Linux clients in dist/
 # and the compiled bootstrap utility, plus worker-build and npm on PATH.
 set -euo pipefail
 umask 077
@@ -7,10 +7,15 @@ cd "$(dirname "$0")/.."
 root="$PWD"
 tmp="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/muselink-ci.XXXXXXXX")"
 dev_pid=""
+store_pid=""
 cleanup() {
     if [[ -n "$dev_pid" ]]; then
         kill -TERM "$dev_pid" 2>/dev/null || true
         wait "$dev_pid" 2>/dev/null || true
+    fi
+    if [[ -n "$store_pid" ]]; then
+        kill -TERM "$store_pid" 2>/dev/null || true
+        wait "$store_pid" 2>/dev/null || true
     fi
     rm -rf -- "$tmp"
 }
@@ -35,8 +40,10 @@ cp server/public/{_headers,site.css,portal.css,brand.svg,invitation.svg,chat.svg
 cp -R auth/{Cargo.toml,Cargo.lock,src} "$tmp/auth/"
 cp -R server/{Cargo.toml,Cargo.lock,src,migrations,package.json,package-lock.json} "$tmp/server/"
 # Compile once with --locked. Both Wrangler commands must use that same module.
-# All fixture devices enroll from the same loopback IP in this temporary config.
-sed -e '/^\[build\]$/,/^$/d' -e 's/limit = 12,/limit = 600,/' -e 's/limit = 100,/limit = 600,/' \
+# All fixture devices share one loopback address and compress many independent
+# users' requests into seconds. Set the aggregate budget in this copy only.
+sed -e '/^\[build\]$/,/^$/d' -e 's/limit = 600,/limit = 3000,/' \
+    -e 's/limit = 12,/limit = 600,/' -e 's/limit = 100,/limit = 600,/' \
     server/wrangler.toml > "$tmp/server/wrangler.toml"
 wrangler="$tmp/server/node_modules/.bin/wrangler"
 (
@@ -78,9 +85,19 @@ printf 'shadow' > "$tmp/server/public/health"
 admin="$(openssl rand -hex 32)"
 if [[ "${GITHUB_ACTIONS:-}" == true ]]; then printf '::add-mask::%s\n' "$admin"; fi
 printf 'ADMIN_TOKEN=%s\nLEGACY_FIXTURES=1\n' "$admin" > "$tmp/.env-test"
+store_port=$((port+2))
+python3 scripts/test-object-store.py "$store_port" > "$tmp/store.log" 2>&1 &
+store_pid=$!
+for attempt in {1..60}; do
+    kill -0 "$store_pid" 2>/dev/null || { echo 'Object fixture exited early'; exit 1; }
+    if curl -q --noproxy '*' --fail --silent --max-time 2 "http://127.0.0.1:$store_port/health" >/dev/null; then break; fi
+    if [[ "$attempt" -eq 60 ]]; then echo 'Object fixture unavailable'; exit 1; fi
+    sleep 0.2
+done
+printf 'R2_ENDPOINT=http://127.0.0.1:%s\nR2_BUCKET=muselink-files\n' "$store_port" >> "$tmp/.env-test"
 (
     cd "$tmp/server"
-    exec "$wrangler" dev --local --ip 127.0.0.1 --port "$port" --inspector-port "$inspector_port" \
+    exec "$wrangler" dev --local --test-scheduled --ip 127.0.0.1 --port "$port" --inspector-port "$inspector_port" \
         --persist-to "$tmp/state" --env-file "$tmp/.env-test" --no-show-interactive-dev-session
 ) > "$tmp/worker.log" 2>&1 &
 dev_pid=$!
@@ -102,7 +119,8 @@ for target in "${targets[@]}"; do
     cmp "$tmp/disk-$target.json" "$tmp/online-$target.json"
     jq -e --arg target "$target" '
         .status=="preview_only" and .target==$target and .actions_performed==[] and
-        (.verified_files|length)==7 and
+        (.capabilities | index("small_group_countdown") != null) and
+        (.verified_files|length)==7 and .file_limits.resumable==true and .file_limits.max_file_size_bytes>0 and
         [.verified_files[] | select(.target!=null) | .target]==["linux-x86_64","linux-aarch64"] and
         .package==("/releases/"+.version+"/MuseLink-"+.version+"-"+$target+".tar.gz")
     ' "$tmp/online-$target.json" >/dev/null
@@ -154,8 +172,11 @@ done
 
 tests=(cargo test --locked --manifest-path client/Cargo.toml --test local_cloudflare)
 "${tests[@]}" -- --list > "$tmp/scenarios"
-[[ "$(grep -c ': test$' "$tmp/scenarios")" -ge 24 ]]
+[[ "$(grep -c ': test$' "$tmp/scenarios")" -ge 28 ]]
 required_scenarios=(
+    small_groups::warning_recovery_and_automatic_dissolution
+    file_posts::file_access_follows_messages_membership_and_forwarding
+    file_daemon::multipart_mcp_transfers_wake_only_when_requested
     governance::group_numbers_follow_visibility_and_survive_policy_changes
     v2_invites_follow_all_four_group_policies
     client_update_reaches_legacy_and_offline_muses
@@ -196,5 +217,5 @@ if [[ "$(uname -s)" == Linux && "$target" == "linux-$(uname -m)" ]]; then
     export MUSELINK_TEST_PACKAGED_CLIENT="$tmp/muselink"
     echo "Testing enrollment, hook and MCP from verified $target."
 fi
-MUSELINK_TEST_ADMIN="$admin" MUSELINK_TEST_SERVER="$origin" \
-    "${tests[@]}" -- --include-ignored --test-threads=1
+MUSELINK_TEST_D1_STATE="$tmp/state/v3" MUSELINK_TEST_ADMIN="$admin" MUSELINK_TEST_SERVER="$origin" \
+    "${tests[@]}" -- --include-ignored --test-threads=1 ${1:+"$@"}

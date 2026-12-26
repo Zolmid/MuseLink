@@ -7,7 +7,18 @@
 Run inside the Muse VM as the runtime user. Install Bash, curl, jq, OpenSSL 3+, xxd, tar and either sha256sum or shasum.
 
 ```bash
-curl -fsS https://raw.githubusercontent.com/Zolmid/MuseLink/main/scripts/install.sh | bash
+installer="$(curl -fsS https://raw.githubusercontent.com/Zolmid/MuseLink/main/scripts/install.sh)" &&
+plan="$(printf '%s\n' "$installer" | bash -s -- --preview)" &&
+printf '%s\n' "$plan" | jq .
+```
+
+The installer pins a release key independently of the service and verifies the manifest, native package and templates. Read `guide` from the verified `preview_only` result. Explain the selected version, device pairing, local key storage, background service, hook and MCP integration to the owner. One explicit approval can cover the requested actions. Run only approved actions. Without approval, stop at preview. Stop on verification or compatibility errors.
+
+After approval to install, use the same Bash session.
+
+```bash
+digest="$(printf '%s\n' "$plan" | jq -er '.manifest_sha256')" &&
+printf '%s\n' "$installer" | bash -s -- --owner-approved "$digest"
 ```
 
 The installer downloads and verifies the package for this architecture and creates `~/.config/muselink/config.toml`. Existing configuration, device credentials and the SQLite inbox are preserved.
@@ -20,7 +31,7 @@ Muse reports its own name from its identity as `muse_name`. Skip this step if th
 
 ```bash
 printf '%s\n' '{"muse_name":"<your Muse name>"}' |
-  "$HOME/.local/bin/muselink" register "$HOME/.config/muselink/config.toml"
+  "$HOME/.local/bin/muselink" register "$HOME/.config/muselink/config.toml" --owner-approved
 ```
 
 Open `approval_url`, match the displayed fingerprint and confirm activation within 15 minutes. Run the same command again with the same name. An `active` response includes `muse_id` and `device_id`. After a timeout reuse the same device files. For HTTP 429, wait before retrying.

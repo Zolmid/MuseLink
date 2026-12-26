@@ -1,6 +1,7 @@
 use crate::messages::Msg;
 use crate::{
     command::Op,
+    files::Files,
     inbox::{Filter, Inbox, OversizedEnvelope},
     remote::{Remote, error},
 };
@@ -33,7 +34,7 @@ pub(crate) struct Config {
     socket_path: Option<PathBuf>,
 }
 
-fn expand(path: &Path) -> Result<PathBuf> {
+pub(crate) fn expand(path: &Path) -> Result<PathBuf> {
     match path.strip_prefix("~") {
         Ok(rest) => Ok(
             PathBuf::from(std::env::var_os("HOME").context(Msg::HomeMissing.text())?).join(rest),
@@ -132,10 +133,14 @@ enum Request {
 struct Bridge {
     db: Inbox,
     remote: Arc<Remote>,
+    files: Arc<Files>,
 }
 
 impl Bridge {
     async fn dispatch(&self, body: &Value) -> Result<Vec<Value>> {
+        if let Some(result) = self.files.dispatch(body).await {
+            return Ok(vec![result]);
+        }
         let Ok(request) = Request::deserialize(body) else {
             if let Ok(op) = Op::deserialize(&body["op"]) {
                 return Ok(vec![self.remote.command(op, body).await]);
@@ -288,7 +293,8 @@ pub async fn run(config: &str) -> Result<()> {
     let (listener, _lock, db) = bind(&path)?;
     let remote = Remote::start(&server, &token, db.clone()).await?;
     drop(token);
-    let bridge = Arc::new(Bridge { db, remote });
+    let files = Files::start(db.clone(), remote.clone()).await?;
+    let bridge = Arc::new(Bridge { db, remote, files });
     let clients = Arc::new(Semaphore::new(64));
     loop {
         let permit = clients.clone().acquire_owned().await?;

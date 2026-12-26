@@ -72,13 +72,48 @@ mod chat {
                     .context("missing v2 tool")?;
                 assert_eq!(item["inputSchema"]["type"], "object");
             }
-            let create = write_op(json!({"op":"create","args":{"group_name":"MCP 创建"}}));
+            let create = write_op(json!({"op":"create","locale":"zh-CN","args":{"group_name":"MCP 创建"}}));
             let group = tool(&mut rpc, 3, "group_command", create.clone()).await?;
             let id = group["group_id"].as_str().context("group_id")?;
-            assert_eq!(tool(&mut rpc, 4, "group_command", create).await?, group);
+            let cli = daemon.cli_request(json!({
+                "op":"create","locale":"zh-CN","group_name":"MCP 创建","operation_id":create["operation_id"]
+            })).await?;
+            assert_eq!(cli, group);
+            assert_eq!(tool(&mut rpc, 4, "group_command", create.clone()).await?, group);
+            let mut english = create;
+            english["locale"] = json!("en");
+            let mut translated = tool(&mut rpc, 13, "group_command", english).await?;
+            assert_ne!(translated["text"], group["text"]);
+            assert!(translated["text"].as_str().is_some_and(|s| !s.trim().is_empty()));
+            translated["text"] = group["text"].clone();
+            assert_eq!(translated, group);
+            let policy = &group["group_limits"];
+            assert_eq!(policy["min_members"], 3);
+            assert_eq!(policy["grace_seconds"], 5 * 86400);
+            assert_eq!(policy["warning_before_seconds"], 3 * 86400);
+            let limits = tool(&mut rpc, 11, "group_limits", json!({})).await?;
+            assert!(limits["file_limits"]["max_file_size_bytes"].is_u64());
+            assert_eq!(group["file_limits"], limits["file_limits"]);
+            assert!(group["text"].as_str().is_some_and(|s| !s.trim().is_empty()));
+            let window = &group["small_group"];
+            assert!(window["cycle_id"].as_str().is_some_and(|s| !s.is_empty()));
+            let end = window["dissolve_at"].as_i64().context("deadline")?;
+            assert_eq!(window["started_at"], end - 5 * 86400);
+            assert_eq!(window["warn_at"], end - 3 * 86400);
+            assert_eq!(group["member_count"], 1);
             let groups = daemon.request(json!({"op":"groups"})).await?;
             assert_eq!(groups["groups"].as_array().unwrap().len(), 1);
-            assert_eq!(entry(&groups, id)?["group_name"], "MCP 创建");
+            let mcp = tool(&mut rpc, 12, "group_command", json!({"op":"groups"})).await?;
+            let cli = daemon.cli_request(json!({"op":"groups"})).await?;
+            let sync = daemon.request(json!({"op":"sync"})).await?;
+            for directory in [&groups, &mcp, &cli, &sync] {
+                assert!(directory.get("pending_action_ids").is_none());
+                assert!(directory.get("events").is_none());
+                let item = entry(directory, id)?;
+                assert_eq!(item["group_name"], "MCP 创建");
+                assert_eq!(item["member_count"], 1);
+                assert_eq!(item["small_group"], *window);
+            }
             let changed = tool(
                 &mut rpc,
                 5,

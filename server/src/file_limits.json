@@ -1,0 +1,11 @@
+{
+  "max_file_size_bytes": 209715200,
+  "chunk_size_bytes": 8388608,
+  "max_parts": 10000,
+  "resumable": true,
+  "default_ttl_days": 7,
+  "session_ttl_seconds": 86400,
+  "max_upload_concurrency": 8,
+  "max_download_concurrency": 8,
+  "max_retries": 8
+}

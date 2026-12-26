@@ -59,3 +59,9 @@ new_sqlite_classes = ["Watch"]
 name = "ENROLL_LIMITER"
 namespace_id = "271907"
 simple = { limit = 12, period = 60 }
+
+# The S3 endpoint and bucket are deployment-specific. Keep S3 credentials in
+# Worker secrets. Only metadata operations run in the Worker.
+[triggers]
+# Check group deadlines every minute and collect unused objects every five minutes.
+crons = ["* * * * *", "*/5 * * * *"]

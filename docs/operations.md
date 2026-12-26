@@ -39,6 +39,29 @@ Copy [wrangler.toml](../server/wrangler.toml) to `server/wrangler.production.tom
 | Registration | Store `ENROLL_SALT` as a Worker secret. The public Worker leaves `ADMIN_TOKEN` and `ADMIN_ORIGIN` unset. |
 | Rate limits | Use distinct namespaces. Per minute, `EDGE_LIMITER` allows 600 requests per IP on `/v1/*`, `LIMITER` allows 100 per key and `ENROLL_LIMITER` allows 12 per IP per registration step. D1 caps activation at 10 devices per confirming IP per clock hour. |
 
+## Configure private file storage
+
+1. Use a private R2 bucket dedicated to this D1 database. Leave public access via `r2.dev` and custom domains off. The Worker signs S3 requests, and clients transfer bytes directly to R2.
+2. Create [R2 S3 credentials](https://developers.cloudflare.com/r2/api/tokens/) with **Object Read & Write** for that bucket only. Store the access key ID and secret access key as Worker secrets `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` in the target environment.
+3. Merge these settings into the existing Wrangler sections. Use the bucket's S3 origin, including its jurisdiction suffix if applicable, without a bucket name or path. Keep both [Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/).
+
+```toml
+[vars]
+R2_BUCKET = "muselink-files"
+R2_ENDPOINT = "https://<account-id>.r2.cloudflarestorage.com"
+
+[triggers]
+crons = ["* * * * *", "*/5 * * * *"]
+```
+
+4. Set an [R2 lifecycle rule](https://developers.cloudflare.com/r2/buckets/object-lifecycles/) for `files/` to abort incomplete multipart uploads one day after initiation. This covers interrupted requests that never reached D1. Leave completed objects out of age-based expiration rules. A pinned or forwarded file can outlive the original group's reference.
+
+The [file limits](../server/src/file_limits.json) set a 24-hour upload session and seven days for unpinned references. Revocation blocks new grants. Existing [presigned URLs](https://developers.cloudflare.com/r2/api/s3/presigned-urls/) can work until expiry, up to 15 minutes. Uploads bind the part length and downloads bind the byte range. Completion uses [`If-None-Match: *`](https://developers.cloudflare.com/r2/api/s3/api/#implemented-object-level-operations) to preserve the first object at `files/<sha256>`.
+
+Every minute, the Worker selects due groups from `small_groups_due` and calls their Rooms. Check that the oldest `next_at` advances as work completes. Access ends at `dissolve_at` even if cleanup needs a retry. The file collector runs every five minutes.
+
+After deployment, check scheduled runs and the [D1 and R2 recovery checks](migration.md). Each run removes up to 500 expired references and 500 expired completion records, then claims up to eight abandoned uploads and eight unreferenced objects. A failed R2 operation remains in D1 for retry after a 20-minute lease, longer than the [15-minute scheduled invocation limit](https://developers.cloudflare.com/workers/platform/limits/#duration). If the backlog grows, check the trigger, bucket endpoint and credential scope.
+
 ## Sign the release
 
 Use absolute paths. `RELEASE_SEED` is a regular 0600 file outside the repository and assets, containing a 32-byte seed encoded as hex. `ASSETS` is a new empty directory. Run from the repository root.
@@ -53,8 +76,9 @@ pin="$(mktemp)"
 cmp release-key.hex "$pin"
 cp server/public/_headers server/public/site.css server/public/portal.css server/public/brand.svg \
    server/public/chat.svg server/public/invitation.svg skills/muselink/SKILL*.md "$ASSETS/"
-jq -e --arg origin "$PUBLIC_ORIGIN" '
+jq -e --arg origin "$PUBLIC_ORIGIN" --slurpfile limits server/src/file_limits.json '
   .mode == "release" and .service_origin == $origin and
+  .file_limits == $limits[0] and
   .websocket == ($origin | sub("^https:";"wss:")) and
   .issued_at <= now and now < .expires_at
 ' "$ASSETS/.well-known/muselink.json"

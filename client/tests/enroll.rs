@@ -63,7 +63,8 @@ impl Session {
         Ok(timeout(Duration::from_secs(10), child.wait_with_output()).await??)
     }
     async fn register(&self, input: &str) -> Result<Output> {
-        self.run(&["register", "config.toml"], input).await
+        self.run(&["register", "config.toml", "--owner-approved"], input)
+            .await
     }
     fn token(&self) -> std::path::PathBuf {
         self.0.path().join("private/device.token")
@@ -109,6 +110,127 @@ async fn invalid_arguments_profile_and_origin_leave_no_state() -> Result<()> {
         failed(s.register(NAMES).await?)?;
     }
     ensure!(!s.0.path().join("private").exists() && !s.0.path().join("queue").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn preview_does_not_contact_service_or_create_credentials() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let s = Session::new(&format!("ws://{}", listener.local_addr()?))?;
+    let args = ["register", "config.toml"];
+    let preview = s.run(&args, r#"{"muse_name":" 阿一 "}"#).await?;
+    ensure!(preview.status.success() && preview.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&preview.stdout)?,
+        json!({
+            "op":"enroll","status":"preview_only","origin":origin,
+            "profile":{"muse_name":"阿一"},"token_file":s.token(),
+            "planned_actions":["save_device_key","request_pairing"],"actions_performed":[]
+        })
+    );
+    failed(
+        s.run(&args, r#"{"muse_name":"阿一","owner_authorized":true}"#)
+            .await?,
+    )?;
+    ensure!(!s.0.path().join("private").exists() && !s.0.path().join("queue").exists());
+    ensure!(
+        timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+
+    let (pending, _) = tokio::try_join!(
+        s.register(MUSE_ONLY),
+        serve(&listener, &origin, "muse_pending")
+    )?;
+    ensure!(pending.status.success());
+    let secret = fs::read_to_string(s.token())?;
+    let record = s.0.path().join("private/device.token.enroll");
+    let binding = fs::read(&record)?;
+    let retry = s.run(&args, MUSE_ONLY).await?;
+    ensure!(retry.status.success() && retry.stderr.is_empty());
+    let result: Value = serde_json::from_slice(&retry.stdout)?;
+    assert_eq!(result["status"], "preview_only");
+    assert_eq!(
+        result["planned_actions"],
+        json!(["reuse_device_key", "request_pairing"])
+    );
+    assert_eq!(result["actions_performed"], json!([]));
+    ensure!(!result.to_string().contains(&secret) && result.get("approval_url").is_none());
+    ensure!(fs::read_to_string(s.token())? == secret && fs::read(record)? == binding);
+    ensure!(
+        timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_key_creation_resumes_only_an_approved_matching_attempt() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server = format!("ws://{}", listener.local_addr()?);
+    let origin = format!("http://{}", listener.local_addr()?);
+    let s = Session::new(&server)?;
+    let token = s.token();
+    let record = s.0.path().join("private/device.token.enroll");
+    fs::create_dir(token.parent().unwrap())?;
+    fs::set_permissions(token.parent().unwrap(), fs::Permissions::from_mode(0o700))?;
+    let pending = json!({
+        "origin":origin,
+        "profile_digest":hex::encode(Sha256::digest(MUSE_ONLY.as_bytes())),
+        "public_key_digest":"0".repeat(64), "provisioning":true
+    });
+    let write_pending = |v: &Value| -> Result<()> {
+        fs::write(&record, serde_json::to_vec(v)?)?;
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    };
+    // A crash left a provisional binding before the token was published.
+    write_pending(&pending)?;
+    let preview = s.run(&["register", "config.toml"], MUSE_ONLY).await?;
+    ensure!(preview.status.success());
+    failed(s.register(NAMES).await?)?;
+    s.config("wss://elsewhere.invalid")?;
+    failed(s.register(MUSE_ONLY).await?)?;
+    s.config(&server)?;
+    ensure!(!token.exists() && fs::read(&record)? == serde_json::to_vec(&pending)?);
+    let (retry, _) = tokio::try_join!(
+        s.register(MUSE_ONLY),
+        serve(&listener, &origin, "muse_pending")
+    )?;
+    ensure!(retry.status.success());
+    let key = fs::read(&token)?;
+    let completed = fs::read(&record)?;
+    let mut bound: Value = serde_json::from_slice(&completed)?;
+    ensure!(bound.get("provisioning").is_none());
+
+    // A crash after token publication must reuse it, and a mismatch must
+    // never trigger regeneration or activation.
+    write_pending(&pending)?;
+    failed(s.register(MUSE_ONLY).await?)?;
+    ensure!(fs::read(&token)? == key);
+    bound["provisioning"] = json!(true);
+    write_pending(&bound)?;
+    failed(s.run(&["daemon", "config.toml"], "").await?)?;
+    ensure!(!s.0.path().join("queue").exists());
+    let (resumed, _) = tokio::try_join!(
+        s.register(MUSE_ONLY),
+        serve(&listener, &origin, "muse_pending")
+    )?;
+    ensure!(resumed.status.success());
+    ensure!(fs::read(&token)? == key && fs::read(&record)? == completed);
+
+    // Losing an already registered key cannot silently create a new device.
+    fs::remove_file(&token)?;
+    failed(s.register(MUSE_ONLY).await?)?;
+    ensure!(!token.exists() && fs::read(&record)? == completed);
+    ensure!(
+        timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
     Ok(())
 }
 
@@ -169,9 +291,7 @@ async fn serve(listener: &TcpListener, origin: &str, case: &str) -> Result<Strin
         } else {
             NAMES
         })?;
-    if case == "legacy" {
-        expected["owner_authorized"] = json!(true);
-    }
+    expected["owner_authorized"] = json!(true);
     ensure!(request == expected);
     let fingerprint = hex::encode(Sha256::digest(verified.public_key));
     let mut response = json!({
@@ -181,7 +301,7 @@ async fn serve(listener: &TcpListener, origin: &str, case: &str) -> Result<Strin
     });
     let mut status = "200 OK";
     match case {
-        "pending" | "legacy" | "chinese" | "muse_pending" => {}
+        "pending" | "chinese" | "muse_pending" => {}
         "active" | "muse_active" => {
             response["status"] = json!("active");
             response["muse_id"] = json!("mu_test");
@@ -238,7 +358,7 @@ async fn localized_cli_keeps_the_signed_profile_and_status_fields() -> Result<()
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let origin = format!("http://{}", listener.local_addr()?);
     let s = Session::new(&format!("ws://{}", listener.local_addr()?))?;
-    let args = ["register", "config.toml"];
+    let args = ["register", "config.toml", "--owner-approved"];
     let (out, _) = tokio::try_join!(
         s.localized(&args, NAMES, "zh_CN.UTF-8"),
         serve(&listener, &origin, "chinese")
@@ -256,14 +376,11 @@ async fn localized_cli_keeps_the_signed_profile_and_status_fields() -> Result<()
 }
 
 #[tokio::test]
-async fn upgraded_cli_reuses_legacy_profile_without_resending_approval() -> Result<()> {
+async fn approved_retry_keeps_device_with_legacy_profile_digest() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let origin = format!("http://{}", listener.local_addr()?);
     let s = Session::new(&format!("ws://{}", listener.local_addr()?))?;
-    let (old, _) = tokio::try_join!(
-        s.run(&["register", "config.toml", "--owner-approved"], NAMES),
-        serve(&listener, &origin, "legacy")
-    )?;
+    let (old, _) = tokio::try_join!(s.register(NAMES), serve(&listener, &origin, "pending"))?;
     ensure!(old.status.success());
     let secret = fs::read(s.token())?;
     let binding = s.0.path().join("private/device.token.enroll");

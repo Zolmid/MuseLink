@@ -142,7 +142,7 @@ impl Remote {
         })
     }
 
-    async fn new(address: &str, token: &str, db: Inbox) -> Result<Self> {
+    pub(crate) async fn new(address: &str, token: &str, db: Inbox) -> Result<Self> {
         let remote = Self::transport(address, token, db)?;
         remote
             .db
@@ -224,7 +224,11 @@ impl Remote {
         Ok(remote)
     }
 
-    async fn send(&self, request: &Value) -> Result<Value> {
+    pub(crate) fn is_local(&self) -> bool {
+        self.server.http_base.scheme() == "http"
+    }
+
+    pub(crate) async fn send(&self, request: &Value) -> Result<Value> {
         let url = self.server.http_base.join("/v1/command")?;
         let body = serde_json::to_vec(request)?;
         if body.len() > MAX_FRAME {
@@ -250,10 +254,20 @@ impl Remote {
             .await?;
         if matches!(response.status().as_u16(), 401 | 403) {
             self.suspend().await;
+            if request["op"]
+                .as_str()
+                .is_some_and(|op| op.starts_with("file_"))
+            {
+                return Ok(error("forbidden", Msg::AuthRejected.text()));
+            }
             bail!(Msg::AuthRejected.text());
         }
         if response.status().as_u16() == 429 {
-            return Ok(error("rate_limited", Msg::CommandRate.text()));
+            let mut reply = error("rate_limited", Msg::CommandRate.text());
+            if let Some(seconds) = crate::files::retry_after(response.headers()) {
+                reply["retry_after"] = json!(seconds);
+            }
+            return Ok(reply);
         }
         let mut response = response.error_for_status()?;
         let mut bytes = Vec::new();
@@ -394,7 +408,9 @@ impl Remote {
         }
         // Only pull/wake may claim personal events. A sync response never
         // hands out an unclaimed copy or a pairing URL.
-        result.as_object_mut().unwrap().remove("events");
+        let public = result.as_object_mut().unwrap();
+        public.remove("events");
+        public.remove("pending_action_ids");
         result["after"] = json!(self.db.personal_cursor().await?);
         result["client_version"] = json!(env!("CARGO_PKG_VERSION"));
         self.db.group_counts(result).await

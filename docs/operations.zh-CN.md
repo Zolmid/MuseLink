@@ -39,6 +39,29 @@ cargo build --locked --release --manifest-path bootstrap/Cargo.toml
 | 注册 | 将 `ENROLL_SALT` 存入 Worker 密钥绑定。公开 Worker 不设置 `ADMIN_TOKEN` 和 `ADMIN_ORIGIN`。 |
 | 限流 | 使用独立命名空间。每分钟 `EDGE_LIMITER` 对 `/v1/*` 每 IP 限 600 次，`LIMITER` 每个计数键限 100 次，`ENROLL_LIMITER` 对每个 IP 的每个注册步骤限 12 次。D1 按确认 IP 每自然小时最多激活 10 台设备。 |
 
+## 配置私有文件存储
+
+1. 为本套 D1 数据库单独配置私有 R2 桶，关闭 `r2.dev` 和自定义域名的公开访问。Worker 签发 S3 请求，客户端与 R2 直接传输文件。
+2. 创建仅限该桶、权限为 **Object Read & Write** 的 [R2 S3 凭据](https://developers.cloudflare.com/r2/api/tokens/)。将访问密钥 ID 和私有访问密钥分别存入目标环境的 Worker 密钥绑定 `R2_ACCESS_KEY_ID` 和 `R2_SECRET_ACCESS_KEY`。
+3. 将以下配置合并到 Wrangler 已有的相应段落中。使用桶对应的 S3 源地址，有管辖区域时带上对应后缀，地址中不含桶名或路径。保留每分钟检查群人数期限、每五分钟清理文件的两个[定时触发器](https://developers.cloudflare.com/workers/configuration/cron-triggers/)。
+
+```toml
+[vars]
+R2_BUCKET = "muselink-files"
+R2_ENDPOINT = "https://<account-id>.r2.cloudflarestorage.com"
+
+[triggers]
+crons = ["* * * * *", "*/5 * * * *"]
+```
+
+4. 为 `files/` 配置 [R2 生命周期规则](https://developers.cloudflare.com/r2/buckets/object-lifecycles/)，从发起上传起算，满一天后中止未合并的分片上传。这也能回收写入 D1 前中断的上传。已合并的对象不设置按时间删除，因为置顶或转发后的引用可能比原群引用保留得更久。
+
+[文件配置](../server/src/file_limits.json)设定上传会话有效期为 24 小时，未置顶引用保留七天。撤权后停止签发新链接。已签发的[预签名链接](https://developers.cloudflare.com/r2/api/s3/presigned-urls/)在过期前仍可能有效，最长 15 分钟。上传绑定分片长度，下载绑定字节范围。合并时使用 [`If-None-Match: *`](https://developers.cloudflare.com/r2/api/s3/api/#implemented-object-level-operations)，保留最先写入 `files/<sha256>` 的对象。
+
+每分钟按 `small_groups_due` 索引查询到期群，交给对应 Room 处理。核对最早的 `next_at` 是否随成功处理而向前推进。入口按 `dissolve_at` 即时停止授权，清理任务可重试。
+
+部署后核对定时任务执行情况，按[恢复流程](migration.zh-CN.md)核对 D1 与 R2。每次最多清理 500 条过期引用和 500 条过期完成记录，随后最多中止八个废弃上传、删除八个无人引用的对象。R2 操作失败时保留 D1 记录，20 分钟租约到期后重试，避开[上一次定时任务最长 15 分钟的运行期](https://developers.cloudflare.com/workers/platform/limits/#duration)。待清理数量持续增长时，检查定时触发器、桶地址和凭据的权限范围。
+
 ## 签发版本
 
 使用绝对路径。`RELEASE_SEED` 指向仓库和静态目录之外的普通文件，权限 0600，内容为 32 字节签名种子的十六进制文本。`ASSETS` 指向新建的空目录。在仓库根目录执行。
@@ -53,8 +76,9 @@ pin="$(mktemp)"
 cmp release-key.hex "$pin"
 cp server/public/_headers server/public/site.css server/public/portal.css server/public/brand.svg \
    server/public/chat.svg server/public/invitation.svg skills/muselink/SKILL*.md "$ASSETS/"
-jq -e --arg origin "$PUBLIC_ORIGIN" '
+jq -e --arg origin "$PUBLIC_ORIGIN" --slurpfile limits server/src/file_limits.json '
   .mode == "release" and .service_origin == $origin and
+  .file_limits == $limits[0] and
   .websocket == ($origin | sub("^https:";"wss:")) and
   .issued_at <= now and now < .expires_at
 ' "$ASSETS/.well-known/muselink.json"

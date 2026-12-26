@@ -1,10 +1,11 @@
 use crate::control::err as failure;
 use crate::directory::{Device, Snapshot, device, snapshot};
-use crate::protocol::{Frame, MAX_FRAME, MAX_SEQ, Post, view};
+use crate::protocol::{FileMetadata, Frame, MAX_FRAME, MAX_SEQ, Post, valid_file_ref, view};
 use crate::{locale::Locale, messages::Msg};
 use futures_util::lock::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 use worker::*;
 
@@ -22,6 +23,17 @@ pub struct Room {
 #[derive(Default)]
 struct RoomState {
     storage_initialized: bool,
+}
+
+impl RoomState {
+    async fn initialize(&mut self, sql: &SqlStorage, db: &D1Database, group: &str) -> Result<()> {
+        // A WebSocket can be the first event after a wake or schema upgrade.
+        if !self.storage_initialized {
+            init_storage(sql, db, group).await?;
+            self.storage_initialized = true;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -91,6 +103,73 @@ const SCHEMA: &str = "
         UNIQUE (muse_id, origin, client_msg_id)
     ) STRICT";
 
+// Only direct, server-resolved attachments grant access. Old messages
+// contain display-only references and are deliberately not backfilled.
+const FILE_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS message_files (
+        file_ref TEXT NOT NULL,
+        seq INTEGER NOT NULL REFERENCES messages(seq),
+        PRIMARY KEY (file_ref,seq)
+    ) STRICT, WITHOUT ROWID";
+const INDEX_FILE: &str = "INSERT INTO message_files(file_ref,seq) VALUES(?,?)";
+const VISIBLE_FILE: &str = "SELECT seq FROM message_files WHERE file_ref=? AND seq>? LIMIT 1";
+
+fn file_visible(sql: &SqlStorage, reference: &str, after: i64) -> Result<bool> {
+    Ok(valid_file_ref(reference)
+        && !sql
+            .exec(VISIBLE_FILE, vec![reference.into(), after.into()])?
+            .to_array::<Position>()?
+            .is_empty())
+}
+
+fn uploaded_here(record: &Value, device: &Device) -> bool {
+    record["uploader_muse_id"] == device.sender.muse_id && record["uploader_epoch"] == device.epoch
+}
+
+async fn attachments_for_post(
+    db: &D1Database,
+    sql: &SqlStorage,
+    group: &str,
+    device: &Device,
+    post: &Post,
+) -> Result<Option<HashMap<String, FileMetadata>>> {
+    let references: Vec<_> = post
+        .file_refs()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    if references.is_empty() {
+        return Ok(Some(HashMap::new()));
+    }
+    let rows = crate::files::records(db, group, &references).await?;
+    select_files(rows, &references, group, device, |reference| {
+        file_visible(sql, reference, device.history_after)
+    })
+}
+
+fn select_files(
+    rows: Vec<Value>,
+    references: &[String],
+    group: &str,
+    device: &Device,
+    is_visible: impl Fn(&str) -> Result<bool>,
+) -> Result<Option<HashMap<String, FileMetadata>>> {
+    let mut files = HashMap::new();
+    for record in rows {
+        let reference = crate::control::field(&record, "file_ref");
+        if record["group_id"] != group
+            || !references.iter().any(|r| r == reference)
+            || !(uploaded_here(&record, device) || is_visible(reference)?)
+        {
+            return Ok(None);
+        }
+        let file: FileMetadata = serde_json::from_value(record)?;
+        files.insert(file.file_ref.clone(), file);
+    }
+    Ok((files.len() == references.len()).then_some(files))
+}
+
 // The attachment survives Durable Object hibernation. Old sessions carry
 // no language tag and fall back to English.
 fn language(ws: &WebSocket) -> Locale {
@@ -142,13 +221,20 @@ impl DurableObject for Room {
         }
         let mut state = self.serial.lock().await;
         let db = self.env.d1("DB")?;
-        let sql = self.state.storage().sql();
-        // Recheck persisted metadata on the first fetch after waking. A failed
-        // initialization is retried, and a rename cannot precede the snapshot.
-        if !state.storage_initialized {
-            init_storage(&sql, &db, &group).await?;
-            state.storage_initialized = true;
+        // Scheduled calls are constructed on the private binding only.
+        // No time or decision is taken from an HTTP request.
+        if req.method() == Method::Post
+            && req.headers().get("X-Group-Tick")?.as_deref() == Some("1")
+        {
+            if crate::small_groups::tick(&self.env, &db, &group).await? {
+                for peer in self.state.get_websockets() {
+                    let _ = revoked(&peer);
+                }
+            }
+            return Response::empty();
         }
+        let sql = self.state.storage().sql();
+        state.initialize(&sql, &db, &group).await?;
         if req.method() == Method::Post {
             // Private binding: the public Worker verified signature and nonce.
             // The binding carries the device hash and a normalized language tag.
@@ -158,6 +244,19 @@ impl DurableObject for Room {
             let body = req.json::<Value>().await?;
             let head = last_seq(&sql)?;
             let result = match body["op"].as_str() {
+                Some("file_readable") => {
+                    // Only the private binding from file control can perform
+                    // this lookup. Public commands never forward HTTP headers.
+                    if req.headers().get("X-File-Access")?.as_deref() != Some("1") {
+                        failure("forbidden", Msg::Forbidden)
+                    } else if let Some(reader) = device(&db, &group, &hash).await? {
+                        let reference = crate::control::field(&body, "file_ref");
+                        json!({"readable":file_visible(&sql, reference, reader.history_after)?,
+                            "epoch":reader.epoch})
+                    } else {
+                        json!({"readable":false,"epoch":null})
+                    }
+                }
                 Some("history" | "head") => {
                     let Some(reader) = device(&db, &group, &hash).await? else {
                         return Response::from_json(&failure("forbidden", Msg::NotMember));
@@ -225,8 +324,8 @@ impl DurableObject for Room {
         ws: WebSocket,
         message: WebSocketIncomingMessage,
     ) -> Result<()> {
-        let _guard = self.serial.lock().await;
-        if self.dispatch(&ws, message).await.is_err() {
+        let mut state = self.serial.lock().await;
+        if self.dispatch(&ws, message, &mut state).await.is_err() {
             // Never reveal internal errors or acknowledge ambiguous writes. Retries
             // with the same client_msg_id recover the original committed receipt.
             let _ = error(&ws, "unavailable", Msg::RetryConnection, None);
@@ -249,7 +348,12 @@ impl DurableObject for Room {
 }
 
 impl Room {
-    async fn dispatch(&self, ws: &WebSocket, message: WebSocketIncomingMessage) -> Result<()> {
+    async fn dispatch(
+        &self,
+        ws: &WebSocket,
+        message: WebSocketIncomingMessage,
+        state: &mut RoomState,
+    ) -> Result<()> {
         let WebSocketIncomingMessage::String(wire) = message else {
             return close(ws, 1003, Msg::JsonText);
         };
@@ -282,6 +386,9 @@ impl Room {
             return error(ws, "invalid_frame", Msg::InvalidFrame, id);
         };
         let db = self.env.d1("DB")?;
+        state
+            .initialize(&self.state.storage().sql(), &db, &s.group)
+            .await?;
         match frame {
             Frame::Resume { since_seq, epoch } => {
                 let Some(viewer) = device(&db, &s.group, &s.hash).await? else {
@@ -308,7 +415,7 @@ impl Room {
                 else {
                     return revoked(ws);
                 };
-                self.post(ws, &s.group, sender, &current, post)
+                self.post(ws, &s.group, sender, &current, post, &db).await
             }
         }
     }
@@ -348,13 +455,14 @@ impl Room {
         ws.serialize_attachment(s)
     }
 
-    fn post(
+    async fn post(
         &self,
         ws: &WebSocket,
         group: &str,
         device: &Device,
         current: &Snapshot,
         post: Post,
+        db: &D1Database,
     ) -> Result<()> {
         let storage = self.state.storage();
         let sql = storage.sql();
@@ -362,8 +470,7 @@ impl Room {
         let id = post.client_msg_id.as_str();
         let muse = device.sender.muse_id.as_str();
         let origin = device.origin.as_str();
-        // No async boundary from here through fan-out. The storage output gate
-        // keeps outbound frames from leaving before SQLite commits the write.
+        // A retry uses its original receipt even if the file has expired.
         let existing = sql
             .exec(
                 "SELECT seq,msg_id,payload_hash FROM messages
@@ -388,6 +495,11 @@ impl Room {
         if !post.valid_mentions(device, &current.members) {
             return error(ws, "invalid_mentions", Msg::Mentions, Some(id));
         }
+        let Some(files) = attachments_for_post(db, &sql, group, device, &post).await? else {
+            return error(ws, "file_unavailable", Msg::FileUnavailable, Some(id));
+        };
+        // No async boundary from here through fan-out. The storage output gate
+        // keeps outbound frames from leaving before SQLite commits the write.
         let quote = match post.reply_to.as_deref() {
             Some(target) => {
                 let Some(quoted) = lookup(&sql, target, device.history_after)? else {
@@ -403,7 +515,7 @@ impl Room {
         }
         let msg_id = Uuid::new_v4();
         let now = String::from(js_sys::Date::new_0().to_iso_string());
-        let Some(envelope) = post.envelope(device, group, seq, msg_id, &now) else {
+        let Some(envelope) = post.envelope(device, group, seq, msg_id, &now, &files) else {
             return error(ws, "message_too_large", Msg::SerializedSize, Some(id));
         };
         let accepted = storage.transaction_sync(|| {
@@ -425,6 +537,9 @@ impl Room {
                 vec![seq.into(), muse.into(), origin.into(), id.into(), fingerprint.as_str().into(),
                     msg_id.to_string().into(), envelope.as_str().into()],
             )?;
+            for reference in files.keys() {
+                sql.exec(INDEX_FILE, vec![reference.as_str().into(), seq.into()])?;
+            }
             Ok(true)
         })?;
         if !accepted {
@@ -463,6 +578,7 @@ const META_SCHEMA: &str = "
 // known name once, preserving historical bytes and retry fingerprints.
 async fn init_storage(sql: &SqlStorage, db: &D1Database, group: &str) -> Result<()> {
     sql.exec(SCHEMA, None)?;
+    sql.exec(FILE_SCHEMA, None)?;
     sql.exec(META_SCHEMA, None)?;
     if sql
         .exec("SELECT 1 AS seq FROM room_meta WHERE singleton=1", None)?
@@ -590,6 +706,78 @@ fn last_seq(sql: &SqlStorage) -> Result<i64> {
 mod tests {
     use super::Session;
     use muselink_auth::DeviceKey;
+
+    #[test]
+    fn post_needs_an_active_upload_or_readable_reference_for_every_file() {
+        use serde_json::json;
+        let reader = serde_json::from_value(json!({
+            "token_hash":"h","origin":"muse","muse_id":"m","person_id":"p",
+            "muse_name":"m","person_name":"p","epoch":"now","group_name":"g",
+            "history_after":2,"live_after":5,"notify":"all"
+        }))
+        .unwrap();
+        let a = format!("f_{}", "1".repeat(32));
+        let b = format!("f_{}", "2".repeat(32));
+        let row = |reference: &str, uploader: &str, epoch: &str| {
+            json!({
+                "file_ref":reference,"name":"notes","mime":"text/plain","size":4,"sha256":"0".repeat(64),
+                "uploader_muse_id":uploader,"uploader_epoch":epoch,"group_id":"g"
+            })
+        };
+        let files = |rows| {
+            super::select_files(rows, &[a.clone(), b.clone()], "g", &reader, |reference| {
+                Ok(reference == b)
+            })
+            .unwrap()
+        };
+        let own = row(&a, "m", "now");
+        let shared = row(&b, "other", "old");
+        assert!(files(vec![shared.clone(), own.clone()]).is_some());
+        assert!(files(vec![own.clone()]).is_none());
+        assert!(files(vec![own.clone(), own.clone()]).is_none());
+        assert!(files(vec![row(&a, "other", "now"), shared.clone()]).is_none());
+        assert!(files(vec![row(&a, "m", "previous"), shared.clone()]).is_none());
+        let mut elsewhere = shared;
+        elsewhere["group_id"] = json!("other");
+        assert!(files(vec![own, elsewhere]).is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn file_grants_commit_with_the_message_and_use_the_history_boundary() -> rusqlite::Result<()> {
+        use super::{FILE_SCHEMA, INDEX_FILE, SCHEMA, VISIBLE_FILE};
+        use rusqlite::{Connection, OptionalExtension, params};
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(SCHEMA)?;
+        db.execute_batch(FILE_SCHEMA)?;
+        let insert = "INSERT INTO messages VALUES(?1,'m','muse',?2,'digest',?2,?3)";
+        let f = format!("f_{}", "a".repeat(32));
+        let has = |db: &Connection, after: i64| -> rusqlite::Result<bool> {
+            Ok(db
+                .query_row(VISIBLE_FILE, params![f, after], |r| r.get::<_, i64>(0))
+                .optional()?
+                .is_some())
+        };
+        {
+            let tx = db.transaction()?;
+            tx.execute(insert, params![1, "first", "{}"])?;
+            tx.execute(INDEX_FILE, params![f, 1])?;
+            assert!(has(&tx, 0)?);
+            tx.rollback()?;
+        }
+        assert!(!has(&db, 0)?);
+        db.execute(insert, params![1, "first", "{}"])?;
+        db.execute(INDEX_FILE, params![f, 1])?;
+        db.execute(insert, params![2, "quote", r#"{"reply_to":"first"}"#])?;
+        db.execute_batch(FILE_SCHEMA)?;
+        assert!(has(&db, 0)?);
+        assert!(!has(&db, 1)?);
+        db.execute(insert, params![3, "shared", "{}"])?;
+        db.execute(INDEX_FILE, params![f, 3])?;
+        assert!(has(&db, 2)?);
+        assert!(!has(&db, 3)?);
+        Ok(())
+    }
 
     #[test]
     fn only_membership_endings_require_a_socket_sweep() {

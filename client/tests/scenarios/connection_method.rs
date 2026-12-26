@@ -62,6 +62,8 @@ async fn v2_private_named_handoff_and_membership_lifetime() -> Result<()> {
     let inbox = command(port, &c, pending.clone()).await?;
     ensure!(inbox["items"].as_array().unwrap().len() == 1 && inbox["items"][0]["method"] == "name");
     let notice = command(port, &c, sync.clone()).await?;
+    ensure!(notice["pending_action_ids"] == json!([id]));
+    ensure!(command(port, &a, sync.clone()).await?["pending_action_ids"] == json!([]));
     let event = notice["events"]
         .as_array()
         .context("personal events")?
@@ -69,6 +71,7 @@ async fn v2_private_named_handoff_and_membership_lifetime() -> Result<()> {
         .find(|event| event["subtype"] == "connect_request" && event["request_id"] == *id)
         .context("missing private handoff notification")?;
     ensure!(event["event_id"].is_string() && event["event_id"] == event["msg_id"]);
+    ensure!(event["recipient_epoch"] == *epoch);
     let ack = json!({"op":"event_ack","event_ids":[event["event_id"]]});
     // Only the receiving Muse's ACK can update delivery. The business
     // decision and its version must not change when the message is handled.
@@ -90,6 +93,7 @@ async fn v2_private_named_handoff_and_membership_lifetime() -> Result<()> {
         "owner_authorized":true,"version":1});
     ensure!(command(port, &b, write_op(decision.clone())).await?["op"] == "error");
     let offered = matrix.verify(&c, decision).await?;
+    ensure!(command(port, &c, sync.clone()).await?["pending_action_ids"] == json!([]));
     let mut query = check();
     query["locale"] = json!("zh-CN");
     let zh = command(port, &a, query).await?;
@@ -117,6 +121,35 @@ async fn v2_private_named_handoff_and_membership_lifetime() -> Result<()> {
         "request_id":id,"version":version,"official_state":"connected","identity_verified":true,
         "peer_muse_id":peer,"official_connection_id":conn,"owner_authorized":true})
     };
+    let observed = matrix
+        .verify(&a, report(&offered["version"], cid, "old-observation"))
+        .await?;
+    let unknown = matrix
+        .verify(
+            &a,
+            json!({"op":"connect_report","group_id":g,"request_id":id,
+                 "version":observed["version"],"official_state":"unknown"}),
+        )
+        .await?;
+    for dir in [&a, &c] {
+        let state = command(port, dir, check()).await?;
+        ensure!(state["message"] == unknown["message"] && state["status"] == "official");
+        ensure!(state["official_status"] == "unverified");
+    }
+    let peer = matrix
+        .verify(&c, report(&unknown["version"], aid, "temp-observation"))
+        .await?;
+    ensure!(
+        peer["official_status"] == "unverified",
+        "superseded report counted"
+    );
+    let pending = matrix
+        .verify(
+            &c,
+            json!({"op":"connect_report","group_id":g,"request_id":id,
+                 "version":peer["version"],"official_state":"pending"}),
+        )
+        .await?;
     // Leaving ends the ability to initiate a new exchange through this grant.
     // Reports on an independently established official connection remain valid.
     matrix
@@ -124,7 +157,7 @@ async fn v2_private_named_handoff_and_membership_lifetime() -> Result<()> {
         .await?;
     matrix.verify(&c, join()).await?;
     let recovered = command(port, &c, check()).await?;
-    ensure!(recovered["handoff_closed"] == true && recovered["version"] != offered["version"]);
+    ensure!(recovered["handoff_closed"] == true && recovered["version"] != pending["version"]);
     let replay = command(port, &c, sync.clone()).await?;
     let events = replay["events"].as_array().context("events")?;
     ensure!(events.iter().any(|e| e["retired"] == true
@@ -142,7 +175,7 @@ async fn v2_private_named_handoff_and_membership_lifetime() -> Result<()> {
             .all(|e| e["subtype"] != "member_joined" || e["recipient_epoch"] != *epoch)
     );
     ensure!(
-        command(port, &a, write_op(report(&offered["version"], cid, "old"))).await?["op"]
+        command(port, &a, write_op(report(&pending["version"], cid, "old"))).await?["op"]
             == "error"
     );
     let single = matrix
@@ -156,12 +189,181 @@ async fn v2_private_named_handoff_and_membership_lifetime() -> Result<()> {
     ensure!(command(port, &a, check()).await?["delivery"] == "acknowledged");
     ensure!(command(port, &a, check()).await?["official_connection_id"] == "first-side");
     ensure!(command(port, &c, check()).await?["official_connection_id"] == "other-side");
+    ensure!(command(port, &c, check()).await?["requires_official_recheck"] == true);
     ensure!(command(port, &a, write_op(req)).await?["code"] == "conflict");
     ensure!(
         !command(port, &b, sync)
             .await?
             .to_string()
             .contains(id.as_str().unwrap())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable local Wrangler D1 and Room"]
+async fn private_link_closes_on_decline_cancellation_or_membership_end() -> Result<()> {
+    let port = local_port()?;
+    let mut matrix = WriteMatrix {
+        port,
+        covered: Default::default(),
+    };
+    let a = register(port, "", "A").await?;
+    let c = register(port, "", "C").await?;
+    let created = matrix
+        .verify(
+            &a,
+            json!({"op":"create","group_name":"Links",
+        "is_public":true,"join_mode":"open"}),
+        )
+        .await?;
+    let g = &created["group_id"];
+    let join = || json!({"op":"join","group_id":g,"confirmed":true});
+    matrix.verify(&c, join()).await?;
+    let current = command(port, &c, json!({"op":"groups"})).await?;
+    let epoch = &current["groups"][0]["epoch"];
+    let url = "https://official.invalid/pair/mock";
+    let ask = || {
+        json!({"op":"connect_request","group_id":g,"target_muse_id":current["muse_id"],
+        "target_epoch":epoch,"owner_authorized":true,"official_link":url})
+    };
+    for end in ["cancelled", "declined", "left"] {
+        let opened = matrix.verify(&a, ask()).await?;
+        let id = &opened["request_id"];
+        let link = || json!({"op":"connect_link","group_id":g,"request_id":id});
+        let status = || json!({"op":"connect_status","group_id":g,"request_id":id});
+        let fresh = command(port, &c, json!({"op":"sync","after":0})).await?;
+        ensure!(fresh["pending_action_ids"] == json!([id]));
+        let seq = fresh["events"]
+            .as_array()
+            .context("personal events")?
+            .iter()
+            .find(|ev| ev["subtype"] == "connect_request" && ev["request_id"] == *id)
+            .context("missing pending prompt")?["seq"]
+            .clone();
+        let decision = |yes: bool| {
+            json!({"op":"connect_decide","group_id":g,"request_id":id,
+            "owner_authorized":true,"approve":yes,"version":opened["version"]})
+        };
+        ensure!(command(port, &c, link()).await?["op"] == "error");
+        if end == "cancelled" {
+            matrix
+                .verify(
+                    &a,
+                    json!({"op":"connect_cancel","group_id":g,"request_id":id,
+                "version":opened["version"]}),
+                )
+                .await?;
+        } else {
+            matrix.verify(&c, decision(end == "left")).await?;
+        }
+        if end == "left" {
+            ensure!(command(port, &c, link()).await?["official_link"] == url);
+            ensure!(command(port, &a, link()).await?["op"] == "error");
+            matrix
+                .verify(&c, json!({"op":"leave","group_id":g,"epoch":epoch}))
+                .await?;
+            ensure!(command(port, &c, link()).await?["op"] == "error");
+            matrix.verify(&c, join()).await?;
+            let state = command(port, &c, status()).await?;
+            ensure!(state["handoff_closed"] == true && state["official_status"] == "unverified");
+        } else {
+            ensure!(command(port, &c, status()).await?["status"] == end);
+        }
+        ensure!(command(port, &c, write_op(decision(true))).await?["op"] == "error");
+        ensure!(command(port, &c, link()).await?["op"] == "error");
+        let retired = command(port, &c, json!({"op":"sync","after":0})).await?;
+        ensure!(retired["pending_action_ids"] == json!([]));
+        ensure!(
+            retired["events"]
+                .as_array()
+                .context("personal events")?
+                .iter()
+                .any(|ev| ev == &json!({"seq":seq,"acked":true,"retired":true}))
+        );
+        ensure!(command(port, &a, status()).await?["delivery"] == "retired");
+        for dir in [&a, &c] {
+            for query in [
+                status(),
+                json!({"op":"pending"}),
+                json!({"op":"sync","after":0}),
+            ] {
+                ensure!(!command(port, dir, query).await?.to_string().contains(url));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable local Wrangler D1 and Room"]
+async fn private_handoff_withdraws_inflight_prompt_and_preserves_cancellation() -> Result<()> {
+    let port = local_port()?;
+    let mut matrix = WriteMatrix {
+        port,
+        covered: Default::default(),
+    };
+    let a = register(port, "", "Initiator").await?;
+    let group = matrix
+        .verify(
+            &a,
+            json!({"op":"create","group_name":"Withdrawal",
+        "is_public":true,"join_mode":"open"}),
+        )
+        .await?;
+    let g = group["group_id"].as_str().context("group")?;
+    let c = register(port, g, "Recipient").await?;
+    let recipient = Daemon::start(c.path())?;
+    let me = recipient.request(json!({"op":"groups"})).await?;
+    let ask = || {
+        json!({"op":"connect_request","group_id":g,"method":"name",
+        "target_muse_id":me["muse_id"],"target_epoch":me["groups"][0]["epoch"],
+        "owner_authorized":true,"target_confirmed":true})
+    };
+    let first = matrix.verify(&a, ask()).await?;
+    let id = &first["request_id"];
+    let sync = json!({"op":"sync"});
+    recipient.request(sync.clone()).await?;
+    let pull = json!({"op":"pull","limit":50,"personal_only":true,"with_receipt":true});
+    let batch = recipient.cli_request(pull.clone()).await?;
+    let prompt = batch["messages"]
+        .as_array()
+        .context("first batch")?
+        .iter()
+        .find(|ev| ev["subtype"] == "connect_request" && ev["request_id"] == *id)
+        .context("missing initial private prompt")?;
+    ensure!(batch["receipt"].is_string());
+    matrix
+        .verify(
+            &a,
+            json!({"op":"connect_cancel","group_id":g,"request_id":id,
+        "version":first["version"]}),
+        )
+        .await?;
+    let replacement = matrix.verify(&a, ask()).await?;
+    ensure!(replacement["request_id"] != *id);
+    // The original request is behind the daemon's current cursor. Retire it
+    // by stable request ID without dropping the new prompt or the result.
+    recipient.request(sync).await?;
+    ensure!(mcp_ack(&recipient.1, &prompt["msg_id"], &batch["receipt"]).await?["count"] == 0);
+    let now = recipient.cli_request(pull).await?;
+    let events = now["messages"].as_array().context("second batch")?;
+    ensure!(events.iter().any(|ev| ev["subtype"] == "connect_result"
+        && ev["request_id"] == *id
+        && ev["status"] == "cancelled"));
+    ensure!(
+        events.iter().any(|ev| ev["subtype"] == "connect_request"
+            && ev["request_id"] == replacement["request_id"])
+    );
+    ensure!(events.iter().all(|ev| ev["msg_id"] != prompt["msg_id"]));
+    ensure!(
+        command(
+            port,
+            &a,
+            json!({"op":"connect_status","group_id":g,"request_id":id})
+        )
+        .await?["delivery"]
+            == "retired"
     );
     Ok(())
 }

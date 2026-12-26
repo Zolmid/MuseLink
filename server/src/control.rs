@@ -7,6 +7,7 @@ use crate::{
     valid_group,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use worker::*;
 
 pub fn field<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -47,7 +48,30 @@ pub struct Tx<'a> {
     receipt: Option<Value>,
     deadline: Option<i64>,
 }
-impl Tx<'_> {
+impl<'a> Tx<'a> {
+    // No device principal is invented for a scheduled transaction. The only
+    // callers are the guarded small-group warning and expiry handlers.
+    pub(crate) fn maintenance(db: &'a D1Database, group: &'a str) -> Self {
+        Self {
+            db,
+            group,
+            actor: "",
+            head: 0,
+            body: &Value::Null,
+            locale: Locale::En,
+            origin: "",
+            batch: vec![],
+            receipt: None,
+            deadline: None,
+        }
+    }
+
+    pub(crate) async fn commit_maintenance(self, env: &Env) -> Result<()> {
+        let results = self.db.batch(self.batch).await?;
+        signal_recipients(env, self.db, results).await;
+        Ok(())
+    }
+
     pub fn sql(&mut self, sql: &str, args: &[&str]) -> Result<()> {
         self.batch.push(stmt(self.db, sql, args)?);
         Ok(())
@@ -93,7 +117,7 @@ impl Tx<'_> {
         self.sql("INSERT INTO memberships(group_id,muse_id,epoch,live_after,history_after)
           SELECT group_id,?2,?3,CAST(?4 AS INTEGER), CASE history_mode WHEN 'all' THEN 0 WHEN 'recent'
           THEN max(0,CAST(?4 AS INTEGER)-history_count) ELSE CAST(?4 AS INTEGER) END
-          FROM chat_groups WHERE group_id=?1 AND dissolved_at IS NULL",
+          FROM chat_groups WHERE group_id=?1",
           &[self.group,muse,&id("epoch"),&self.head.to_string()])?;
         self.broadcast("member_joined", json!({"muse_id":muse}))
     }
@@ -195,8 +219,8 @@ pub async fn command(mut req: Request, env: &Env) -> Result<Response> {
             {
                 one(
                     &db,
-                    "SELECT group_id FROM chat_groups
-                 WHERE group_number=? AND is_public=1 AND dissolved_at IS NULL",
+                    "SELECT group_id FROM live_groups
+                 WHERE group_number=? AND is_public=1",
                     &[&n],
                 )
                 .await?
@@ -209,7 +233,38 @@ pub async fn command(mut req: Request, env: &Env) -> Result<Response> {
             number_error = true;
         }
     }
+    // Resolve the authoritative room before ordering file mutations with
+    // membership changes. A deleted reference can still have a write receipt.
+    let file_room;
+    if matches!(
+        op,
+        "file_abort" | "file_complete" | "file_delete" | "file_pin"
+    ) {
+        let (sql, key) = if matches!(op, "file_abort" | "file_complete") {
+            (
+                "SELECT group_id FROM file_uploads WHERE upload_id=?",
+                "upload_id",
+            )
+        } else {
+            (
+                "SELECT group_id FROM file_refs WHERE file_ref=?",
+                "file_ref",
+            )
+        };
+        file_room = one(&db, sql, &[field(&body, key)]).await?;
+        group = file_room.as_ref().map_or("", |row| field(row, "group_id"));
+    }
     let mut answer = match op {
+        "file_forward" if valid_group(group) => {
+            in_room(env, group, &hash, &body, 0, locale).await?
+        }
+        "file_readable" => err("unsupported", Msg::Unsupported),
+        "file_limits" | "file_info" | "file_get" | "file_sign" | "file_parts" => {
+            in_room(env, "", &hash, &body, 0, locale).await?
+        }
+        "file_abort" | "file_complete" | "file_delete" | "file_pin" if group.is_empty() => {
+            in_room(env, "", &hash, &body, 0, locale).await?
+        }
         _ if number_error => {
             let previous = one(
                 &db,
@@ -308,6 +363,9 @@ pub async fn in_room(
     };
     match op {
         "recovery_check" | "sync" | "groups" | "discover" | "pending" => return read(&tx).await,
+        "file_limits" | "file_info" | "file_get" | "file_parts" | "file_sign" => {
+            return crate::files::handle(env, hash, &mut tx).await;
+        }
         "invite_preview" | "invite_audit" => return admission::handle(&mut tx).await,
         "connect_history" => return bridge::history(&tx).await,
         "connect_status" | "connect_link" => return bridge::handle(&mut tx).await,
@@ -324,6 +382,8 @@ pub async fn in_room(
         return Ok(previous);
     }
     let answer = match op {
+        "file_start" | "file_complete" | "file_abort" | "file_pin" | "file_delete"
+        | "file_forward" => crate::files::handle(env, hash, &mut tx).await?,
         "event_ack" => ack(&mut tx)?,
         "create" | "update" | "preferences" | "leave" | "remove" | "unban" | "transfer"
         | "transfer_accept" | "transfer_decline" | "transfer_cancel" | "dissolve_prepare"
@@ -347,17 +407,24 @@ pub async fn in_room(
     // Capture the allocated number in the original transaction and
     // receipt. A concurrent retry returns that exact response.
     let (response, returning) = if op == "create" {
-        (
-            "json_set(?5,'$.group_number',(SELECT group_number FROM chat_groups
-          WHERE group_id=json_extract(?5,'$.group_id')))",
-            " RETURNING response",
-        )
+        (crate::small_groups::CREATE_RECEIPT, " RETURNING response")
     } else {
         ("?5", "")
     };
+    // A write may have started before the deadline and awaited storage.
+    // Admission is also fenced before insertion, when the third member
+    // would otherwise clear the very window that proves expiry.
+    let guard_group = if matches!(op, "file_abort" | "connect_report" | "connect_cancel") {
+        ""
+    } else {
+        group
+    };
     tx.sql(&format!("INSERT INTO operations(muse_id,operation_id,fingerprint,response)
-        VALUES((SELECT muse_id FROM devices WHERE token_hash=?1 AND muse_id=?2 AND revoked_at IS NULL AND unixepoch()<CAST(?6 AS INTEGER)),?3,?4,{response}){returning}"),
-        &[hash,actor,operation,&fingerprint,&cached,&tx.deadline.unwrap_or(i64::MAX).to_string()])?;
+        VALUES((SELECT muse_id FROM devices WHERE token_hash=?1 AND muse_id=?2
+            AND revoked_at IS NULL AND unixepoch()<CAST(?6 AS INTEGER)
+            AND NOT EXISTS(SELECT 1 FROM small_group_windows WHERE group_id=?7 AND dissolve_at<=unixepoch())),
+            ?3,?4,{response}){returning}"),
+        &[hash,actor,operation,&fingerprint,&cached,&tx.deadline.unwrap_or(i64::MAX).to_string(),guard_group])?;
     let committed = match db.batch(tx.batch).await {
         Ok(results) => results,
         Err(e) => {
@@ -383,6 +450,11 @@ pub async fn in_room(
             .ok_or_else(|| Error::RustError("Missing group receipt".into()))?;
         return Ok(serde_json::from_str(field(row, "response"))?);
     }
+    signal_recipients(env, &db, committed).await;
+    Ok(answer)
+}
+
+async fn signal_recipients(env: &Env, db: &D1Database, committed: Vec<D1Result>) {
     // RETURNING observes the exact recipients of committed events, including
     // those removed or excluded from the group after the mutation.
     let mut recipients = Vec::new();
@@ -395,8 +467,7 @@ pub async fn in_room(
             }
         }
     }
-    let _ = crate::watch::signal(env, &db, &recipients).await;
-    Ok(answer)
+    let _ = crate::watch::signal(env, db, &recipients).await;
 }
 
 fn ack(tx: &mut Tx<'_>) -> Result<Value> {
@@ -412,8 +483,43 @@ fn ack(tx: &mut Tx<'_>) -> Result<Value> {
 // A notification concerning the caller's own exit or ownership decision
 // survives membership loss. Ordinary group broadcasts do not. Use the same
 // D1 snapshot for event selection and membership, including on an empty VM.
-fn retired_broadcast(actor: &str, groups: &[Value], row: &Value, event: &Value) -> bool {
-    match field(row, "subtype") {
+fn retired_event(
+    actor: &str,
+    groups: &[Value],
+    pending_action_ids: &BTreeSet<&str>,
+    row: &Value,
+    event: &Value,
+) -> bool {
+    let subtype = field(row, "subtype");
+    match subtype {
+        "group_invite" => return !pending_action_ids.contains(field(event, "invite_id")),
+        "transfer_request" => return !pending_action_ids.contains(field(event, "transfer_id")),
+        "invite_review" | "join_request" => {
+            // The original owner may have received the same review in a
+            // previous term. Only the current version is actionable.
+            let id = field(
+                event,
+                if subtype == "invite_review" {
+                    "invite_id"
+                } else {
+                    "application_id"
+                },
+            );
+            let key = format!("{id}:{}", event["version"]);
+            return !pending_action_ids.contains(key.as_str());
+        }
+        "connect_request" => {
+            // Legacy requests omit recipient_epoch. Their ID still has to be
+            // open and addressed to this member in the current snapshot.
+            return !pending_action_ids.contains(field(event, "request_id"))
+                || !groups.iter().any(|g| {
+                    g["group_id"] == row["group_id"]
+                        && event
+                            .get("recipient_epoch")
+                            .is_none_or(|epoch| epoch == &g["epoch"])
+                });
+        }
+        "small_group_warning" => return !crate::small_groups::valid_warning(groups, row, event),
         "member_left" | "member_removed" if event["muse_id"] == actor => return false,
         "owner_changed" if event["initiator"] == actor || event["target_muse_id"] == actor => {
             return false;
@@ -447,8 +553,8 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
         let after = field(body, "after_group_id");
         let projection = "SELECT group_id,group_number,group_name,
             description,is_public,join_mode,history_mode,history_count
-            FROM chat_groups
-            WHERE is_public=1 AND dissolved_at IS NULL AND group_id>?2";
+            FROM live_groups
+            WHERE is_public=1 AND group_id>?2";
         let groups = if let Some(value) = body.get("group_number") {
             let Some(number) = group_number(value) else {
                 return Ok(err("invalid_group", Msg::GroupNumber));
@@ -481,12 +587,14 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
         let queries = [
             admission::PENDING,
             "SELECT 'transfer' AS kind,transfer_id AS item_id,transfer_id,group_id,initiator,target_muse_id,version,expires_at,status FROM transfers
-                WHERE expires_at>unixepoch() AND rowid IN (
+                WHERE EXISTS (SELECT 1 FROM live_groups g WHERE g.group_id=transfers.group_id)
+                  AND expires_at>unixepoch() AND rowid IN (
                     SELECT rowid FROM transfers WHERE status='pending' AND initiator=?1 AND transfer_id>?2
                     UNION ALL SELECT rowid FROM transfers WHERE status='pending' AND target_muse_id=?1 AND transfer_id>?2
                 ) ORDER BY transfer_id LIMIT 41",
             "SELECT 'connect_request' AS kind,request_id AS item_id,request_id,group_id,initiator,target_muse_id,method,version,expires_at,status FROM connections
-                WHERE status IN ('pending','official') AND expires_at>unixepoch() AND (initiator=?1 OR target_muse_id=?1) AND request_id>?2 ORDER BY request_id LIMIT 41"
+                WHERE (status='official' OR EXISTS(SELECT 1 FROM live_groups g WHERE g.group_id=connections.group_id))
+                  AND status IN ('pending','official') AND expires_at>unixepoch() AND (initiator=?1 OR target_muse_id=?1) AND request_id>?2 ORDER BY request_id LIMIT 41"
         ];
         let replies = db
             .batch(
@@ -511,11 +619,15 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
         return Ok(json!({"op":op,"items":items,"next_after_id":next}));
     }
     let groups=stmt(db,"SELECT g.group_id,g.group_number,g.group_name,g.description,g.announcement,g.version,g.owner_muse_id,g.is_public,g.join_mode,g.history_mode,g.history_count,g.member_invites,g.capacity,m.epoch,m.alias,m.notify,m.live_after,m.history_after,m.preference_version,
-        CASE WHEN g.owner_muse_id=?1 THEN 'owner' ELSE 'member' END AS role
-        FROM memberships m JOIN chat_groups g USING(group_id) WHERE m.muse_id=?1 AND dissolved_at IS NULL ORDER BY g.group_id",&[actor])?;
+        CASE WHEN g.owner_muse_id=?1 THEN 'owner' ELSE 'member' END AS role,
+        (SELECT count(*) FROM memberships x WHERE x.group_id=g.group_id) AS member_count,
+        w.cycle_id,w.started_at,w.warn_at,w.dissolve_at
+        FROM memberships m JOIN live_groups g USING(group_id)
+        LEFT JOIN small_group_windows w USING(group_id)
+        WHERE m.muse_id=?1 ORDER BY g.group_id",&[actor])?;
     if op == "groups" {
         return Ok(
-            json!({"op":op,"muse_id":actor,"groups":groups.all().await?.results::<Value>()?}),
+            json!({"op":op,"muse_id":actor,"groups":crate::small_groups::annotate(groups.all().await?.results::<Value>()?)}),
         );
     }
     let after = body.get("after").map_or(Some(0), Value::as_u64);
@@ -527,15 +639,29 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
         "SELECT seq,event_id,group_id,subtype,detail,created_at,acked_at FROM personal WHERE recipient=? AND seq>? ORDER BY seq LIMIT 51",
         &[actor, &after.to_string()],
     )?;
-    let mut batch = Vec::with_capacity(3);
+    // Outstanding prompts may already be queued locally at seq <= after.
+    // Use the full set for this recipient, not just the current event page.
+    let decisions = stmt(
+        db,
+        &format!(
+            "SELECT item_id FROM ({}) UNION ALL {}",
+            admission::PENDING_ACTIONS,
+            bridge::PENDING_DECISIONS
+        ),
+        &[actor],
+    )?;
+    let mut batch = Vec::with_capacity(4);
     if let Some(notice) = crate::updates::notice(tx)? {
         batch.push(notice);
     }
     let start = batch.len();
-    batch.extend([groups, events]);
+    batch.extend([groups, events, decisions]);
     let result = db.batch(batch).await?;
-    let groups = result[start].results::<Value>()?;
+    let groups = crate::small_groups::annotate(result[start].results::<Value>()?);
     let records = result[start + 1].results::<Value>()?;
+    let decisions = result[start + 2].results::<Value>()?;
+    let pending_action_ids: BTreeSet<_> =
+        decisions.iter().map(|row| field(row, "item_id")).collect();
     let mut events = vec![];
     for row in records.iter().take(50) {
         if !row["acked_at"].is_null() {
@@ -543,7 +669,7 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
             continue;
         }
         let mut event: Value = serde_json::from_str(field(row, "detail"))?;
-        if retired_broadcast(actor, &groups, row, &event)
+        if retired_event(actor, &groups, &pending_action_ids, row, &event)
             || (row["subtype"] == "client_update" && !crate::updates::render(tx, &mut event))
         {
             // The legacy acked bit lets 0.2.0 skip the sequence number.
@@ -562,13 +688,52 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
         events.push(event);
     }
     Ok(
-        json!({"op":op,"muse_id":actor,"groups":groups,"events":events,"more":records.len()>50,"server_version":env!("CARGO_PKG_VERSION")}),
+        json!({"op":op,"muse_id":actor,"groups":groups,"events":events,
+            "pending_action_ids":pending_action_ids,"more":records.len()>50,
+            "server_version":env!("CARGO_PKG_VERSION")}),
     )
 }
 
 #[cfg(test)]
 mod number_tests {
     use super::*;
+
+    #[test]
+    fn previous_ownership_term_cannot_revive_an_old_review() {
+        let ids = BTreeSet::from(["application_1:3", "invite_1:3", "invite_2", "transfer_1"]);
+        for (kind, key, id) in [
+            ("join_request", "application_id", "application_1"),
+            ("invite_review", "invite_id", "invite_1"),
+            ("group_invite", "invite_id", "invite_2"),
+            ("transfer_request", "transfer_id", "transfer_1"),
+        ] {
+            let row = json!({"subtype":kind});
+            let mut event = json!({key:id,"version":3});
+            assert!(!retired_event("m", &[], &ids, &row, &event));
+            assert!(retired_event("m", &[], &BTreeSet::new(), &row, &event));
+            event["version"] = json!(1);
+            assert_eq!(
+                retired_event("m", &[], &ids, &row, &event),
+                matches!(kind, "join_request" | "invite_review")
+            );
+        }
+    }
+
+    #[test]
+    fn old_private_prompts_need_an_active_request_and_a_current_recipient() {
+        let groups = [json!({"group_id":"g","epoch":"new"})];
+        let ids = BTreeSet::from(["connect_1"]);
+        let mut item = json!({"group_id":"g","subtype":"connect_request"});
+        let mut event = json!({"request_id":"connect_1"});
+        // An older event with no epoch is recoverable while still pending.
+        assert!(!retired_event("c", &groups, &ids, &item, &event));
+        assert!(retired_event("c", &[], &ids, &item, &event));
+        assert!(retired_event("c", &groups, &BTreeSet::new(), &item, &event));
+        event["recipient_epoch"] = json!("old");
+        assert!(retired_event("c", &groups, &ids, &item, &event));
+        item["subtype"] = json!("connect_result");
+        assert!(!retired_event("c", &[], &BTreeSet::new(), &item, &event));
+    }
 
     #[test]
     fn number_lookup_accepts_decimal_numbers_and_canonical_text_only() {

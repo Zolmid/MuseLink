@@ -423,6 +423,43 @@ mod governance {
 
     #[tokio::test]
     #[ignore = "local Wrangler only"]
+    async fn revoked_invite_retires_inflight_receipt_before_next_invitation() -> Result<()> {
+        let port = local_port()?;
+        let a = register(port, "", "Owner").await?;
+        let b = register(port, "", "Recipient").await?;
+        let who = identity(port, &b).await?;
+        let created = run(port, &a, json!({"op":"create","group_name":"Weekend"})).await?;
+        let group = &created["group_id"];
+        let create_invite = || json!({"op":"invite_create","group_id":group,"target_muse_id":who});
+        let invite = run(port, &a, create_invite()).await?;
+        let recipient = Daemon::start(b.path())?;
+        recipient.request(json!({"op":"sync"})).await?;
+        let initial = recipient.hook_pull().await?;
+        let prompt = &initial["messages"][0];
+        assert_eq!(prompt["invite_id"], invite["invite_id"]);
+        run(port, &a, json!({"op":"invite_revoke","group_id":group,
+            "invite_id":invite["invite_id"],"version":invite["version"]})).await?;
+        let fresh = run(port, &a, create_invite()).await?;
+        let snapshot = command(port, &b, json!({"op":"sync","after":0})).await?;
+        assert_eq!(snapshot["events"][0]["retired"], true);
+        assert!(snapshot["events"][0].get("invite_id").is_none());
+        recipient.cli_request(json!({"op":"groups"})).await?;
+        let late = recipient.request(json!({"op":"ack","msg_ids":[prompt["msg_id"]],
+            "receipt":initial["receipt"]})).await?;
+        assert_eq!(late["count"], 0);
+        drop(recipient);
+        let restarted = Daemon::start(b.path())?;
+        restarted.request(json!({"op":"sync"})).await?;
+        let queued = restarted.cli_request(json!({"op":"pull","personal_only":true})).await?;
+        let actionable: Vec<_> = queued["messages"].as_array().context("personal batch")?.iter()
+            .filter(|e| e["subtype"]=="group_invite").collect();
+        assert_eq!(actionable.len(), 1);
+        assert_eq!(actionable[0]["invite_id"], fresh["invite_id"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "local Wrangler only"]
     async fn v2_governance_handoff_refreshes_reviews_and_closes_invalid_requests() -> Result<()> {
         let port = local_port()?;
         let a = register(port, "", "A").await?;
@@ -446,6 +483,8 @@ mod governance {
         forbidden(port, &b, accept(&cancelled)).await?;
         for side in [&a, &b] {
             let inbox = command(port, side, json!({"op":"sync"})).await?;
+            assert!(inbox["events"].as_array().unwrap().iter().all(|e|
+                e["subtype"] != "transfer_request" || e["transfer_id"] != cancelled["transfer_id"]));
             assert_eq!(
                 inbox["events"]
                     .as_array()
@@ -473,8 +512,20 @@ mod governance {
         )
         .await?;
         let public = run(port, &c, apply()).await?;
+        let reviews = |snapshot: &Value| {
+            snapshot["events"].as_array().unwrap().iter().filter(|e|
+                (e["subtype"] == "join_request" && e["application_id"] == public["application_id"])
+                || (e["subtype"] == "invite_review" && e["invite_id"] == proposal["invite_id"]))
+                .map(|e| e["version"].as_u64().unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(reviews(&command(port, &a, json!({"op":"sync"})).await?), [1,1]);
         let first = run(port, &a, transfer(4, &bid)).await?;
         run(port, &b, accept(&first)).await?;
+        assert!(reviews(&command(port, &a, json!({"op":"sync"})).await?).is_empty());
+        let successor = command(port, &b, json!({"op":"sync"})).await?;
+        assert_eq!(reviews(&successor), [2,2]);
+        assert!(successor["events"].as_array().unwrap().iter().all(|e|
+            e["subtype"] != "join_request" || e["application_id"] != via_code["application_id"]));
         forbidden(port, &a, decide(&public, 1)).await?;
         forbidden(port, &b, decide(&via_code, 1)).await?;
         let inbox = command(port, &d, json!({"op":"sync"})).await?;
@@ -489,6 +540,8 @@ mod governance {
         );
         let second = run(port, &b, transfer(5, &aid)).await?;
         run(port, &a, accept(&second)).await?;
+        assert_eq!(reviews(&command(port, &a, json!({"op":"sync"})).await?), [3,3]);
+        assert!(reviews(&command(port, &b, json!({"op":"sync"})).await?).is_empty());
         forbidden(port, &a, decide(&public, 1)).await?;
         forbidden(port, &a, review(1)).await?;
         let pending = command(port, &a, json!({"op":"pending"})).await?;
@@ -504,6 +557,7 @@ mod governance {
         assert_eq!(run(port, &a, review(3)).await?["status"], "active");
         let result = run(port, &a, decide(&public, 3)).await?;
         assert_eq!(result["version"], 4);
+        assert!(reviews(&command(port, &a, json!({"op":"sync"})).await?).is_empty());
         let inbox = command(port, &c, json!({"op":"sync"})).await?;
         assert!(
             inbox["events"]

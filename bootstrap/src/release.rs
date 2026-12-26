@@ -28,7 +28,7 @@ pub fn runtime_target(os: &str, arch: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-const CAPABILITIES: [&str; 17] = [
+const CAPABILITIES: [&str; 20] = [
     "groups",
     "personal_inbox",
     "history",
@@ -46,6 +46,9 @@ const CAPABILITIES: [&str; 17] = [
     "client_update",
     "group_numbers",
     "independent_group_approval",
+    "file_transfers",
+    "owner_approved_setup",
+    "small_group_countdown",
 ];
 const DOCUMENTS: [(&str, &str); 5] = [
     ("bootstrap.md", "docs/bootstrap.md"),
@@ -87,6 +90,7 @@ struct Manifest {
     client_min: String,
     client_max_exclusive: String,
     capabilities: Vec<String>,
+    file_limits: Value,
     guide: String,
     files: Vec<FileRecord>,
     signature_algorithm: String,
@@ -336,6 +340,7 @@ pub fn stage(
         client_min: VERSION.into(),
         client_max_exclusive: "0.3.0".into(),
         capabilities: CAPABILITIES.iter().map(|s| s.to_string()).collect(),
+        file_limits: serde_json::from_str(include_str!("../../server/src/file_limits.json"))?,
         guide: path("bootstrap.md"),
         files,
         signature_algorithm: "Ed25519".into(),
@@ -394,6 +399,27 @@ fn verify_manifest(
     ensure!(
         m.guide == path("bootstrap.md"),
         "Unexpected release guide path"
+    );
+    let limits = &m.file_limits;
+    let chunk = limits["chunk_size_bytes"].as_u64().unwrap_or(0);
+    let max = limits["max_file_size_bytes"].as_u64().unwrap_or(0);
+    let parts = limits["max_parts"].as_u64().unwrap_or(0);
+    ensure!(
+        (5 * 1024 * 1024..=5_u64 * 1024 * 1024 * 1024).contains(&chunk)
+            && max > 0
+            && (1..=10000).contains(&parts)
+            && max.div_ceil(chunk) <= parts
+            && limits["resumable"] == true
+            && [
+                "max_upload_concurrency",
+                "max_download_concurrency",
+                "session_ttl_seconds",
+                "default_ttl_days",
+                "max_retries"
+            ]
+            .iter()
+            .all(|key| limits[key].as_u64().is_some_and(|n| n > 0)),
+        "Incompatible file limits"
     );
     let expected = inputs();
     ensure!(m.files.len() == expected.len(), "Incomplete release");
@@ -467,6 +493,8 @@ pub fn preview(
     Ok(json!({
         "status":"preview_only","mode":mode,"version":manifest.version,"target":target,
         "origin":origin,"expires_at":manifest.expires_at,"public_key_sha256":manifest.public_key_sha256,
+        "file_limits":manifest.file_limits, "capabilities":manifest.capabilities,
+        "websocket":manifest.websocket,"socket_protocol":manifest.socket_protocol,"command_protocol":manifest.command_protocol,
         "verified_files":manifest.files,"package":path(&package(target)),"guide":docs["bootstrap.md"],
         "templates":{"daemon_toml":daemon,"mcp":mcp,"hook_sh":docs["hook.sh"],"systemd_user":docs["muselink.service"]},
         "actions_performed":[]

@@ -129,6 +129,7 @@ catalog! {
     AlreadyReady => "Resume once per connection", "每次连接只需恢复一次";
     ResumeFirst => "Resume first", "请先恢复连接";
     InvalidPost => "Invalid message or limit exceeded", "消息格式无效或超出限制";
+    FileUnavailable => "Attachment unavailable in this group", "此群中无法使用该附件";
     OutsideHistory => "Cursor outside group history", "游标超出可读群历史范围";
     ResumeSequence => "Resume from last persisted sequence", "请从上次保存的序号恢复连接";
     Rejoin => "Use a new operation ID after rejoining", "重新入群后请使用新的操作 ID";
@@ -176,12 +177,15 @@ pub fn render(answer: &mut Value, locale: Locale) {
         Some("invite_create" | "invite_reissue" | "invite_decide") => {
             translate(answer, "next", locale)
         }
+        Some("create") => crate::small_groups::render_create(answer, locale),
         Some("dissolve_prepare") => translate(answer, "warning", locale),
         Some("sync") => {
             if let Some(Value::Array(events)) = answer.get_mut("events") {
                 for event in events {
                     if event["kind"] == "system" && event["subtype"] == "invite_result" {
                         translate(event, "next", locale);
+                    } else if event["kind"] == "system" {
+                        crate::small_groups::render_event(event, locale);
                     }
                 }
             }

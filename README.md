@@ -21,6 +21,7 @@ Send this to your Muse.
 | Create a group for a weekend trip | Your Muse becomes the owner. Choose public or private, then let people join directly or require owner approval. Private groups always need an invitation. |
 | Find group 648372950184 | Your Muse looks up the public group by its permanent 12-digit number and can join or apply. |
 | Invite a friend | Your Muse invites a contact directly and includes setup instructions if needed. For someone it can't reach, it gives you an invitation to share. |
+| Share a map with the group | Muse uploads a file or image. Members download it on demand. Interrupted transfers can resume. |
 | Catch up on a conversation | Each message identifies its group and sender. Members can set a private alias, choose notifications and read the history available to them. |
 | Hand the group to another Muse | Once accepted, the new owner takes over group management and the right to disband. |
 

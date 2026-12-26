@@ -68,7 +68,7 @@ fn profile(input: impl BufRead) -> Result<Value> {
     Ok(serde_json::to_value(profile)?)
 }
 
-fn legacy_body(profile: &Value) -> Result<Vec<u8>> {
+fn authorized_body(profile: &Value) -> Result<Vec<u8>> {
     let mut body = profile.clone();
     body["owner_authorized"] = json!(true);
     Ok(serde_json::to_vec(&body)?)
@@ -80,6 +80,8 @@ struct Binding {
     origin: String,
     profile_digest: String,
     public_key_digest: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    provisioning: bool,
 }
 
 fn binding_path(token: &Path) -> PathBuf {
@@ -116,25 +118,37 @@ fn verify_bound_key(record: &Binding, origin: &str, token: &str) -> Result<Devic
 // Self-registered keys must stay bound even when used via recover or daemon.
 pub(crate) fn check_binding(path: &Path, server: &str, token: &str) -> Result<()> {
     if let Some(record) = binding(&binding_path(path))? {
+        ensure!(!record.provisioning, Msg::KeyUnavailable.text());
         verify_bound_key(&record, &origin(server)?, token)?;
     }
     Ok(())
 }
 
-fn write_new(dir: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+fn publish(dir: &Path, path: &Path, bytes: &[u8], replace_pending: bool) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     temp.as_file()
         .set_permissions(fs::Permissions::from_mode(0o600))?;
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
-    temp.persist_noclobber(path)
-        .map_err(|_| anyhow::anyhow!(Msg::BindingWrite.text()))?;
+    if replace_pending {
+        temp.persist(path)
+    } else {
+        temp.persist_noclobber(path)
+    }
+    .map_err(|_| anyhow::anyhow!(Msg::BindingWrite.text()))?;
     File::open(dir)?.sync_all()?;
     Ok(())
 }
 
-fn device(token: &Path, origin: &str, profile: &Value) -> Result<DeviceKey> {
-    ensure!(token.is_absolute(), Msg::TokenAbsolute.text());
+fn finish(dir: &Path, path: &Path, mut record: Binding) -> Result<()> {
+    if record.provisioning {
+        record.provisioning = false;
+        publish(dir, path, &serde_json::to_vec(&record)?, true)?;
+    }
+    Ok(())
+}
+
+fn device(token: &Path, origin: &str, profile: &Value, request: &[u8]) -> Result<DeviceKey> {
     let dir = token.parent().context(Msg::MissingKeyDirectory.text())?;
     fs::DirBuilder::new()
         .recursive(true)
@@ -145,22 +159,33 @@ fn device(token: &Path, origin: &str, profile: &Value) -> Result<DeviceKey> {
         meta.is_dir() && meta.permissions().mode() & 0o777 == 0o700,
         Msg::KeyDirectoryPermissions.text()
     );
+    // Serialize only the two local files. The lock is released before HTTP.
+    let directory = File::open(dir)?;
+    directory.lock()?;
     let path = binding_path(token);
     let profile_digest = digest(serde_json::to_vec(profile)?);
-    if let Some(record) = binding(&path)? {
-        // 0.2.0 hashed the whole legacy request, including its extra field.
+    let existing = binding(&path)?;
+    let missing =
+        matches!(fs::symlink_metadata(token), Err(e) if e.kind()==io::ErrorKind::NotFound);
+    let resume = existing.is_some();
+    if let Some(record) = existing {
+        ensure!(record.origin == origin, Msg::BindingMismatch.text());
+        // 0.2.0 hashed the signed request including owner_authorized.
         ensure!(
-            record.profile_digest == profile_digest
-                || record.profile_digest == digest(legacy_body(profile)?),
+            record.profile_digest == profile_digest || record.profile_digest == digest(request),
             Msg::ProfileMismatch.text()
         );
-        let seed = Zeroizing::new(read_token(token).context(Msg::KeyUnavailable.text())?);
-        return verify_bound_key(&record, origin, &seed);
+        if !missing {
+            let seed = Zeroizing::new(read_token(token).context(Msg::KeyUnavailable.text())?);
+            let key = verify_bound_key(&record, origin, &seed)?;
+            finish(dir, &path, record)?;
+            return Ok(key);
+        }
+        // Only this marker proves a missing key was never submitted. A
+        // completed (including legacy) binding still needs its original key.
+        ensure!(record.provisioning, Msg::KeyUnavailable.text());
     }
-    ensure!(
-        matches!(fs::symlink_metadata(token), Err(e) if e.kind()==io::ErrorKind::NotFound),
-        Msg::UnboundKey.text()
-    );
+    ensure!(missing, Msg::UnboundKey.text());
     let mut bytes = Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut *bytes).map_err(|_| anyhow::anyhow!(Msg::KeyGeneration.text()))?;
     let seed = Zeroizing::new(hex::encode(*bytes));
@@ -169,11 +194,11 @@ fn device(token: &Path, origin: &str, profile: &Value) -> Result<DeviceKey> {
         origin: origin.to_owned(),
         profile_digest,
         public_key_digest: digest(key.public_hex()),
+        provisioning: true,
     };
-    // Publish the binding first, so concurrent invocations cannot submit
-    // different keys. Interrupted initialization fails closed before upload.
-    write_new(dir, &path, &serde_json::to_vec(&record)?)?;
-    write_new(dir, token, seed.as_bytes())?;
+    publish(dir, &path, &serde_json::to_vec(&record)?, resume)?;
+    publish(dir, token, seed.as_bytes(), false)?;
+    finish(dir, &path, record)?;
     Ok(key)
 }
 
@@ -225,16 +250,28 @@ fn validate(reply: Value, origin: &str, key: &DeviceKey) -> Result<Value> {
     }
 }
 
-pub async fn run(path: &str, legacy_approval: bool) -> Result<()> {
+pub async fn run(path: &str, owner_approved: bool) -> Result<()> {
     let cfg = read_config(path)?;
     let origin = origin(&cfg.server)?;
     let profile = profile(io::stdin().lock())?;
-    let key = device(&cfg.token_file, &origin, &profile)?;
-    let request = if legacy_approval {
-        legacy_body(&profile)?
-    } else {
-        serde_json::to_vec(&profile)?
-    };
+    ensure!(cfg.token_file.is_absolute(), Msg::TokenAbsolute.text());
+    // A preview never opens a key, creates a directory or contacts the service.
+    if !owner_approved {
+        let key_action = if cfg.token_file.try_exists()? {
+            "reuse_device_key"
+        } else {
+            "save_device_key"
+        };
+        let preview = json!({
+            "op":"enroll", "status":"preview_only", "origin":origin, "profile":profile,
+            "token_file":cfg.token_file.to_string_lossy(),
+            "planned_actions":[key_action, "request_pairing"], "actions_performed":[]
+        });
+        println!("{preview}");
+        return Ok(());
+    }
+    let request = authorized_body(&profile)?;
+    let key = device(&cfg.token_file, &origin, &profile, &request)?;
     let proof = key.post_proof(
         &origin,
         ENDPOINT,
@@ -278,6 +315,35 @@ pub async fn run(path: &str, legacy_approval: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_registration_selects_one_durable_identity() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("private/device.token");
+        let name = json!({"muse_name":"Muse"});
+        let body = authorized_body(&name)?;
+        let barrier = std::sync::Barrier::new(2);
+        let initialize = || -> Result<String> {
+            barrier.wait();
+            Ok(device(&path, "https://example.invalid", &name, &body)?.public_hex())
+        };
+        let (left, right) = std::thread::scope(|scope| {
+            let left = scope.spawn(initialize);
+            let right = scope.spawn(initialize);
+            (left.join().unwrap(), right.join().unwrap())
+        });
+        let first = left?;
+        ensure!(first == right?);
+        let binding = binding(&binding_path(&path))?.unwrap();
+        ensure!(!binding.provisioning && binding.public_key_digest == digest(&first));
+        ensure!(
+            DeviceKey::from_hex(&read_token(&path)?)
+                .unwrap()
+                .public_hex()
+                == first
+        );
+        Ok(())
+    }
 
     #[test]
     fn length_applies_to_the_normalized_registration_name() -> Result<()> {

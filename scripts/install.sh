@@ -18,8 +18,12 @@ fail() {
     printf 'MuseLink: %s\n' "$message" >&2
     exit 1
 }
-action=${1:-install}
-[[ $# -le 1 && ( "$action" == install || "$action" == --check ) ]] || fail "Usage: install.sh [--check]" "用法 install.sh [--check]"
+action=${1---preview}
+case "$action:$#" in
+    --preview:0|--preview:1|--check:1) ;;
+    --owner-approved:2) [[ "$2" =~ ^[0-9a-f]{64}$ ]] || fail "Invalid manifest digest" "清单摘要格式不正确" ;;
+    *) fail "Usage: install.sh [--preview | --check | --owner-approved MANIFEST_SHA256]" "用法 install.sh [--preview | --check | --owner-approved 清单摘要]" ;;
+esac
 [[ "$(uname -s)" == Linux ]] || fail "Linux required" "需要 Linux 环境"
 arch="$(uname -m)"
 case "$arch" in x86_64|aarch64) ;; *) fail "Unsupported architecture $arch" "不支持此架构 $arch" ;; esac
@@ -52,6 +56,10 @@ fetch /.well-known/muselink.json.sig manifest.sig 64
 printf '%s' "302a300506032b6570032100$pub" | xxd -r -p > key.der
 openssl pkeyutl -verify -pubin -keyform DER -inkey key.der -rawin \
     -in manifest.json -sigfile manifest.sig >/dev/null || fail "Invalid release signature" "发行签名无效"
+manifest_sha="$(digest manifest.json)"
+if [[ "$action" == --owner-approved && "$manifest_sha" != "$2" ]]; then
+    fail "Release changed since preview" "预览后发行清单已更新"
+fi
 fp="$(printf '%s' "$pub" | xxd -r -p | openssl dgst -sha256 -r | awk '{print $1}')"
 version="$(jq -er --arg origin "$service" --arg fp "$fp" '
     def semver: select(type=="string" and test("^(0|[1-9][0-9]{0,7})(\\.(0|[1-9][0-9]{0,7})){2}$")) | split(".") | map(tonumber);
@@ -62,8 +70,22 @@ version="$(jq -er --arg origin "$service" --arg fp "$fp" '
         .websocket==($origin|sub("^https:";"wss:")) and .socket_protocol=="0.4" and
         .command_protocol=="/v1/command" and (.client_min|semver)<=$n and $n<(.client_max_exclusive|semver) and
         .issued_at<=now and now<.expires_at and (.expires_at-.issued_at)<=2592000 and
-        (.capabilities | contains(["groups","personal_inbox","receipt_ack","owner_approved_enrollment"])) and
-        .guide==("/releases/"+$v+"/bootstrap.md") and (.files|length)==7) | $v
+        (.capabilities | type == "array" and
+          (["groups","personal_inbox","receipt_ack","owner_approved_enrollment"] - . | length == 0)) and
+        (if (.capabilities | index("file_transfers")) then
+            .file_limits | .resumable == true and
+            all(.max_upload_concurrency, .max_download_concurrency, .max_parts,
+                .chunk_size_bytes, .max_file_size_bytes, .default_ttl_days,
+                .session_ttl_seconds, .max_retries; type=="number" and .>0 and .==floor) and
+            .max_parts<=10000 and .chunk_size_bytes>=5242880 and .chunk_size_bytes<=5368709120 and
+            .max_file_size_bytes <= (.chunk_size_bytes * .max_parts)
+         else true end) and
+        .guide==("/releases/"+$v+"/bootstrap.md") and
+        [.files[].target]==[null,null,null,null,null,"linux-x86_64","linux-aarch64"] and
+        [.files[].name]==["bootstrap.md","daemon.toml","mcp.json","hook.sh","muselink.service",
+                         ("MuseLink-"+$v+"-linux-x86_64.tar.gz"),("MuseLink-"+$v+"-linux-aarch64.tar.gz")] and
+        all(.files[]; .path==("/releases/"+$v+"/"+.name) and (.sha256|test("^[a-f0-9]{64}$")) and
+          (.bytes|type)=="number" and .bytes>0 and .bytes<=25165824)) | $v
 ' manifest.json)" || fail "Expired or incompatible release" "发行版本已过期或不兼容"
 root="$HOME/.local/lib/muselink"
 bin="$HOME/.local/bin"
@@ -105,33 +127,56 @@ tar -xzf "$archive" --no-same-owner
 (
     cd "$bundle"
     awk 'NF!=2 || $2!~/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/ {exit 1}' SHA256SUMS
-    # The archive already contains the guide and templates covered by its digest.
+    if command -v sha256sum >/dev/null; then sha256sum -c SHA256SUMS >/dev/null
+    else shasum -a 256 -c SHA256SUMS >/dev/null; fi
+    # Match the individual guide and template digests before reading their content.
     for f in bootstrap.md daemon.toml mcp.json hook.sh muselink.service; do
-        [[ -f "$f" ]] || fail "Missing $f" "缺少 $f"
+        [[ -f "$f" && "$(digest "$f")" == "$(jq -er --arg n "$f" '.files[]|select(.name==$n)|.sha256' ../manifest.json)" ]] ||
+            fail "Digest mismatch for $f" "文件 $f 摘要不匹配"
     done
     [[ -x muselink ]] || fail "Missing executable" "未找到可执行文件"
     header="$(xxd -p -l 20 muselink)"
     case "$arch:$header" in x86_64:7f454c460201*3e00|aarch64:7f454c460201*b700) ;; *) fail "Wrong client architecture" "客户端架构不匹配" ;; esac
 )
 jq -e 'now < .expires_at' manifest.json >/dev/null || fail "Expired release" "发行版本已过期"
+sed "s|{{websocket}}|$(jq -er .websocket manifest.json)|g" "$bundle/daemon.toml" > config.toml
+jq --arg home "$HOME" '.mcpServers.muselink |=
+    (.command=($home+"/.local/bin/muselink") | .env.MUSELINK_SOCKET=($home+"/.local/share/muselink/bridge.sock"))' "$bundle/mcp.json" > mcp.local.json
+if [[ "$action" == --preview ]]; then
+    jq -c --arg sha "$manifest_sha" --arg target "linux-$arch" \
+        --rawfile guide "$bundle/bootstrap.md" --rawfile daemon config.toml --slurpfile mcp mcp.local.json \
+        --rawfile hook "$bundle/hook.sh" --rawfile unit "$bundle/muselink.service" \
+        '{status:"preview_only", manifest_sha256:$sha, target:$target, version, service_origin,
+          websocket, socket_protocol, command_protocol, capabilities, file_limits, guide:$guide,
+          templates:{daemon_toml:$daemon, mcp:$mcp[0], hook_sh:$hook, systemd_user:$unit},
+          planned_actions:["install_client","configure_daemon","prepare_mcp"],
+          optional_actions:["pair_device","save_device_key","enable_service","register_hook","connect_mcp"],
+          actions_performed:[]}' manifest.json
+    exit 0
+fi
 mkdir -p "$root" "$bin" "$conf" "$HOME/.local/share/muselink"
 chmod 700 "$conf" "$HOME/.local/share/muselink"
 stage="$(mktemp -d "$root/.install.XXXXXXXX")"
+replace() {
+    if [[ "$(uname -s)" == Darwin ]]; then mv -fh "$1" "$2"
+    else mv -Tf "$1" "$2"; fi
+}
 mv "$bundle" "$stage/release"
-jq --arg home "$HOME" '.mcpServers.muselink |=
-    (.command=($home+"/.local/bin/muselink") | .env.MUSELINK_SOCKET=($home+"/.local/share/muselink/bridge.sock"))' "$stage/release/mcp.json" > "$stage/release/mcp.local.json"
+mv mcp.local.json "$stage/release/mcp.local.json"
 chmod 755 "$stage/release/hook.sh"
 if [[ -e "$root/$version" || -L "$root/$version" ]]; then
     [[ ! -L "$root/$version" ]] && cmp "$root/$version/SHA256SUMS" "$stage/release/SHA256SUMS" >/dev/null ||
         fail "Conflicting local release $version" "本机同版本文件冲突 $version"
     (cd "$root/$version"; if command -v sha256sum >/dev/null; then sha256sum -c SHA256SUMS >/dev/null
      else shasum -a 256 -c SHA256SUMS >/dev/null; fi)
+    # This generated file is local to the VM, outside the archive checksums.
+    # An approved reinstall restores the paths shown by this preview.
+    replace "$stage/release/mcp.local.json" "$root/$version/mcp.local.json"
 else
     mv "$stage/release" "$root/$version"
 fi
 if [[ ! -e "$conf/config.toml" && ! -L "$conf/config.toml" ]]; then
-    sed "s|{{websocket}}|$(jq -er .websocket manifest.json)|g" "$root/$version/daemon.toml" > "$stage/config.toml"
-    install -m 600 "$stage/config.toml" "$conf/config.toml"
+    install -m 600 config.toml "$conf/config.toml"
 fi
 if [[ -e "$bin/muselink" && ! -L "$bin/muselink" ]]; then
     [[ -f "$bin/muselink" && ! -e "$root/previous-client" ]] || fail "Existing unmanaged client" "已存在手动安装的客户端"
@@ -142,10 +187,6 @@ fi
 ln -s "$version" "$stage/current"
 ln -s "$root/current/muselink" "$stage/muselink"
 install -m 755 "$self" "$stage/muselink-update"
-replace() {
-    if [[ "$(uname -s)" == Darwin ]]; then mv -fh "$1" "$2"
-    else mv -Tf "$1" "$2"; fi
-}
 replace "$stage/current" "$root/current"
 replace "$stage/muselink" "$bin/muselink"
 replace "$stage/muselink-update" "$bin/muselink-update"

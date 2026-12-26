@@ -20,12 +20,22 @@ pub struct Membership {
     pub live_after: i64,
     pub alias: Option<String>,
     pub notify: String,
+    small_group: Option<SmallGroup>,
+}
+
+#[derive(Clone, Deserialize)]
+struct SmallGroup {
+    cycle_id: String,
+    dissolve_at: i64,
 }
 
 #[derive(Deserialize)]
 pub struct Snapshot {
     pub muse_id: String,
     server_version: Option<String>,
+    // A complete set for this recipient, independent of the event page.
+    // Older servers omit it and cannot retire pending actions this way.
+    pending_action_ids: Option<Vec<String>>,
     pub groups: Vec<Membership>,
     pub events: Vec<Value>,
     pub more: bool,
@@ -93,6 +103,10 @@ impl Inbox {
                 group_id TEXT PRIMARY KEY, epoch TEXT NOT NULL,
                 alias TEXT, notify TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS small_group_windows(
+                group_id TEXT PRIMARY KEY, cycle_id TEXT NOT NULL,
+                dissolve_at INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS personal_inbox(
                 seq INTEGER PRIMARY KEY, msg_id TEXT NOT NULL UNIQUE,
                 envelope TEXT NOT NULL, enqueued_at INTEGER NOT NULL DEFAULT (unixepoch()),
@@ -105,28 +119,77 @@ impl Inbox {
              CREATE TABLE IF NOT EXISTS event_ack_outbox(
                 operation_id TEXT PRIMARY KEY, event_ids TEXT NOT NULL
              );
+             -- File completions share the batch lease but have no cloud cursor.
+             CREATE TABLE IF NOT EXISTS file_events(
+                msg_id TEXT PRIMARY KEY, envelope TEXT NOT NULL,
+                enqueued_at INTEGER NOT NULL DEFAULT (unixepoch()),
+                inflight_since INTEGER, receipt TEXT
+             );
              -- Remember claims across a device rotation without retaining
              -- stale personal content. The replay cursor retires these rows.
              CREATE TABLE IF NOT EXISTS recovered_claims(seq INTEGER PRIMARY KEY);
-             -- NULL wake means an ordinary broadcast no longer belongs to
-             -- this membership. A muted, still authorized row has wake=0.
-             CREATE TEMP VIEW personal_delivery AS
+             -- A local deadline can precede a delayed directory refresh.
+             -- Hide affected messages without deleting them until reconciliation.
+             CREATE TEMP VIEW expired_groups AS
+             SELECT group_id FROM small_group_windows WHERE dissolve_at<=unixepoch();
+             CREATE TEMP VIEW group_delivery AS
+             SELECT i.rowid AS position,i.* FROM inbox i
+             WHERE NOT EXISTS (SELECT 1 FROM expired_groups w WHERE w.group_id=i.group_id);
+
+             -- Results also carry business IDs. Only the original decision
+             -- notices should disappear when their action is no longer pending.
+             -- A transfer of ownership reissues reviews at a new version.
+             CREATE TEMP VIEW personal_routes AS
+             SELECT p.*, json_extract(envelope,'$.subtype') AS subtype,
+                 json_extract(envelope,'$.group_id') AS group_id,
+                 json_extract(envelope,'$.recipient_epoch') AS recipient_epoch,
+                 CASE json_extract(envelope,'$.subtype')
+                   WHEN 'group_invite' THEN json_extract(envelope,'$.invite_id')
+                   WHEN 'invite_review' THEN json_extract(envelope,'$.invite_id')||':'||json_extract(envelope,'$.version')
+                   WHEN 'join_request' THEN json_extract(envelope,'$.application_id')||':'||json_extract(envelope,'$.version')
+                   WHEN 'transfer_request' THEN json_extract(envelope,'$.transfer_id')
+                   WHEN 'connect_request' THEN json_extract(envelope,'$.request_id')
+                 END AS action_id
+             FROM personal_inbox p;
+             -- NULL wake retires obsolete events. A muted, still authorized
+             -- broadcast has wake=0. A current dissolution warning is personal.
+             CREATE TEMP VIEW personal_state AS
+             WITH scoped AS (
+               SELECT p.*,
+                 CASE
+                   WHEN p.action_id IS NOT NULL THEN p.subtype!='group_invite'
+                   WHEN p.subtype IN ('member_removed','member_left')
+                     AND json_extract(p.envelope,'$.muse_id')=a.muse_id THEN 0
+                   WHEN p.subtype='owner_changed'
+                     AND a.muse_id IN (json_extract(p.envelope,'$.initiator'),
+                                       json_extract(p.envelope,'$.target_muse_id')) THEN 0
+                   ELSE p.subtype IN (
+                      'member_joined','member_removed','member_left','owner_changed',
+                      'announcement_changed','group_renamed','group_updated','small_group_warning')
+                 END AS member_only
+               FROM personal_routes p JOIN account a ON a.singleton=1)
              SELECT p.*,
                  CASE
-                   WHEN json_extract(p.envelope,'$.subtype') IN ('member_removed','member_left')
-                     AND json_extract(p.envelope,'$.muse_id')=a.muse_id THEN 1
-                   WHEN json_extract(p.envelope,'$.subtype')='owner_changed'
-                     AND a.muse_id IN (json_extract(p.envelope,'$.initiator'),
-                                       json_extract(p.envelope,'$.target_muse_id')) THEN 1
-                   WHEN json_extract(p.envelope,'$.subtype') IN (
-                     'member_joined','member_removed','member_left','owner_changed',
-                     'announcement_changed','group_renamed','group_updated')
-                     THEN s.notify='all'
-                   ELSE 1
+                   WHEN NOT p.member_only THEN 1
+                   WHEN s.group_id IS NULL THEN NULL
+                   WHEN p.action_id IS NOT NULL THEN 1
+                   WHEN p.subtype='small_group_warning' THEN
+                     CASE WHEN EXISTS (
+                       SELECT 1 FROM small_group_windows w WHERE w.group_id=s.group_id
+                         AND w.cycle_id=json_extract(p.envelope,'$.cycle_id')
+                         AND w.dissolve_at=json_extract(p.envelope,'$.dissolve_at')
+                     ) THEN 1 END
+                   ELSE s.notify='all'
                  END AS wake
-             FROM personal_inbox p JOIN account a ON a.singleton=1
-             LEFT JOIN subscriptions s ON s.group_id=json_extract(p.envelope,'$.group_id')
-               AND json_extract(p.envelope,'$.recipient_epoch')=s.epoch;",
+             FROM scoped p
+             LEFT JOIN subscriptions s ON s.group_id=p.group_id
+               AND (p.recipient_epoch=s.epoch OR (p.action_id IS NOT NULL AND p.recipient_epoch IS NULL));
+             CREATE TEMP VIEW personal_delivery AS
+             SELECT p.* FROM personal_state p
+             WHERE p.wake IS NOT NULL
+               AND (p.action_id IS NULL OR json_extract(p.envelope,'$.expires_at')>unixepoch())
+               AND (NOT p.member_only OR NOT EXISTS (
+                    SELECT 1 FROM expired_groups w WHERE w.group_id=p.group_id));",
         )?;
         let has_receipt: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('inbox') WHERE name='receipt')",
@@ -160,6 +223,7 @@ impl Inbox {
                     "SELECT NOT EXISTS(SELECT 1 FROM cursors) AND NOT EXISTS(SELECT 1 FROM inbox)
                         AND NOT EXISTS(SELECT 1 FROM account)
                         AND NOT EXISTS(SELECT 1 FROM personal_inbox)
+                        AND NOT EXISTS(SELECT 1 FROM file_events)
                         AND NOT EXISTS(SELECT 1 FROM recovered_claims)
                         AND NOT EXISTS(SELECT 1 FROM event_ack_outbox)",
                     [],
@@ -219,6 +283,11 @@ impl Inbox {
                 [],
             )?;
             tx.execute("DELETE FROM personal_inbox", [])?;
+            tx.execute(
+                "UPDATE file_events SET inflight_since=0, receipt=NULL
+                WHERE inflight_since IS NOT NULL",
+                [],
+            )?;
             tx.execute("UPDATE account SET seq=0", [])?;
             // Zero denotes an expired claim. Only never-claimed rows may
             // still accept the legacy ID-only ACK on their first delivery.
@@ -233,7 +302,7 @@ impl Inbox {
         .await
     }
 
-    async fn with<T: Send + 'static>(
+    pub(crate) async fn with<T: Send + 'static>(
         &self,
         op: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
@@ -326,9 +395,22 @@ impl Inbox {
                        epoch=excluded.epoch, alias=excluded.alias, notify=excluded.notify
                      WHERE epoch!=excluded.epoch OR alias IS NOT excluded.alias OR notify!=excluded.notify",
                     params![id, group.epoch,group.alias,group.notify])?;
+                // The same membership may span several countdowns. A later
+                // cycle must not revive a queued or in-flight earlier warning.
+                if let Some(window) = group.small_group {
+                    tx.execute(
+                        "INSERT INTO small_group_windows VALUES(?1,?2,?3)
+                         ON CONFLICT(group_id) DO UPDATE SET
+                           cycle_id=excluded.cycle_id, dissolve_at=excluded.dissolve_at
+                         WHERE cycle_id!=excluded.cycle_id OR dissolve_at!=excluded.dissolve_at",
+                        params![id,window.cycle_id,window.dissolve_at])?;
+                } else {
+                    tx.execute("DELETE FROM small_group_windows WHERE group_id=?", [id])?;
+                }
             }
             for id in old.keys() {
                 tx.execute("DELETE FROM subscriptions WHERE group_id=?", [id])?;
+                tx.execute("DELETE FROM small_group_windows WHERE group_id=?", [id])?;
             }
             // This also discards rows from an old installation whose membership
             // was already revoked when v0.2 first contacted the service.
@@ -361,7 +443,13 @@ impl Inbox {
             // Retire both in-flight and newly replayed broadcasts from previous
             // memberships. Never acknowledge them on the worker's behalf.
             tx.execute("DELETE FROM personal_inbox WHERE seq IN
-                (SELECT seq FROM personal_delivery WHERE wake IS NULL)", [])?;
+                (SELECT seq FROM personal_state WHERE wake IS NULL)", [])?;
+            if let Some(ids) = snapshot.pending_action_ids {
+                tx.execute("DELETE FROM personal_inbox WHERE seq IN (
+                    SELECT seq FROM personal_routes WHERE action_id IS NOT NULL
+                    AND action_id NOT IN (SELECT value FROM json_each(?)))",
+                    [serde_json::to_string(&ids)?])?;
+            }
             // The cursor has already advanced past locally queued notices.
             // After an upgrade the service cannot retire them via later pages.
             if let Some(release) = snapshot.server_version.as_deref()
@@ -382,10 +470,9 @@ impl Inbox {
         self.with(move |db| {
             let mut counts = db.prepare(
                 "SELECT count(*), count(*) FILTER(WHERE json_extract(envelope,'$.mentioned')=1),
-                     EXISTS(SELECT 1 FROM personal_inbox WHERE json_extract(envelope,'$.group_id')=?1
-                           AND json_extract(envelope,'$.recipient_epoch')=?2
-                           AND json_extract(envelope,'$.subtype')='announcement_changed')
-                 FROM inbox WHERE group_id=?1 AND
+                     EXISTS(SELECT 1 FROM personal_delivery WHERE group_id=?1
+                           AND recipient_epoch=?2 AND subtype='announcement_changed')
+                 FROM group_delivery WHERE group_id=?1 AND
                      EXISTS(SELECT 1 FROM subscriptions WHERE group_id=?1 AND epoch=?2)",
             )?;
             for group in response["groups"]
@@ -477,19 +564,23 @@ impl Inbox {
             {
                 let mut statement = tx.prepare(
                     "WITH available AS (
-                        SELECT i.envelope, i.enqueued_at, i.rowid AS position,
+                        SELECT i.envelope, i.enqueued_at, i.position,
                                i.inflight_since IS NOT NULL AS retry, s.alias, s.epoch, CASE s.notify
                                  WHEN 'mute' THEN 0
                                  WHEN 'mentions' THEN (coalesce(json_extract(i.envelope,'$.mentioned'),0)
                                              OR coalesce(json_extract(i.envelope,'$.replied_to_me'),0))
                                  ELSE 1 END AS wake
-                        FROM inbox i LEFT JOIN subscriptions s USING(group_id)
+                        FROM group_delivery i LEFT JOIN subscriptions s USING(group_id)
                         WHERE NOT ?3 AND (?1 IS NULL OR i.group_id=?1)
                         AND (i.inflight_since IS NULL OR i.inflight_since <= unixepoch()-120)
                         UNION ALL
                         SELECT p.envelope,p.enqueued_at,p.seq,p.inflight_since IS NOT NULL,NULL,NULL,p.wake
-                        FROM personal_delivery p WHERE p.wake IS NOT NULL AND ?1 IS NULL
+                        FROM personal_delivery p WHERE ?1 IS NULL
                         AND (p.inflight_since IS NULL OR p.inflight_since<=unixepoch()-120)
+                        UNION ALL
+                        SELECT envelope,enqueued_at,rowid,inflight_since IS NOT NULL,NULL,NULL,1
+                        FROM file_events WHERE ?1 IS NULL AND NOT ?3
+                        AND (inflight_since IS NULL OR inflight_since<=unixepoch()-120)
                     ) SELECT envelope,alias,epoch,wake,retry FROM available WHERE NOT ?4 OR wake
                       ORDER BY CASE WHEN ?5 THEN retry ELSE 0 END, enqueued_at,position LIMIT ?2",
                 )?;
@@ -533,6 +624,8 @@ impl Inbox {
             for msg in &messages {
                 let sql = if msg["scope"] == "personal" {
                     "UPDATE personal_inbox SET inflight_since=unixepoch(), receipt=?2 WHERE msg_id=?1"
+                } else if msg["scope"] == "local" {
+                    "UPDATE file_events SET inflight_since=unixepoch(), receipt=?2 WHERE msg_id=?1"
                 } else {
                     "UPDATE inbox SET inflight_since=unixepoch(), receipt=?2 WHERE msg_id=?1"
                 };
@@ -560,11 +653,18 @@ impl Inbox {
             let mut event_ids = Vec::new();
             for id in ids {
                 count += tx.execute(
-                    "DELETE FROM inbox WHERE msg_id=?1 AND inflight_since > unixepoch()-120 AND receipt IS ?2",
+                    "DELETE FROM inbox WHERE rowid=(SELECT position FROM group_delivery
+                       WHERE msg_id=?1 AND inflight_since > unixepoch()-120 AND receipt IS ?2)",
+                    params![id,receipt],
+                )?;
+                count += tx.execute(
+                    "DELETE FROM file_events WHERE msg_id=?1 AND inflight_since > unixepoch()-120 AND receipt IS ?2",
                     params![id,receipt],
                 )?;
                 if tx.execute(
-                    "DELETE FROM personal_inbox WHERE msg_id=?1 AND inflight_since > unixepoch()-120 AND receipt IS ?2",
+                    "DELETE FROM personal_inbox WHERE seq=(
+                       SELECT seq FROM personal_delivery WHERE msg_id=?1
+                         AND inflight_since > unixepoch()-120 AND receipt IS ?2)",
                     params![id,receipt],
                 )? == 1 {
                     event_ids.push(id);
@@ -612,8 +712,9 @@ impl Inbox {
     pub async fn count(&self, group: Option<String>) -> Result<usize> {
         self.with(move |db| {
             Ok(db.query_row(
-                "SELECT (SELECT count(*) FROM inbox WHERE ?1 IS NULL OR group_id=?1)
-                        + (SELECT count(*) FROM personal_inbox WHERE ?1 IS NULL)",
+                "SELECT (SELECT count(*) FROM group_delivery WHERE ?1 IS NULL OR group_id=?1)
+                        + (SELECT count(*) FROM personal_delivery WHERE ?1 IS NULL)
+                        + (SELECT count(*) FROM file_events WHERE ?1 IS NULL)",
                 [group],
                 |row| row.get(0),
             )?)
@@ -647,6 +748,426 @@ mod tests {
     fn live(epoch: &str, n: u64) -> Value {
         json!({"group_id":"a","msg_id":format!("msg-{n}"),"seq":n,"delivery":"realtime",
             "epoch":epoch,"mentioned":n == 3,"replied_to_me":n == 4})
+    }
+
+    fn small_group(epoch: &str, cycle: &str, end: i64) -> Value {
+        let mut groups = member(epoch, 0, "mute");
+        groups[0]["member_count"] = json!(2);
+        groups[0]["small_group"] = json!({
+            "cycle_id":cycle, "started_at":end-432000, "warn_at":end-259200, "dissolve_at":end
+        });
+        groups
+    }
+
+    fn warning(seq: u64, epoch: &str, cycle: &str, end: i64) -> Value {
+        let mut ev = event(seq);
+        ev["subtype"] = json!("small_group_warning");
+        ev["recipient_epoch"] = json!(epoch);
+        ev["cycle_id"] = json!(cycle);
+        ev["dissolve_at"] = json!(end);
+        ev["min_members"] = json!(3);
+        ev["text"] = json!("Reach 3 members before the deadline.");
+        ev
+    }
+
+    #[tokio::test]
+    async fn small_group_warning_wakes_muted_members_and_retires_on_recovery() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("inbox");
+        let db = Inbox::open(&path)?;
+        let end = 4_000_000_000;
+        let group = small_group("e", "first", end);
+        let notice = warning(1, "e", "first", end);
+        db.reconcile(snapshot(group.clone(), json!([notice])), HashMap::new())
+            .await?;
+        let info = db.group_counts(json!({"groups":group})).await?;
+        assert_eq!(info["groups"][0]["small_group"], group[0]["small_group"]);
+        assert_eq!(info["groups"][0]["member_count"], 2);
+        drop(db);
+        let db = Inbox::open(&path)?;
+        let wake = Filter {
+            personal_only: true,
+            wake_only: true,
+        };
+        let batch = db.claim(None, 1, Some("old".into()), wake).await?;
+        assert_eq!(batch.messages.len(), 1);
+        let message = &batch.messages[0];
+        assert_eq!(message["notify"], true);
+        assert_eq!(message["scope"], "personal");
+        assert_eq!(message["text"], notice["text"]);
+        assert_eq!(message["dissolve_at"], end);
+        assert_eq!(message["min_members"], 3);
+        let mut restored = member("e", 0, "mute");
+        restored[0]["member_count"] = json!(3);
+        restored[0]["small_group"] = Value::Null;
+        db.reconcile(snapshot(restored, json!([])), HashMap::new())
+            .await?;
+        assert_eq!(db.count(None).await?, 0);
+        assert_eq!(db.ack(vec!["event-1".into()], batch.receipt).await?, 0);
+        assert!(db.next_ack().await?.is_none());
+        assert_eq!(db.personal_cursor().await?, Some(1));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn small_group_cycles_are_independent_of_membership_and_deadline() -> Result<()> {
+        let db = Inbox::open(Path::new(":memory:"))?;
+        let end = 4_000_000_000;
+        db.reconcile(
+            snapshot(
+                small_group("e", "first", end),
+                json!([warning(1, "e", "first", end)]),
+            ),
+            HashMap::new(),
+        )
+        .await?;
+        // Offline during a recovery and another drop, even within one second.
+        db.reconcile(
+            snapshot(
+                small_group("e", "second", end),
+                json!([
+                    warning(2, "e", "second", end),
+                    warning(3, "old-membership", "second", end),
+                    warning(4, "e", "second", end + 1)
+                ]),
+            ),
+            HashMap::new(),
+        )
+        .await?;
+        let claimed = db.pull(None, 50, Some("batch".into())).await?;
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0]["msg_id"], "event-2");
+        db.reconcile(
+            snapshot(
+                small_group("new", "second", end),
+                json!([warning(5, "new", "second", end)]),
+            ),
+            HashMap::new(),
+        )
+        .await?;
+        assert_eq!(
+            db.ack(vec!["event-2".into()], Some("batch".into())).await?,
+            0
+        );
+        assert_eq!(db.count(None).await?, 1);
+        let mut dissolved = event(6);
+        dissolved["subtype"] = json!("group_dissolved");
+        dissolved["recipient_epoch"] = json!("new");
+        dissolved["reason"] = json!("low_membership");
+        db.reconcile(snapshot(json!([]), json!([dissolved])), HashMap::new())
+            .await?;
+        assert_eq!(db.personal_cursor().await?, Some(6));
+        let remaining = db.pull(None, 50, Some("notice".into())).await?;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["reason"], "low_membership");
+        assert_eq!(
+            db.ack(
+                vec!["event-5".into(), "event-6".into()],
+                Some("notice".into())
+            )
+            .await?,
+            1
+        );
+        assert_eq!(
+            db.next_ack().await?.unwrap()["event_ids"],
+            json!(["event-6"])
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn small_group_deadline_suppresses_unread_wake_and_late_ack_without_sync() -> Result<()> {
+        let db = Inbox::open(Path::new(":memory:"))?;
+        let end = 4_000_000_000;
+        db.reconcile(
+            snapshot(
+                small_group("e", "cycle", end),
+                json!([warning(1, "e", "cycle", end)]),
+            ),
+            HashMap::new(),
+        )
+        .await?;
+        assert_eq!(db.pull(None, 1, Some("old".into())).await?.len(), 1);
+        db.with(|db| {
+            db.execute_batch(
+                "UPDATE small_group_windows SET dissolve_at=unixepoch();
+                 UPDATE personal_inbox SET envelope=json_set(envelope,'$.dissolve_at',
+                     (SELECT dissolve_at FROM small_group_windows WHERE group_id='a'));",
+            )?;
+            Ok(())
+        })
+        .await?;
+        assert_eq!(db.ack(vec!["event-1".into()], Some("old".into())).await?, 0);
+        assert!(db.next_ack().await?.is_none());
+        assert_eq!(db.count(None).await?, 0);
+        db.with(|db| {
+            db.execute("UPDATE personal_inbox SET inflight_since=0", [])?;
+            Ok(())
+        })
+        .await?;
+        assert!(db.pull(None, 1, None).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn personal_only_leaves_local_file_completions_for_the_hook() -> Result<()> {
+        let db = Inbox::open(Path::new(":memory:"))?;
+        db.reconcile(snapshot(json!([]), json!([event(1)])), HashMap::new())
+            .await?;
+        db.with(|db| {
+            let item = json!({"kind":"system","scope":"local","msg_id":"local_1",
+                "event_id":"local_1","subtype":"download_done","notify":true});
+            db.execute(
+                "INSERT INTO file_events(msg_id,envelope,enqueued_at) VALUES('local_1',?,0)",
+                [item.to_string()],
+            )?;
+            Ok(())
+        })
+        .await?;
+        let personal = db
+            .claim(
+                None,
+                1,
+                Some("personal".into()),
+                Filter {
+                    personal_only: true,
+                    wake_only: true,
+                },
+            )
+            .await?;
+        assert_eq!(personal.messages[0]["msg_id"], "event-1");
+        let local = db.pull(None, 1, Some("local".into())).await?;
+        assert_eq!(local[0]["scope"], "local");
+        let both = vec!["event-1".to_owned(), "local_1".to_owned()];
+        assert_eq!(db.ack(both.clone(), personal.receipt).await?, 1);
+        assert_eq!(db.ack(both, Some("local".into())).await?, 1);
+        assert_eq!(
+            db.next_ack().await?.unwrap()["event_ids"],
+            json!(["event-1"])
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn elapsed_window_pauses_chat_and_broadcasts_until_directory_reconciles() -> Result<()> {
+        let db = Inbox::open(Path::new(":memory:"))?;
+        let mut group = small_group("e", "cycle", 4_000_000_000);
+        group[0]["notify"] = json!("all");
+        let mut notice = event(1);
+        notice["subtype"] = json!("announcement_changed");
+        notice["recipient_epoch"] = json!("e");
+        db.reconcile(snapshot(group.clone(), json!([notice])), HashMap::new())
+            .await?;
+        db.enqueue_live("a", "e", live("e", 1)).await?;
+        let batch = db
+            .claim(None, 50, Some("before".into()), Filter::default())
+            .await?;
+        assert_eq!(batch.messages.len(), 2);
+        db.enqueue_live("a", "e", live("e", 2)).await?;
+        db.with(|db| {
+            db.execute("UPDATE small_group_windows SET dissolve_at=unixepoch()", [])?;
+            Ok(())
+        })
+        .await?;
+        assert_eq!(db.count(None).await?, 0);
+        assert_eq!(db.count(Some("a".into())).await?, 0);
+        assert!(db.pull(None, 50, None).await?.is_empty());
+        let counts = db.group_counts(json!({"groups":group})).await?;
+        assert_eq!(counts["groups"][0]["unread_count"], 0);
+        assert_eq!(counts["groups"][0]["announcement_changed"], false);
+        assert_eq!(
+            db.ack(vec!["msg-1".into(), "event-1".into()], batch.receipt)
+                .await?,
+            0
+        );
+        assert!(db.next_ack().await?.is_none());
+        // The third member arrived on time but the directory was delayed.
+        // The cached deadline must not delete unread items or skip a cursor.
+        db.reconcile(snapshot(member("e", 0, "all"), json!([])), HashMap::new())
+            .await?;
+        assert_eq!(db.count(None).await?, 3);
+        assert_eq!(db.pull(None, 50, None).await?[0]["msg_id"], "msg-2");
+        db.reconcile(snapshot(json!([]), json!([])), HashMap::new())
+            .await?;
+        assert_eq!(db.count(None).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn review_handoff_retires_obsolete_versions_without_consuming_invitations() -> Result<()>
+    {
+        let db = Inbox::open(Path::new(":memory:"))?;
+        let notice = |seq, subtype: &str, version| {
+            let mut ev = event(seq);
+            ev["subtype"] = json!(subtype);
+            ev["expires_at"] = json!(4_000_000_000_i64);
+            ev["version"] = json!(version);
+            match subtype {
+                "group_invite" => {
+                    ev["group_id"] = json!("outside");
+                    ev["invite_id"] = json!("direct");
+                }
+                "invite_review" => ev["invite_id"] = json!("review"),
+                "join_request" => {
+                    ev["application_id"] = json!("application");
+                    ev["invite_id"] = json!("review");
+                }
+                _ => ev["transfer_id"] = json!("transfer"),
+            }
+            ev
+        };
+        let group = member("e", 0, "mute");
+        let mut page = snapshot(
+            group.clone(),
+            json!([
+                notice(1, "group_invite", 1),
+                notice(2, "invite_review", 1),
+                notice(3, "join_request", 1),
+                notice(4, "transfer_request", 1)
+            ]),
+        );
+        page.pending_action_ids = Some(vec![
+            "direct".into(),
+            "review:1".into(),
+            "application:1".into(),
+            "transfer".into(),
+        ]);
+        db.reconcile(page, HashMap::new()).await?;
+        let first = db.pull(None, 50, Some("before".into())).await?;
+        assert_eq!(first.len(), 4);
+
+        let mut page = snapshot(
+            group,
+            json!([
+                notice(5, "invite_review", 3),
+                notice(6, "join_request", 3),
+                notice(7, "transfer_result", 2)
+            ]),
+        );
+        page.pending_action_ids = Some(vec![
+            "direct".into(),
+            "review:3".into(),
+            "application:3".into(),
+        ]);
+        db.reconcile(page, HashMap::new()).await?;
+        assert_eq!(db.count(None).await?, 4);
+        let old = vec!["event-2".into(), "event-3".into(), "event-4".into()];
+        assert_eq!(db.ack(old, Some("before".into())).await?, 0);
+        assert!(db.next_ack().await?.is_none());
+        let mut page = snapshot(json!([]), json!([]));
+        page.pending_action_ids = Some(vec!["direct".into()]);
+        db.reconcile(page, HashMap::new()).await?;
+        assert_eq!(db.count(None).await?, 2);
+        assert_eq!(
+            db.ack(vec!["event-1".into()], Some("before".into()))
+                .await?,
+            1
+        );
+        assert_eq!(
+            db.pull(None, 50, None).await?[0]["subtype"],
+            "transfer_result"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn connect_request_rechecks_pending_set_epoch_and_deadline_before_ack() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("inbox");
+        let db = Inbox::open(&path)?;
+        let group = member("current", 0, "mute");
+        let request = |seq: u64, epoch: Option<&str>| {
+            let mut item = event(seq);
+            item["subtype"] = json!("connect_request");
+            item["request_id"] = json!(format!("req-{seq}"));
+            item["expires_at"] = json!(4_000_000_000_i64);
+            if let Some(epoch) = epoch {
+                item["recipient_epoch"] = json!(epoch);
+            }
+            item
+        };
+        let mut result = request(4, Some("old"));
+        result["subtype"] = json!("connect_result");
+        result["expires_at"] = json!(0);
+        // Older servers have neither a pending set nor recipient epochs.
+        db.reconcile(
+            snapshot(group.clone(), json!([request(1, None)])),
+            HashMap::new(),
+        )
+        .await?;
+        assert_eq!(db.count(None).await?, 1);
+        let mut page = snapshot(
+            group.clone(),
+            json!([
+                request(2, Some("old")),
+                request(3, Some("current")),
+                result,
+                request(5, Some("current")),
+                request(6, None)
+            ]),
+        );
+        page.pending_action_ids = Some(vec![
+            "req-1".into(),
+            "req-2".into(),
+            "req-3".into(),
+            "req-6".into(),
+        ]);
+        db.reconcile(page, HashMap::new()).await?;
+        let batch = db
+            .claim(
+                None,
+                50,
+                Some("original".into()),
+                Filter {
+                    personal_only: true,
+                    wake_only: true,
+                },
+            )
+            .await?;
+        let ids = batch
+            .messages
+            .iter()
+            .map(|e| e["msg_id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["event-1", "event-3", "event-4", "event-6"]);
+        drop(db);
+
+        let db = Inbox::open(&path)?;
+        let mut page = snapshot(group, json!([]));
+        page.pending_action_ids = Some(vec!["req-3".into(), "req-6".into()]);
+        db.reconcile(page, HashMap::new()).await?;
+        assert_eq!(db.count(None).await?, 3);
+        db.with(|db| {
+            db.execute("UPDATE personal_inbox SET envelope=json_set(envelope,'$.expires_at',unixepoch()) WHERE seq=3", [])?;
+            Ok(())
+        }).await?;
+        assert_eq!(db.count(None).await?, 2);
+        assert_eq!(
+            db.ack(
+                vec!["event-1".into(), "event-3".into()],
+                batch.receipt.clone()
+            )
+            .await?,
+            0
+        );
+        assert!(db.next_ack().await?.is_none());
+        let mut page = snapshot(member("current", 0, "all"), json!([]));
+        page.pending_action_ids = Some(vec![]);
+        db.reconcile(page, HashMap::new()).await?;
+        assert_eq!(db.count(None).await?, 1);
+        db.reconcile(snapshot(json!([]), json!([])), HashMap::new())
+            .await?;
+        assert_eq!(
+            db.ack(vec!["event-4".into(), "event-6".into()], batch.receipt)
+                .await?,
+            1
+        );
+        assert_eq!(
+            db.next_ack().await?.unwrap()["event_ids"],
+            json!(["event-4"])
+        );
+        assert_eq!(db.personal_cursor().await?, Some(6));
+        Ok(())
     }
 
     #[tokio::test]

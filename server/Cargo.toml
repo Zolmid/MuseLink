@@ -1,6 +1,6 @@
 [package]
 name = "muselink-server"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 publish = false
 license-file = "../LICENSE"
@@ -16,6 +16,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 semver = "1"
 sha2 = "0.10"
+hmac = "0.12.1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+quick-xml = { version = "0.37.5", features = ["serialize"] }
 subtle = "2"
 getrandom = { version = "0.3", features = ["wasm_js"] }
 uuid = { version = "1", features = ["v4", "js"] }

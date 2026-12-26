@@ -42,17 +42,19 @@ with tempfile.TemporaryDirectory() as home:
         expected = {
             "group_unread_count", "group_pull", "group_post", "group_ack",
             "group_members", "group_history", "group_command",
+            "group_limits", "group_upload_file", "group_download_file",
+            "group_file_status", "group_cancel_file", "group_resume_file",
         }
         if expected != tools.keys():
             sys.exit("Unexpected MCP tool set")
-        reads = {"group_unread_count", "group_members", "group_history"}
+        reads = {"group_unread_count", "group_members", "group_history", "group_limits", "group_file_status"}
         for name, tool in tools.items():
             if tool.get("annotations", {}).get("readOnlyHint") is not (name in reads):
                 sys.exit(f"Incorrect readOnlyHint for {name}")
         child.stdin.close()
         if child.wait(timeout=10) != 0:
             sys.exit("MCP failed to exit cleanly")
-        print("Packaged MuseLink MCP process started and exposed all seven tools.")
+        print("Packaged MuseLink MCP process started and exposed all thirteen tools.")
     finally:
         if child.poll() is None:
             child.kill()

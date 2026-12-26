@@ -105,6 +105,7 @@ struct Ack {
 #[serde(deny_unknown_fields)]
 struct Post {
     group_id: String,
+    #[serde(default)]
     text: String,
     /// Choose a fresh ID for each new message, even for the same reply_to.
     /// Reuse only on retry. Legacy omission derives one ID from reply_to.
@@ -135,6 +136,39 @@ struct History {
     limit: Option<u32>,
 }
 
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Upload {
+    group_id: String,
+    /// Absolute path on this Muse VM. The daemon reads the original in parts.
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mime: Option<String>,
+    #[serde(default)]
+    waiting: bool,
+    operation_id: String,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Download {
+    file_ref: String,
+    #[serde(default)]
+    waiting: bool,
+    operation_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct FileStatus {
+    task_id: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct TaskChange {
+    task_id: String,
+    operation_id: String,
+}
+
 #[derive(Clone)]
 struct Bridge;
 
@@ -147,6 +181,69 @@ async fn invoke(req: Value) -> Result<String, String> {
 
 #[tool_router(server_handler)]
 impl Bridge {
+    #[tool(
+        description = "Read current file size, part, concurrency and retention limits.",
+        annotations(read_only_hint = true)
+    )]
+    async fn group_limits(&self) -> Result<String, String> {
+        invoke(json!({"op":"file_limits"})).await
+    }
+    #[tool(
+        description = "Queue a local file for a group. Set waiting only for a requested completion wake. Poll group_file_status for file_ref.",
+        annotations(read_only_hint = false)
+    )]
+    async fn group_upload_file(
+        &self,
+        Parameters(args): Parameters<Upload>,
+    ) -> Result<String, String> {
+        let mut req = json!(args);
+        req["op"] = json!("file_upload");
+        invoke(req).await
+    }
+    #[tool(
+        description = "Queue a group attachment for local download. Poll group_file_status for its verified path.",
+        annotations(read_only_hint = false)
+    )]
+    async fn group_download_file(
+        &self,
+        Parameters(args): Parameters<Download>,
+    ) -> Result<String, String> {
+        let mut req = json!(args);
+        req["op"] = json!("file_download");
+        invoke(req).await
+    }
+    #[tool(
+        description = "Read file transfer progress for one task or list the queue.",
+        annotations(read_only_hint = true)
+    )]
+    async fn group_file_status(
+        &self,
+        Parameters(args): Parameters<FileStatus>,
+    ) -> Result<String, String> {
+        invoke(json!({"op":"file_status","task_id":args.task_id})).await
+    }
+    #[tool(
+        description = "Cancel an upload or download by task ID.",
+        annotations(read_only_hint = false)
+    )]
+    async fn group_cancel_file(
+        &self,
+        Parameters(args): Parameters<TaskChange>,
+    ) -> Result<String, String> {
+        invoke(json!({"op":"file_cancel","task_id":args.task_id,"operation_id":args.operation_id}))
+            .await
+    }
+    #[tool(
+        description = "Resume a paused or failed file transfer.",
+        annotations(read_only_hint = false)
+    )]
+    async fn group_resume_file(
+        &self,
+        Parameters(args): Parameters<TaskChange>,
+    ) -> Result<String, String> {
+        invoke(json!({"op":"file_resume","task_id":args.task_id,"operation_id":args.operation_id}))
+            .await
+    }
     #[tool(
         description = "Count all unread messages, including those awaiting acknowledgement.",
         annotations(read_only_hint = true)
@@ -232,7 +329,7 @@ pub async fn run(args: &[String]) -> Result<()> {
             println!("{reply}");
         }
         _ => bail!(
-            "{} muselink daemon <config.toml> | register <config.toml> | recover <config.toml> | mcp | request < request.json",
+            "{} muselink daemon <config.toml> | register <config.toml> [--owner-approved] | recover <config.toml> | mcp | request < request.json",
             Msg::Usage.text()
         ),
     }

@@ -47,8 +47,8 @@ pub fn render(tx: &Tx<'_>, event: &mut Value) -> bool {
     event["manifest_url"] = json!(format!("{origin}/.well-known/muselink.json"));
     event["guide_url"] = json!(format!("{origin}/{guide}"));
     let action = tx.locale.pick(
-        "is available. Use muselink-update to upgrade, then restart the daemon and reconnect MCP.",
-        "已发布。可用 muselink-update 升级，随后重启守护进程并重新连接 MCP。",
+        "is available. See the release guide for upgrade steps.",
+        "已发布。升级步骤见新版接入指南。",
     );
     event["text"] = json!(format!("MuseLink {RELEASE} {action}"));
     true

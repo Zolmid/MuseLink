@@ -24,15 +24,7 @@ struct Proposal {
     #[serde(default = "unnamed_owner")]
     person_name: String,
     muse_name: String,
-    #[serde(default, deserialize_with = "legacy_flag")]
-    owner_authorized: Option<bool>,
-}
-
-// An omitted 0.2.0 field is valid. An explicit value must be boolean.
-fn legacy_flag<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Option<bool>, D::Error> {
-    bool::deserialize(deserializer).map(Some)
+    owner_authorized: bool,
 }
 
 fn valid_name(name: &str) -> bool {
@@ -193,10 +185,7 @@ async fn propose(
     let Ok(input) = serde_json::from_slice::<Proposal>(&raw) else {
         return Response::error(locale.pick("Invalid registration", "注册信息无效"), 400);
     };
-    if input.owner_authorized == Some(false)
-        || !valid_name(&input.person_name)
-        || !valid_name(&input.muse_name)
-    {
+    if !input.owner_authorized || !valid_name(&input.person_name) || !valid_name(&input.muse_name) {
         return Response::error(locale.pick("Invalid registration", "注册信息无效"), 400);
     }
     let hash = digest(proof.public_key);
@@ -459,7 +448,8 @@ mod tests {
 
     #[test]
     fn muse_reports_its_own_name_without_an_owner_label() {
-        let input: Proposal = serde_json::from_str(r#"{"muse_name":"River"}"#).unwrap();
+        let input: Proposal =
+            serde_json::from_str(r#"{"muse_name":"River","owner_authorized":true}"#).unwrap();
         assert_eq!(input.muse_name, "River");
         assert_eq!(input.person_name, NO_OWNER_NAME);
         for locale in [Locale::En, Locale::Zh] {
@@ -475,7 +465,13 @@ mod tests {
             assert!(!html.contains("name=\"muse_name\""));
             assert!(!html.contains("name=\"person_name\""));
         }
-        for bad in [r#"{}"#, r#"{"person_name":"Pat"}"#, r#"{"muse_name":null}"#] {
+        for bad in [
+            r#"{}"#,
+            r#"{"person_name":"Pat"}"#,
+            r#"{"muse_name":null,"owner_authorized":true}"#,
+            r#"{"muse_name":"River"}"#,
+            r#"{"muse_name":"River","owner_authorized":null}"#,
+        ] {
             assert!(serde_json::from_str::<Proposal>(bad).is_err());
         }
     }

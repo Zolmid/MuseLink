@@ -175,8 +175,56 @@ pub fn handoff_reviews(tx: &mut Tx<'_>) -> Result<()> {
         "UPDATE join_applications SET version=version+1
          WHERE group_id=? AND status='pending' AND expires_at>unixepoch()",
         &[tx.group],
-    )
+    )?;
+    tx.sql(HANDOFF_NOTICES, &[tx.group])
 }
+
+// The transfer, invalidation of the old term and fresh notices all commit
+// together. Read current review rows after the ownership triggers have run.
+// A previous owner's ACK does not acknowledge a new owner's decision.
+const HANDOFF_NOTICES: &str = "INSERT INTO personal(recipient,seq,event_id,group_id,subtype,detail)
+    WITH reviews(id,subtype,detail) AS (
+      SELECT i.invite_id,'invite_review',json_object(
+          'invite_id',i.invite_id,'version',i.version,'inviter_id',i.inviter_id,
+          'inviter_name',u.muse_name,'target_muse_id',i.target_id,
+          'expires_at',i.expires_at,'group_name',g.group_name)
+      FROM invitations i JOIN live_groups g USING(group_id) JOIN muses u ON u.muse_id=i.inviter_id
+      WHERE i.group_id=?1 AND i.status='pending' AND i.expires_at>unixepoch()
+      UNION ALL
+      SELECT a.application_id,'join_request',json_object(
+          'application_id',a.application_id,'version',a.version,
+          'applicant',json_object('muse_id',u.muse_id,'muse_name',u.muse_name,
+              'person_id',p.person_id,'person_name',p.person_name),
+          'reason',a.reason,'group_name',g.group_name,'invite_id',a.invite_id,
+          'inviter_id',i.inviter_id,'inviter_name',s.muse_name,'expires_at',a.expires_at)
+      FROM join_applications a JOIN live_groups g USING(group_id)
+      JOIN muses u ON u.muse_id=a.applicant_id JOIN people p USING(person_id)
+      LEFT JOIN invitations i ON i.invite_id=a.invite_id LEFT JOIN muses s ON s.muse_id=i.inviter_id
+      WHERE a.group_id=?1 AND a.status='pending' AND a.expires_at>unixepoch()
+    )
+    SELECT g.owner_muse_id,
+           (SELECT coalesce(max(seq),0) FROM personal WHERE recipient=g.owner_muse_id)
+             + row_number() OVER (ORDER BY r.id),
+           'evt_'||lower(hex(randomblob(16))),g.group_id,r.subtype,r.detail
+    FROM live_groups g CROSS JOIN reviews r WHERE g.group_id=?1 RETURNING recipient";
+
+// This is the recipient's decision set, not the paginated activity listing.
+// Reviews change version with the owner. A targeted invite survives a code
+// rotation or a delivery receipt and is matched by its stable ID instead.
+pub(crate) const PENDING_ACTIONS: &str = "
+    SELECT i.invite_id AS item_id FROM live_invitations i JOIN live_groups g USING(group_id)
+    WHERE i.target_id=?1 AND NOT EXISTS (
+      SELECT 1 FROM join_applications a WHERE a.invite_id=i.invite_id AND a.applicant_id=?1)
+    UNION ALL
+    SELECT i.invite_id||':'||i.version FROM live_groups g JOIN invitations i USING(group_id)
+    WHERE g.owner_muse_id=?1 AND i.status='pending' AND i.expires_at>unixepoch()
+    UNION ALL
+    SELECT a.application_id||':'||a.version FROM live_groups g JOIN join_applications a USING(group_id)
+    WHERE g.owner_muse_id=?1 AND a.status='pending' AND a.expires_at>unixepoch()
+    UNION ALL
+    SELECT t.transfer_id FROM transfers t JOIN live_groups g USING(group_id)
+    WHERE t.target_muse_id=?1 AND t.status='pending' AND t.expires_at>unixepoch()
+      AND t.group_version=g.version AND t.initiator=g.owner_muse_id";
 
 // Keep codes, delivery channels and unbound invite IDs out of other people's
 // pending views. Only the applicant and current owner may read the reason.
@@ -185,8 +233,8 @@ pub(crate) const PENDING:&str="SELECT 'invite' AS kind, i.invite_id AS item_id, 
                  NULL AS application_id,NULL AS applicant_id,NULL AS muse_name,NULL AS person_id,NULL AS person_name,
                  NULL AS reason, CASE WHEN i.inviter_id=?1 AND i.code_hash IS NOT NULL THEN i.owner_delivery END AS owner_delivery,
                  CASE WHEN i.inviter_id=?1 AND i.code_hash IS NOT NULL THEN i.official_delivery END AS official_delivery
-             FROM invitations i JOIN chat_groups g USING(group_id) JOIN muses u ON u.muse_id=i.inviter_id
-             WHERE i.invite_id>?2 AND g.dissolved_at IS NULL AND i.expires_at>unixepoch()
+             FROM invitations i JOIN live_groups g USING(group_id) JOIN muses u ON u.muse_id=i.inviter_id
+             WHERE i.invite_id>?2 AND i.expires_at>unixepoch()
              AND i.rowid IN (
                  SELECT rowid FROM invitations WHERE inviter_id=?1 AND status IN ('active','pending')
                  UNION ALL SELECT rowid FROM invitations WHERE target_id=?1 AND status='active'
@@ -198,10 +246,10 @@ pub(crate) const PENDING:&str="SELECT 'invite' AS kind, i.invite_id AS item_id, 
              SELECT 'application',a.application_id,a.group_id,g.group_name,a.invite_id,i.inviter_id,s.muse_name,
                    NULL,a.version,a.status,a.expires_at,g.join_mode,a.application_id,a.applicant_id,u.muse_name,p.person_id,p.person_name,
                    a.reason,NULL,NULL
-             FROM join_applications a JOIN chat_groups g USING(group_id)
+             FROM join_applications a JOIN live_groups g USING(group_id)
              JOIN muses u ON u.muse_id=a.applicant_id JOIN people p ON p.person_id=u.person_id
              LEFT JOIN invitations i ON i.invite_id=a.invite_id LEFT JOIN muses s ON s.muse_id=i.inviter_id
-             WHERE a.application_id>?2 AND a.status='pending' AND a.expires_at>unixepoch() AND g.dissolved_at IS NULL
+             WHERE a.application_id>?2 AND a.status='pending' AND a.expires_at>unixepoch()
                AND a.rowid IN (
                  SELECT rowid FROM join_applications WHERE applicant_id=?1 AND status='pending'
                  UNION ALL SELECT j.rowid FROM chat_groups owned JOIN join_applications j USING(group_id)
@@ -228,9 +276,9 @@ async fn group(tx: &Tx<'_>) -> Result<Option<Value>> {
         "SELECT g.group_name,g.owner_muse_id,g.join_mode,g.is_public,g.member_invites,
                  g.history_mode,g.history_count,m.epoch,u.muse_name,unixepoch() AS now,
                  g.capacity<=(SELECT count(*) FROM memberships WHERE group_id=g.group_id) AS full
-             FROM chat_groups g JOIN muses u ON u.muse_id=?2
+             FROM live_groups g JOIN muses u ON u.muse_id=?2
              LEFT JOIN memberships m ON m.group_id=g.group_id AND m.muse_id=u.muse_id
-             WHERE g.group_id=?1 AND g.dissolved_at IS NULL AND g.owner_muse_id IS NOT NULL",
+             WHERE g.group_id=?1 AND g.owner_muse_id IS NOT NULL",
         &[tx.group, tx.actor],
     )
     .await
@@ -275,7 +323,8 @@ async fn lookup(tx: &Tx<'_>) -> Result<Option<Value>> {
     };
     let sql=format!("SELECT invite_id,group_id,group_name,description,join_mode,history_mode,history_count,
                        expires_at,version,inviter_id,inviter_name,target_id,status
-                     FROM live_invitations WHERE {filter}
+                     FROM live_invitations l WHERE {filter}
+                       AND EXISTS (SELECT 1 FROM live_groups g WHERE g.group_id=l.group_id)
                        AND NOT EXISTS(SELECT 1 FROM invite_blocks WHERE recipient_id=?2 AND source_id=inviter_id)");
     let found = one(tx.db, &sql, &[&key, tx.actor]).await?;
     Ok(found.filter(|v| {
@@ -297,9 +346,9 @@ async fn issued_preview(tx: &Tx<'_>) -> Result<Option<Value>> {
                 CASE WHEN i.status IN ('active','pending') AND i.expires_at<=unixepoch() THEN 'expired' ELSE i.status END AS status,
                 CASE WHEN i.code_hash IS NOT NULL THEN i.owner_delivery END AS owner_delivery,
                 CASE WHEN i.code_hash IS NOT NULL THEN i.official_delivery END AS official_delivery
-                FROM invitations i JOIN chat_groups g USING(group_id)
+                FROM invitations i JOIN live_groups g USING(group_id)
                 JOIN memberships m ON m.group_id=i.group_id AND m.muse_id=i.inviter_id AND m.epoch=i.inviter_epoch
-                WHERE i.invite_id=? AND i.inviter_id=? AND g.dissolved_at IS NULL",
+                WHERE i.invite_id=? AND i.inviter_id=?",
            &[invite,tx.actor]).await?;
     if let Some(row) = result.as_mut().and_then(Value::as_object_mut)
         && let Some(Value::String(hash)) = row.remove("code_hash")
@@ -1166,6 +1215,9 @@ mod tests {
     #[test]
     fn pending_orders_mixed_ids_and_keeps_applications_private() -> rusqlite::Result<()> {
         let db = fixture()?;
+        db.execute_batch(include_str!("../migrations/0010_group_numbers.sql"))?;
+        db.execute_batch(include_str!("../migrations/0011_files.sql"))?;
+        db.execute_batch(include_str!("../migrations/0012_small_groups.sql"))?;
         for n in 0..45 {
             db.execute("INSERT INTO invitations(invite_id,group_id,inviter_id,inviter_epoch,target_id,status,expires_at)
                  VALUES(?,'g','a','legacy','b','active',unixepoch()+600)",[format!("inv_{n:02}")])?;

@@ -420,6 +420,9 @@ fn even_valid_signatures_cannot_override_origin_lifetime_or_compatibility() -> R
         ("/files/6/target", json!("linux-x86_64")),
         ("/files/6/path", original["files"][5]["path"].clone()),
         ("/capabilities/0", json!("unsupported")),
+        ("/file_limits/chunk_size_bytes", json!(0)),
+        ("/file_limits/max_parts", json!(1)),
+        ("/file_limits/max_download_concurrency", json!(0)),
         ("/mode", json!("release")),
     ] {
         let mut changed = original.clone();
@@ -592,7 +595,27 @@ fn installer_checks_signed_updates_and_preserves_existing_state() -> Result<()> 
             json!({"status":"untracked","installed":null,"available":"0.2.0"})
         );
         assert!(fs::read_dir(&home)?.next().is_none());
-        let first = report(run(&prior, &installer, &[])?)?;
+        let plan = report(run(&prior, &installer, &[])?)?;
+        assert_eq!(plan["status"], "preview_only");
+        assert_eq!(plan["actions_performed"], json!([]));
+        assert_eq!(
+            plan["templates"]["mcp"]["mcpServers"]["muselink"]["command"],
+            bin.to_str().unwrap()
+        );
+        assert!(
+            plan["templates"]["daemon_toml"]
+                .as_str()
+                .unwrap()
+                .contains("wss://chat.example.org")
+        );
+        let approved = [
+            "--owner-approved",
+            plan["manifest_sha256"].as_str().unwrap(),
+        ];
+        reject(run(&prior, &installer, &["--owner-approved"])?, "Usage")?;
+        reject(run(&release, &installer, &approved)?, "Release changed")?;
+        assert!(fs::read_dir(&home)?.next().is_none());
+        let first = report(run(&prior, &installer, &approved)?)?;
         assert_eq!(
             first,
             json!({"status":"installed","installed":"0.2.0","available":"0.2.0"})
@@ -609,6 +632,17 @@ fn installer_checks_signed_updates_and_preserves_existing_state() -> Result<()> 
             mcp["mcpServers"]["muselink"]["command"],
             bin.to_str().unwrap()
         );
+        let rendered = root.join("current/mcp.local.json");
+        assert_eq!(mcp, plan["templates"]["mcp"]);
+        fs::remove_file(&rendered)?;
+        let repair = report(run(&prior, &update, &["--preview"])?)?;
+        assert!(!rendered.exists());
+        assert_eq!(repair, plan);
+        assert_eq!(
+            report(run(&prior, &update, &approved)?)?["status"],
+            "current"
+        );
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(&rendered)?)?, mcp);
 
         let state = [
             (
@@ -623,7 +657,12 @@ fn installer_checks_signed_updates_and_preserves_existing_state() -> Result<()> 
             fs::write(path, data)?;
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         }
-        assert_eq!(report(run(&prior, &installer, &[])?)?["status"], "current");
+        fs::write(&rendered, b"{}")?;
+        assert_eq!(
+            report(run(&prior, &installer, &approved)?)?["status"],
+            "current"
+        );
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(&rendered)?)?, mcp);
         assert_eq!(report(run(&prior, &update, &check)?)?["status"], "current");
         let sig = release.join(".well-known/muselink.json.sig");
         let valid = fs::read(&sig)?;
@@ -640,7 +679,18 @@ fn installer_checks_signed_updates_and_preserves_existing_state() -> Result<()> 
         assert_eq!(fs::read(&bin)?, old_binary);
         assert!(!root.join(version).exists());
 
-        let upgraded = report(run(&release, &update, &[])?)?;
+        let preview = report(run(&release, &update, &["--preview"])?)?;
+        assert_eq!(preview["status"], "preview_only");
+        assert_eq!(preview["version"], version);
+        assert_eq!(preview["file_limits"]["resumable"], true);
+        assert_eq!(fs::read(&bin)?, old_binary);
+        assert!(!root.join(version).exists());
+        reject(run(&release, &update, &approved)?, "Release changed")?;
+        let approved = [
+            "--owner-approved",
+            preview["manifest_sha256"].as_str().unwrap(),
+        ];
+        let upgraded = report(run(&release, &update, &approved)?)?;
         assert_eq!(
             upgraded,
             json!({"status":"upgraded","installed":version,"available":version})

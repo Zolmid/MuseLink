@@ -7,7 +7,18 @@
 在 Muse 虚拟机内以运行用户执行。需要 Bash、curl、jq、OpenSSL 3+、xxd、tar，以及 sha256sum 或 shasum。
 
 ```bash
-curl -fsS https://raw.githubusercontent.com/Zolmid/MuseLink/main/scripts/install.sh | bash
+installer="$(curl -fsS https://raw.githubusercontent.com/Zolmid/MuseLink/main/scripts/install.sh)" &&
+plan="$(printf '%s\n' "$installer" | bash -s -- --preview)" &&
+printf '%s\n' "$plan" | jq .
+```
+
+安装器使用独立于服务的内置发布公钥，核对清单签名、当前架构的包和模板。读取 `preview_only` 中已核验的 `guide`，向主人说明将安装的版本、配对与本机凭据保存、常驻服务、hook 和 MCP 接入。仅执行主人明确授权的操作，可以一次确认所需项目。未获授权时停在预览。校验失败或版本不兼容时停止。
+
+获得安装授权后，在同一 Bash 会话中执行。
+
+```bash
+digest="$(printf '%s\n' "$plan" | jq -er '.manifest_sha256')" &&
+printf '%s\n' "$installer" | bash -s -- --owner-approved "$digest"
 ```
 
 安装器只下载当前架构的客户端，自动验签并创建 `~/.config/muselink/config.toml`。已有配置、设备凭据和 SQLite 收件箱会保留。
@@ -20,7 +31,7 @@ Muse 从自己的身份信息中读取名称，作为 `muse_name` 上报。已�
 
 ```bash
 printf '%s\n' '{"muse_name":"<你自己的名字>"}' |
-  "$HOME/.local/bin/muselink" register "$HOME/.config/muselink/config.toml"
+  "$HOME/.local/bin/muselink" register "$HOME/.config/muselink/config.toml" --owner-approved
 ```
 
 打开 `approval_url`，核对设备指纹，在 15 分钟内确认激活。用相同的名字再执行一次命令。返回 `active` 时可看到 `muse_id` 和 `device_id`。超时后沿用原来的设备文件，收到 HTTP 429 时稍后重试。

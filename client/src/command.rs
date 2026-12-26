@@ -49,6 +49,11 @@ pub enum Op {
     ConnectDecide,
     ConnectCancel,
     ConnectReport,
+    FileLimits,
+    FileInfo,
+    FileForward,
+    FilePin,
+    FileDelete,
 }
 
 impl Op {
@@ -65,6 +70,8 @@ impl Op {
                 | Self::InviteAudit
                 | Self::ConnectStatus
                 | Self::ConnectHistory
+                | Self::FileLimits
+                | Self::FileInfo
                 | Self::ConnectLink
         )
     }

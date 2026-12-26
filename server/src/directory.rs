@@ -86,8 +86,8 @@ pub async fn members(db: &D1Database, group: &str, hash: &str) -> Result<Vec<Ros
     db.prepare(
         "SELECT person_id, person_name, muse_id, muse_name, memberships.epoch
          FROM memberships JOIN muses USING(muse_id) JOIN people USING(person_id)
-         JOIN chat_groups g USING(group_id)
-         WHERE group_id=?1 AND g.dissolved_at IS NULL AND EXISTS (
+         JOIN live_groups g USING(group_id)
+         WHERE group_id=?1 AND EXISTS (
             SELECT 1 FROM memberships self JOIN devices d USING(muse_id)
             WHERE self.group_id=?1 AND d.token_hash=?2 AND d.revoked_at IS NULL)
          ORDER BY muse_id",
@@ -111,9 +111,9 @@ const DIRECTORY: &str = "
            g.group_name, g.owner_muse_id, m.epoch, m.live_after,
            m.history_after, m.alias, m.notify
     FROM memberships m JOIN muses u USING(muse_id) JOIN people p USING(person_id)
-    JOIN chat_groups g USING(group_id)
+    JOIN live_groups g USING(group_id)
     LEFT JOIN devices d ON d.muse_id=m.muse_id AND d.revoked_at IS NULL
-    WHERE m.group_id=?1 AND g.dissolved_at IS NULL";
+    WHERE m.group_id=?1";
 
 pub async fn device(db: &D1Database, group: &str, hash: &str) -> Result<Option<Device>> {
     db.prepare(format!("{DIRECTORY} AND d.token_hash=?2"))

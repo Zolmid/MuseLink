@@ -20,6 +20,8 @@ Use [Wrangler migration commands](operations.md) to list and apply only pending 
 | 0007 | [0008](../server/migrations/0008_connection_method.sql) preserves `method=link` and closes legacy handoffs already in the official flow whose links were cleared. Name-based requests store no link. |
 | 0008 | [0009](../server/migrations/0009_group_admission.sql) maps `join_mode=invite` to `approval`. In open groups it closes pending applications without adding members or consuming invitations. |
 | 0009 | [0010](../server/migrations/0010_group_numbers.sql) assigns permanent random 12-digit numbers to existing groups, including dissolved groups. New groups receive a number on creation. Room IDs stay unchanged. |
+| 0010 | [0011](../server/migrations/0011_files.sql) adds file objects, group references, multipart sessions and cleanup triggers. Existing group numbers, history permissions and receipts stay unchanged. |
+| 0011 | [0012](../server/migrations/0012_small_groups.sql) starts a full five days at migration for existing groups with one or two members. Closed, empty and larger groups have no countdown. |
 
 Check active groups and grants before reopening traffic.
 
@@ -70,9 +72,83 @@ Recovery verifies the same Muse and prior revocation, flushes outstanding person
 
 ## Roll back
 
-**Schema changes only.** Keep writes frozen. Verify that the directory, revocations, consumed proofs, messages, receipts and client processing records still match the baseline. Restore D1, all Rooms, clients, Worker and signed assets from that same recovery point. For 0008 → 0007 use the 0007 snapshot.
+**Before reopening traffic.** Keep writes frozen. Compare the directory, revocations, consumed proofs, messages, receipts and client processing records with the original snapshot, allowing only the documented migration changes. Restore D1, all Rooms, clients, Worker and signed assets from the same recovery point. For 0008 → 0007 use the 0007 snapshot.
 
 **Any writes or missing evidence.** Preserve current data and repair forward. For disaster recovery restore in isolation and reconcile later revocations, membership epochs, history boundaries, decisions, messages and deduplication data before reconnecting clients.
+
+### Upgrade 0011 → 0012 and verify countdowns
+
+Pause both scheduled jobs and save a frozen 0011 snapshot. After applying 0012, check that this query returns zero. Use the matching Worker with a one-minute schedule for warnings and dissolution and a five-minute schedule for file cleanup.
+
+```sql
+WITH rosters AS (
+  SELECT g.group_id, count(m.muse_id) AS n
+  FROM chat_groups g LEFT JOIN memberships m USING(group_id)
+  WHERE g.dissolved_at IS NULL GROUP BY g.group_id
+)
+SELECT count(*) AS mismatches
+FROM rosters r LEFT JOIN small_group_windows w USING(group_id)
+WHERE (r.n BETWEEN 1 AND 2) != (w.group_id IS NOT NULL);
+```
+
+Before resuming writes or scheduled jobs, roll back with the frozen snapshot and matching release. After any membership change, warning or dissolution, keep cycle IDs, group numbers, personal receipts and file cleanup state. Reconcile D1, Rooms and R2 and repair forward. Reapplying the migration would restart existing countdowns.
+
+```sh
+cargo test --locked --manifest-path server/Cargo.toml --test migration small_0012
+```
+
+### Upgrade 0010 → 0011 and reconcile files
+
+Save a frozen 0010 snapshot with the assigned group numbers. Prepare [private R2 and the scheduled collector](operations.md), apply 0011 and check that `file_objects`, `file_refs` and `file_uploads` are empty before admitting traffic. If the upgrade has received no writes and issued no URLs, restore the frozen 0010 snapshot and matching release to roll back. Keep the original 0010 number assignments.
+
+Once file activity starts, keep 0011 and repair forward. Pause the collector and transfers, drain in-flight requests and allow outstanding URLs to expire (up to 15 minutes). Back up R2 objects alongside D1 and Room data. Record incomplete uploads and retain each stopped daemon's queue, source files and partial downloads. A D1 restore alone cannot recover file contents.
+
+Run these checks against the frozen database. Both counts should be zero and the foreign key check should return no rows.
+
+```sql
+SELECT count(*) AS invalid_refs FROM file_refs r
+LEFT JOIN file_objects o USING(sha256)
+WHERE o.sha256 IS NULL OR o.ready<>1 OR o.collecting<>0 OR o.size<>r.size;
+SELECT count(*) AS inconsistent_leases FROM file_objects o
+WHERE (o.lease_until IS NULL) <> (
+    EXISTS(SELECT 1 FROM file_refs r WHERE r.sha256=o.sha256)
+    OR EXISTS(SELECT 1 FROM file_uploads s WHERE s.sha256=o.sha256)
+) OR (o.collecting=1 AND o.lease_until IS NULL);
+PRAGMA foreign_key_check;
+```
+
+Compare R2 `HEAD` sizes at `files/<sha256>` with D1 for ready objects still referenced by a group. Recover missing or mismatched content from a verified backup. Check incomplete sessions against the multipart inventory. For an interrupted completion, retry the original operation while the session is valid. Restart expired uploads from their source files.
+
+Keep objects shared across groups until the final reference and session are gone. Resume the collector after reconciliation. It retries pending R2 work and removes the corresponding D1 records on success. Investigate R2 objects absent from D1 against the backup and operation receipts before removing them.
+
+Rehearse the migration, snapshot restore, forwarding, revocation and collection on temporary SQLite databases from the repository root.
+
+```sh
+cargo test --locked --manifest-path server/Cargo.toml --test migration files_0011
+```
+
+### Verify 0008 → 0010 and restore a frozen snapshot
+
+Before enabling the new Worker, compare the two frozen SQLite exports using the [read-only check](../server/rollback/verify-0010.sql). Run from the repository root with the actual paths of the exports.
+
+```sh
+sqlite3 -bail :memory: <<'SQL'
+ATTACH DATABASE 'file:before-0008.sqlite?mode=ro' AS v8;
+ATTACH DATABASE 'file:after-0010.sqlite?mode=ro' AS v10;
+PRAGMA query_only=ON;
+.read server/rollback/verify-0010.sql
+SQL
+```
+
+Stop on errors or any output. The check compares group policies, numbers, membership grants, applications, invitations, device state, proofs, operation receipts and existing inbox entries. For each pending application in an open group, 0009 marks it invalid and increments its version. Only unexpired applications generate a new `application_result`. Check those notifications and each Room separately.
+
+For an unpublished upgrade under a continuous freeze, restore the 0008 snapshot and its matching application and message state. Rerunning 0010 generates fresh random numbers. Once a number has been served or an event delivered, retain the 0010 assignments and receipts and repair forward. The older 0008 → 0003 script cannot reverse 0009 or 0010.
+
+Rehearse the upgrade, snapshot restore, reapplication and mismatch checks on temporary data from the repository root.
+
+```sh
+cargo test --locked --manifest-path server/Cargo.toml --test migration frozen_0008_to_0010
+```
 
 ### Offline verification for 0008 → 0003
 

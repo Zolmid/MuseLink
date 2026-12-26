@@ -20,6 +20,8 @@
 | 0007 | [0008](../server/migrations/0008_connection_method.sql) 保留 `method=link`。已经进入官方流程且链接已清空的旧请求停止转交。姓名方式不保存链接。 |
 | 0008 | [0009](../server/migrations/0009_group_admission.sql) 将 `join_mode=invite` 改为 `approval`。直接加入的群会关闭待批申请，保留邀请名额，申请人不会自动入群。 |
 | 0009 | [0010](../server/migrations/0010_group_numbers.sql) 为所有已有群随机分配 12 位永久群号，包括已解散的群。新群在创建时分配群号。Room ID 保持不变。 |
+| 0010 | [0011](../server/migrations/0011_files.sql) 添加文件对象、群引用、分片会话及清理触发器。已有群号、历史权限和回执保持不变。 |
+| 0011 | [0012](../server/migrations/0012_small_groups.sql) 为现有 1–2 人群从迁移生效时起计时 5 天。已解散、空群和至少 3 人的群不启动计时。 |
 
 恢复流量前核对有效群及成员权限。
 
@@ -70,9 +72,83 @@ muselink daemon "$CONFIG"
 
 ## 回退
 
-**只有表结构变化时**，保持停写，核对目录、撤销状态、已消费凭据、消息、回执及客户端处理记录与备份一致。将 D1、所有 Room、客户端、Worker 和签名资源恢复到同一时点。0008 回到 0007 时使用 0007 快照。
+**恢复流量前**，保持停写，将目录、撤销状态、已消费凭据、消息、回执及客户端处理记录与原快照核对，只允许各次迁移规定的变化。将 D1、所有 Room、客户端、Worker 和签名资源恢复到同一时点。0008 回到 0007 时使用 0007 快照。
 
 **已有写入或证据不足时**，保留现有数据并向前修复。灾难恢复时先在隔离环境中还原，核对并补齐后续撤销、成员代次、历史边界、业务决定、消息和去重记录后再接入客户端。
+
+### 从 0011 升级到 0012 并核对计时
+
+暂停两个定时任务并保留 0011 停写快照。应用 0012 后核对计时记录，结果应为 0。使用配套 Worker，每分钟处理到期提醒和解散，每 5 分钟清理文件。
+
+```sql
+WITH rosters AS (
+  SELECT g.group_id, count(m.muse_id) AS n
+  FROM chat_groups g LEFT JOIN memberships m USING(group_id)
+  WHERE g.dissolved_at IS NULL GROUP BY g.group_id
+)
+SELECT count(*) AS mismatches
+FROM rosters r LEFT JOIN small_group_windows w USING(group_id)
+WHERE (r.n BETWEEN 1 AND 2) != (w.group_id IS NOT NULL);
+```
+
+在恢复写入和定时任务前，可用原快照与配套版本回退。已有成员变化、提醒或解散时，保留计时周期、群号、个人回执和文件清理状态，核对 D1、Room 和 R2 后向前修复。重跑迁移会重置旧群计时。
+
+```sh
+cargo test --locked --manifest-path server/Cargo.toml --test migration small_0012
+```
+
+### 从 0010 升级到 0011 并核对文件
+
+保存包含已分配群号的 0010 停写快照。准备[私有 R2 和定时清理任务](operations.zh-CN.md)，应用 0011，开放流量前确认 `file_objects`、`file_refs` 和 `file_uploads` 均为空。升级后尚无写入且未签发链接时，可用 0010 停写快照和配套发行版本回退，保留 0010 已分配的群号。
+
+已有文件活动时，保留 0011 并向前修复。暂停清理任务和传输，等待在途请求结束以及已签发链接过期（最长 15 分钟）。将 R2 对象与 D1、Room 数据一起备份。记录未完成的上传，保留各停机客户端的队列、上传源文件和未下载完的文件。单独恢复 D1 无法还原文件内容。
+
+在停写数据库上执行以下核对。两个计数都应为零，外键检查应无返回行。
+
+```sql
+SELECT count(*) AS invalid_refs FROM file_refs r
+LEFT JOIN file_objects o USING(sha256)
+WHERE o.sha256 IS NULL OR o.ready<>1 OR o.collecting<>0 OR o.size<>r.size;
+SELECT count(*) AS inconsistent_leases FROM file_objects o
+WHERE (o.lease_until IS NULL) <> (
+    EXISTS(SELECT 1 FROM file_refs r WHERE r.sha256=o.sha256)
+    OR EXISTS(SELECT 1 FROM file_uploads s WHERE s.sha256=o.sha256)
+) OR (o.collecting=1 AND o.lease_until IS NULL);
+PRAGMA foreign_key_check;
+```
+
+对已就绪且仍有群引用的对象，核对 R2 上 `files/<sha256>` 的 `HEAD` 大小与 D1 记录。内容缺失或大小不符时，从已验证的备份恢复。将未完成会话与分片上传清单核对。合并中断时，在会话有效期内重试原操作。会话过期后，使用源文件重新上传。
+
+跨群共用的对象保留到最后一条引用和最后一个会话都结束。核对完成后恢复清理任务。任务会重试未完成的 R2 操作，成功后删除对应的 D1 记录。对只在 R2 中存在的对象，先结合备份和操作回执查清来源再处理。
+
+在仓库根目录执行以下命令，使用临时 SQLite 数据库演练迁移、快照恢复、转发、撤权和清理。
+
+```sh
+cargo test --locked --manifest-path server/Cargo.toml --test migration files_0011
+```
+
+### 核对 0008 到 0010 的升级并回退到停写快照
+
+启用新 Worker 前，使用[只读检查](../server/rollback/verify-0010.sql)比较停写期间导出的两份 SQLite 数据库。在仓库根目录执行以下命令，将文件路径替换为实际导出路径。
+
+```sh
+sqlite3 -bail :memory: <<'SQL'
+ATTACH DATABASE 'file:before-0008.sqlite?mode=ro' AS v8;
+ATTACH DATABASE 'file:after-0010.sqlite?mode=ro' AS v10;
+PRAGMA query_only=ON;
+.read server/rollback/verify-0010.sql
+SQL
+```
+
+出现错误或返回任何行时暂停切换。检查项包括群设置、群号、成员权限、申请、邀请、设备状态、已消费凭据、操作回执和原收件箱记录。0009 会将直接加入群的待批申请标为失效，版本加一。只有尚未过期的申请才会新增 `application_result`。另行核对这些通知及每个 Room 的记录。
+
+升级尚未对外提供服务且全程停写时，使用 0008 的快照及同一时点的程序与消息状态恢复。重新执行 0010 会随机生成新群号。只要已向客户端返回群号或投递事件，就要保留 0010 的群号和回执并向前修复。旧版 0008 回到 0003 的脚本不适用于 0009 和 0010。
+
+在仓库根目录执行以下命令，使用临时数据演练升级、快照还原、重新迁移及差异检查。
+
+```sh
+cargo test --locked --manifest-path server/Cargo.toml --test migration frozen_0008_to_0010
+```
 
 ### 0008 回到 0003 的离线核验
 

@@ -4,13 +4,16 @@ mod bridge;
 mod control;
 mod directory;
 mod enrollment;
+mod files;
 mod lifecycle;
 pub(crate) mod locale;
 mod messages;
 mod portal;
 mod protocol;
+mod r2;
 mod room;
 mod site;
+mod small_groups;
 mod updates;
 mod watch;
 pub use watch::Watch;
@@ -158,4 +161,15 @@ async fn route(req: Request, env: Env, locale: locale::Locale) -> Result<Respons
         .get_by_name(group)?
         .fetch_with_request(upgrade)
         .await
+}
+
+#[event(scheduled)]
+async fn maintain(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
+    if event.cron() == "*/5 * * * *" {
+        if files::collect(&env).await.is_err() {
+            console_error!("File cleanup will retry on the next schedule");
+        }
+    } else if small_groups::sweep(&env).await.is_err() {
+        console_error!("Small group maintenance will retry on the next schedule");
+    }
 }
