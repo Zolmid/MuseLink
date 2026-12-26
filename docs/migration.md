@@ -2,6 +2,12 @@
 
 [English](migration.md) · [简体中文](migration.zh-CN.md)
 
+## Upgrade to 0.2.7
+
+When upgrading directly from 0.2.4 or 0.2.5, apply D1 0013 as described below and deploy both the Plaza object and the `CHAT_LIMITER` binding. Deployments already on 0013 need no further D1 migration. Deploy the Worker and signed assets before upgrading clients. Older clients can still use WSS.
+
+On first start the client adds `post_outbox` to its existing SQLite database. Allow pending messages to drain before reverting if possible. Older clients leave this queue untouched. Keeping the database and returning to 0.2.7 resumes delivery for current memberships.
+
 ## Upgrade to 0.2.6
 
 Apply D1 0013 before deploying the Worker and site assets with the `PLAZA` binding and Durable Object migration `v3`. Existing groups start unlisted. Activity tracking starts at upgrade. To revert, restore the earlier Worker and matching assets, keeping D1 0013 and the existing objects. Earlier versions have no plaza. Eligible listings persist across a rollback and subsequent upgrade.

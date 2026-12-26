@@ -58,7 +58,7 @@ mod file_posts {
 
     // Open a new signed session on each attempt. A retry returns only its
     // receipt; the first successful send also broadcasts the actual envelope.
-    async fn post(
+    pub(super) async fn post(
         port: u16,
         dir: &TempDir,
         group: &str,

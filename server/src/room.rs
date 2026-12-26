@@ -1,3 +1,5 @@
+mod chat;
+
 use crate::control::err as failure;
 use crate::directory::{Device, Snapshot, device, snapshot};
 use crate::protocol::{FileMetadata, Frame, MAX_FRAME, MAX_SEQ, Post, valid_file_ref, view};
@@ -234,7 +236,6 @@ impl DurableObject for Room {
             return Response::empty();
         }
         let sql = self.state.storage().sql();
-        state.initialize(&sql, &db, &group).await?;
         if req.method() == Method::Post {
             // Private binding: the public Worker verified signature and nonce.
             // The binding carries the device hash and a normalized language tag.
@@ -242,6 +243,11 @@ impl DurableObject for Room {
                 return Msg::Forbidden.http(locale, 403);
             };
             let body = req.json::<Value>().await?;
+            if req.headers().get("X-Chat")?.as_deref() == Some("1") {
+                let result = self.chat(&mut state, &db, &group, &hash, body).await?;
+                return Response::from_json(&result);
+            }
+            state.initialize(&sql, &db, &group).await?;
             let head = last_seq(&sql)?;
             let result = match body["op"].as_str() {
                 Some("file_readable") => {
@@ -309,6 +315,7 @@ impl DurableObject for Room {
         let Some(viewer) = device(&db, &group, &hash).await? else {
             return Msg::Forbidden.http(locale, 403);
         };
+        state.initialize(&sql, &db, &group).await?;
         let WebSocketPair { client, server } = WebSocketPair::new()?;
         self.state.accept_web_socket(&server);
         let session = Session {
@@ -414,15 +421,15 @@ impl Room {
                 if !s.ready {
                     return error(ws, "not_ready", Msg::ResumeFirst, id);
                 }
-                if !post.valid() {
-                    return error(ws, "invalid_post", Msg::InvalidPost, id);
-                }
                 let current = snapshot(&db, &s.group).await?;
                 let Some(sender) = current.devices.get(&s.hash).filter(|d| d.epoch == s.epoch)
                 else {
                     return revoked(ws);
                 };
-                self.post(ws, &s.group, sender, &current, post, &db).await
+                let mut reply = self.post(&s.group, sender, &current, post, &db).await?;
+                crate::messages::render(&mut reply, language(ws));
+                reply["type"] = reply.as_object_mut().unwrap().remove("op").unwrap();
+                ws.send(&reply)
             }
         }
     }
@@ -430,28 +437,10 @@ impl Room {
     fn resume(&self, ws: &WebSocket, mut s: Session, viewer: &Device, since: i64) -> Result<()> {
         let sql = self.state.storage().sql();
         let high = last_seq(&sql)?;
-        if !(viewer.live_after..=high).contains(&since) {
+        let Some(cursor) = chat::replay(&sql, viewer, since, high, chat::Delivery::WebSocket(ws))?
+        else {
             return error(ws, "invalid_cursor", Msg::OutsideHistory, None);
-        }
-        let rows = sql.exec(
-            "SELECT seq, envelope FROM messages WHERE seq > ? ORDER BY seq LIMIT 512",
-            vec![since.into()],
-        )?;
-        let mut cursor = since;
-        let mut bytes = 0;
-        for row in rows.next::<Stored>() {
-            let row = row?;
-            if row.seq != cursor + 1 {
-                return Err(Error::RustError("History gap".into()));
-            }
-            let wire = present(&sql, row, viewer, false)?.to_string();
-            ws.send_with_str(&wire)?;
-            cursor += 1;
-            bytes += wire.len();
-            if bytes >= 4 * 1024 * 1024 {
-                break;
-            }
-        }
+        };
         // Bound the send buffer for offline devices. They persist each frame
         // before advancing their cursor and reconnect to continue if needed.
         if cursor < high {
@@ -464,17 +453,26 @@ impl Room {
 
     async fn post(
         &self,
-        ws: &WebSocket,
         group: &str,
         device: &Device,
         current: &Snapshot,
         post: Post,
         db: &D1Database,
-    ) -> Result<()> {
+    ) -> Result<Value> {
+        let id = post.client_msg_id.as_str();
+        let reject = |code, reason| {
+            let mut reply = failure(code, reason);
+            if id.len() <= 128 {
+                reply["client_msg_id"] = json!(id);
+            }
+            Ok(reply)
+        };
+        if !post.valid() {
+            return reject("invalid_post", Msg::InvalidPost);
+        }
         let storage = self.state.storage();
         let sql = storage.sql();
         let fingerprint = crate::digest(serde_json::to_vec(&post)?);
-        let id = post.client_msg_id.as_str();
         let muse = device.sender.muse_id.as_str();
         let origin = device.origin.as_str();
         // A retry uses its original receipt even if the file has expired.
@@ -486,31 +484,31 @@ impl Room {
             )?
             .to_array::<Receipt>()?;
         let posted = |seq: i64, msg_id: &str| {
-            ws.send(&json!({"type":"posted","client_msg_id":id,"msg_id":msg_id,"seq":seq}))
+            Ok(json!({"op":"posted","client_msg_id":id,"msg_id":msg_id,"seq":seq}))
         };
         if let Some(receipt) = existing.first() {
             if receipt.seq <= device.live_after {
-                return error(ws, "stale_membership", Msg::Rejoin, Some(id));
+                return reject("stale_membership", Msg::Rejoin);
             }
             if receipt.payload_hash != fingerprint {
-                return error(ws, "id_conflict", Msg::ReuseMessage, Some(id));
+                return reject("id_conflict", Msg::ReuseMessage);
             }
             // Check replay before mutable mention/quote rules. Retrying an
             // already accepted message cannot emit another notification.
             return posted(receipt.seq, &receipt.msg_id);
         }
         if !post.valid_mentions(device, &current.members) {
-            return error(ws, "invalid_mentions", Msg::Mentions, Some(id));
+            return reject("invalid_mentions", Msg::Mentions);
         }
         let Some(files) = attachments_for_post(db, &sql, group, device, &post).await? else {
-            return error(ws, "file_unavailable", Msg::FileUnavailable, Some(id));
+            return reject("file_unavailable", Msg::FileUnavailable);
         };
         // No async boundary from here through fan-out. The storage output gate
         // keeps outbound frames from leaving before SQLite commits the write.
         let quote = match post.reply_to.as_deref() {
             Some(target) => {
                 let Some(quoted) = lookup(&sql, target, device.history_after)? else {
-                    return error(ws, "invalid_reply", Msg::Reply, Some(id));
+                    return reject("invalid_reply", Msg::Reply);
                 };
                 Some(serde_json::from_str::<Value>(&quoted.envelope)?)
             }
@@ -523,7 +521,7 @@ impl Room {
         let msg_id = Uuid::new_v4();
         let now = String::from(js_sys::Date::new_0().to_iso_string());
         let Some(envelope) = post.envelope(device, group, seq, msg_id, &now, &files) else {
-            return error(ws, "message_too_large", Msg::SerializedSize, Some(id));
+            return reject("message_too_large", Msg::SerializedSize);
         };
         let accepted = storage.transaction_sync(|| {
             if post.mentions_all()
@@ -550,7 +548,7 @@ impl Room {
             Ok(true)
         })?;
         if !accepted {
-            return error(ws, "mention_rate_limited", Msg::MentionLimit, Some(id));
+            return reject("mention_rate_limited", Msg::MentionLimit);
         }
         let message: Value = serde_json::from_str(&envelope)?;
         for peer in self.state.get_websockets() {

@@ -126,10 +126,12 @@ impl<'a> Tx<'a> {
     }
 }
 
+const CLAIM: &str = "INSERT OR IGNORE INTO used_proofs(public_key_hash,nonce,expires_at)
+    SELECT token_hash,?2,?3 FROM devices WHERE token_hash=?1
+        AND revoked_at IS NULL AND CAST(?3 AS INTEGER)>=unixepoch()";
+
 pub async fn claim(db: &D1Database, hash: &str, nonce: &str, expiry: i64) -> Result<bool> {
-    let claim=stmt(db,"INSERT OR IGNORE INTO used_proofs(public_key_hash,nonce,expires_at)
-        SELECT token_hash,?2,?3 FROM devices WHERE token_hash=?1 AND revoked_at IS NULL AND CAST(?3 AS INTEGER)>=unixepoch()",
-        &[hash,nonce,&expiry.to_string()])?;
+    let claim = stmt(db, CLAIM, &[hash, nonce, &expiry.to_string()])?;
     let result=db.batch(vec![claim,db.prepare("DELETE FROM used_proofs WHERE rowid IN (SELECT rowid FROM used_proofs WHERE expires_at<unixepoch() LIMIT 128)")]).await?;
     Ok(result[0].meta()?.and_then(|m| m.changes) == Some(1))
 }
@@ -143,6 +145,12 @@ fn command_locale(body: &mut Value, fallback: Locale) -> Locale {
         .unwrap_or(fallback)
 }
 
+fn chat_op(op: &str) -> bool {
+    matches!(op, "chat_pull" | "chat_post")
+}
+
+// A signed POST covers the exact endpoint and bytes. Use the same nonce
+// ledger for both request families, but keep their dispatch and quotas separate.
 pub async fn command(mut req: Request, env: &Env) -> Result<Response> {
     let locale = Locale::from_request(&req);
     let url = req.url()?;
@@ -151,15 +159,21 @@ pub async fn command(mut req: Request, env: &Env) -> Result<Response> {
     {
         return Msg::CommandTarget.http(locale, 400);
     }
+    let chat = url.path() == "/v1/chat";
+    // The nested post itself still has the same 64 KiB limit as a WSS frame.
+    let limit = crate::protocol::MAX_FRAME + if chat { 4096 } else { 0 };
     if !req
         .headers()
         .get("Content-Length")?
         .and_then(|s| s.parse::<usize>().ok())
-        .is_some_and(|n| (1..=65536).contains(&n))
+        .is_some_and(|n| (1..=limit).contains(&n))
     {
         return Msg::BodyLength.http(locale, 413);
     }
     let bytes = req.bytes().await?;
+    if bytes.len() > limit {
+        return Msg::BodyLength.http(locale, 413);
+    }
     let origin = url.origin().ascii_serialization();
     let auth = req.headers().get("Authorization")?.unwrap_or_default();
     let Some(proof) = auth
@@ -173,14 +187,6 @@ pub async fn command(mut req: Request, env: &Env) -> Result<Response> {
     if !claim(&db, &hash, &proof.nonce, proof.expires_at).await? {
         return Msg::Inactive.http(locale, 403);
     }
-    if !env
-        .rate_limiter("LIMITER")?
-        .limit(format!("commands:{hash}"))
-        .await?
-        .success
-    {
-        return Msg::CommandLimit.http(locale, 429);
-    }
     let Ok(mut body) = serde_json::from_slice::<Value>(&bytes) else {
         return Msg::InvalidJson.http(locale, 400);
     };
@@ -188,7 +194,26 @@ pub async fn command(mut req: Request, env: &Env) -> Result<Response> {
         return Msg::InvalidCommand.http(locale, 400);
     }
     let locale = command_locale(&mut body, locale);
-    body["_origin"] = json!(origin);
+    let op = field(&body, "op");
+    if chat != chat_op(op) {
+        return reply(err("unsupported", Msg::Unsupported), locale);
+    }
+    let (binding, budget) = if chat {
+        ("CHAT_LIMITER", op)
+    } else {
+        ("LIMITER", "commands")
+    };
+    if !env
+        .rate_limiter(binding)?
+        .limit(format!("{budget}:{hash}"))
+        .await?
+        .success
+    {
+        return Msg::CommandLimit.http(locale, 429);
+    }
+    if !chat {
+        body["_origin"] = json!(origin);
+    }
     let op = field(&body, "op");
     let mut group = field(&body, "group_id");
     let resolved;
@@ -240,7 +265,7 @@ pub async fn command(mut req: Request, env: &Env) -> Result<Response> {
         file_room = one(&db, sql, &[field(&body, key)]).await?;
         group = file_room.as_ref().map_or("", |row| field(row, "group_id"));
     }
-    let mut answer = match op {
+    let answer = match op {
         "file_forward" if valid_group(group) => {
             in_room(env, group, &hash, &body, 0, locale, None).await?
         }
@@ -274,6 +299,9 @@ pub async fn command(mut req: Request, env: &Env) -> Result<Response> {
             let mut request =
                 Request::new_with_init(&format!("https://room.internal/{group}"), &init)?;
             request.headers_mut()?.set("X-Device-Hash", &hash)?;
+            if chat {
+                request.headers_mut()?.set("X-Chat", "1")?;
+            }
             request
                 .headers_mut()?
                 .set("Accept-Language", locale.tag())?;
@@ -285,6 +313,10 @@ pub async fn command(mut req: Request, env: &Env) -> Result<Response> {
             response.json::<Value>().await?
         }
     };
+    reply(answer, locale)
+}
+
+fn reply(mut answer: Value, locale: Locale) -> Result<Response> {
     messages::render(&mut answer, locale);
     Response::builder()
         .with_header("Content-Language", locale.tag())?
@@ -695,6 +727,58 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
             "pending_action_ids":pending_action_ids,"more":records.len()>50,
             "server_version":env!("CARGO_PKG_VERSION")}),
     )
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod transport_tests {
+    use super::*;
+    use muselink_auth::{DeviceKey, verify_post};
+    use rusqlite::{Connection, params};
+
+    #[test]
+    fn signed_chat_is_bound_to_the_endpoint_and_membership_and_claimed_once() -> rusqlite::Result<()>
+    {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("../migrations/0001_directory.sql"))?;
+        db.execute_batch(include_str!("../migrations/0002_device_proofs.sql"))?;
+        db.execute_batch(
+            "INSERT INTO people VALUES('p','person');
+            INSERT INTO muses VALUES('m','p','Muse');",
+        )?;
+        let key = DeviceKey::from_hex(&"03".repeat(32)).unwrap();
+        let hash = digest(key.public_hex());
+        db.execute(
+            "INSERT INTO devices(device_id,muse_id,token_hash) VALUES('d','m',?)",
+            [&hash],
+        )?;
+        let now = db.query_row("SELECT unixepoch()", [], |row| row.get::<_, i64>(0))?;
+        let origin = "https://example.org";
+        let nonce = uuid::Uuid::new_v4().to_string();
+        let mut body = json!({"op":"chat_pull","group_id":"g","epoch":"current","since_seq":0});
+        let bytes = body.to_string();
+        let proof = key.post_proof(origin, "/v1/chat", now, &nonce, bytes.as_bytes());
+        let verified = verify_post(&proof, origin, "/v1/chat", now, bytes.as_bytes()).unwrap();
+        assert!(verify_post(&proof, origin, "/v1/command", now, bytes.as_bytes()).is_none());
+        body["epoch"] = json!("next");
+        assert!(
+            verify_post(&proof, origin, "/v1/chat", now, body.to_string().as_bytes()).is_none()
+        );
+        assert_eq!(
+            db.execute(CLAIM, params![hash, verified.nonce, verified.expires_at])?,
+            1
+        );
+        assert_eq!(
+            db.execute(CLAIM, params![hash, verified.nonce, verified.expires_at])?,
+            0
+        );
+        assert_eq!(db.execute(CLAIM, params![hash, "expired", now - 1])?, 0);
+        db.execute("UPDATE devices SET revoked_at=unixepoch()", [])?;
+        assert_eq!(
+            db.execute(CLAIM, params![hash, "fresh", verified.expires_at])?,
+            0
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]

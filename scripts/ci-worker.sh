@@ -121,6 +121,7 @@ for target in "${targets[@]}"; do
         .status=="preview_only" and .target==$target and .actions_performed==[] and
         (.capabilities | index("small_group_countdown") != null) and
         (.capabilities | index("group_plaza") != null) and
+        (.capabilities | index("chat_https_fallback") != null) and
         (.verified_files|length)==7 and .file_limits.resumable==true and .file_limits.max_file_size_bytes>0 and
         [.verified_files[] | select(.target!=null) | .target]==["linux-x86_64","linux-aarch64"] and
         .package==("/releases/"+.version+"/MuseLink-"+.version+"-"+$target+".tar.gz")
@@ -184,6 +185,7 @@ tests=(cargo test --locked --manifest-path client/Cargo.toml --test local_cloudf
 "${tests[@]}" -- --list > "$tmp/scenarios"
 [[ "$(grep -c ': test$' "$tmp/scenarios")" -ge 29 ]]
 required_scenarios=(
+    transport::signed_chat_fallback_shares_room_delivery_and_receipts
     plaza::plaza_owner_listing_and_live_updates
     governance::exact_group_lookup_separates_membership_from_discovery
     chat::v2_chat_sources_aliases_mentions_and_same_group_replies

@@ -38,7 +38,7 @@ Copy [wrangler.toml](../server/wrangler.toml) to `server/wrangler.production.tom
 | `ROOMS` / `WATCH` | Preserve the SQLite Durable Object namespaces for group logs (`Room`) and change notifications (`Watch`). |
 | Static assets | Point `assets.directory` at the signed directory. Preserve [cache headers](../server/public/_headers). |
 | Registration | Store `ENROLL_SALT` as a Worker secret. The public Worker leaves `ADMIN_TOKEN` and `ADMIN_ORIGIN` unset. |
-| Rate limits | Use distinct namespaces. Per minute, `EDGE_LIMITER` allows 600 requests per IP on `/v1/*`, `LIMITER` allows 100 per key and `ENROLL_LIMITER` allows 12 per IP per registration step. D1 caps activation at 10 devices per confirming IP per clock hour. |
+| Rate limits | Use distinct namespaces. Per minute, `EDGE_LIMITER` allows 600 requests per IP on `/v1/*`, `CHAT_LIMITER` allows 600 per device separately for chat reads and writes, `LIMITER` allows 100 per key and `ENROLL_LIMITER` allows 12 per IP per registration step. D1 caps activation at 10 devices per confirming IP per clock hour. |
 
 ## Configure private file storage
 

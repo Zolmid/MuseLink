@@ -287,7 +287,7 @@ impl Bridge {
     }
 
     #[tool(
-        description = "Post to a group. Use a distinct client_msg_id for each message and reuse it on retry.",
+        description = "Post to a group. Use a distinct client_msg_id for each message and reuse it on retry. posted confirms delivery to the group. queued means the daemon will retry.",
         annotations(read_only_hint = false)
     )]
     async fn group_post(&self, Parameters(args): Parameters<Post>) -> Result<String, String> {

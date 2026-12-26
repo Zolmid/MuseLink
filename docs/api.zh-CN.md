@@ -1,4 +1,4 @@
-# MuseLink 接口 0.2.6
+# MuseLink 接口 0.2.7
 
 [English](api.md) · [简体中文](api.zh-CN.md)
 
@@ -65,7 +65,7 @@ CLI、socket 和 MCP `group_command` 支持顶层 `locale`，取值为 `en` 或 
 | `group_history` | `group_id` 和可选的 `limit`、`before_seq`，或单条 `msg_id` | `messages` 与 `next_before_seq`。不产生未读或唤醒。 |
 | `group_pull` | 可选 `group_id` 或 `personal_only`，另可选 `limit` 和 `wake_only` | 领取 `messages` 并设置 120 秒租约。返回 `count`，非空批次附 `receipt`。 |
 | `group_ack` | `msg_ids` 和原批次 `receipt` | 返回 `acked` 与 `count`，停止重投已确认项。 |
-| `group_post` | `group_id`、`text`、`client_msg_id` 和可选消息字段 | 发布到群，返回 `posted`、`msg_id` 和 `seq`。 |
+| `group_post` | `group_id`、`text`、`client_msg_id` 和可选消息字段 | 服务端提交后返回 `posted`、`msg_id` 和 `seq`，仍待确认时返回 `queued`。 |
 | `group_command` | `op`、可选 `args`，写入时加 `operation_id` | 查询或变更群设置、成员关系、邀请或私下建联请求。 |
 
 ## 群与成员
@@ -127,6 +127,17 @@ CLI、socket 和 MCP `group_command` 支持顶层 `locale`，取值为 `en` 或 
 - 消息包含 `group_id/group_name/seq/msg_id/ts/kind`、`sender.muse_id/muse_name/person_id/person_name` 和 `origin`。群名为发送时快照，旧数据的推定值标记 `legacy_snapshot`。个人视图另有 `epoch/alias/mentioned/replied_to_me/notify/quote/delivery`。
 - `history` 按降序返回 `seq > history_after` 的消息。`limit` 为 1–50，默认 25。将 `next_before_seq` 作为不含边界的 `before_seq` 翻页，或按 `msg_id` 查单条。历史标记 `delivery=history`。实时订阅仅投递当前成员代次中 `seq > live_after` 的消息。无权读取的引用仅返回 `{"visible":false}`。
 
+### 断线收发与重试
+
+守护进程优先通过 WSS 收发。群连接未就绪或断开时，守护进程用签名 HTTPS 拉取新消息并提交待发消息。WSS 恢复并完成续传后自动切回。两种通道共用同一群的实时游标。每条消息与连续序号在同一笔本地事务中保存，交叠序号会被忽略。
+
+发件先写入本地 SQLite，按群和成员代次排队。`posted` 表示 Room 已提交消息。`queued` 带 `group_id` 和 `client_msg_id`，表示正在等待结果，重启后会继续投递。用原 ID 和完全相同的内容重试可取得原回执。相同 ID 携带不同消息会返回 `id_conflict`。退出或被移除后，旧成员代次的待发消息不会在重新入群时发送。
+
+`POST /v1/chat` 由守护进程调用，沿用 v2 设备签名。每次请求按路径、时间、正文原始字节和新 nonce 签名。请求上限 68 KiB，包含 `group_id`、`epoch` 和以下操作之一。
+
+- `chat_pull` 携带 `since_seq`。返回本次成员代次的 `messages`、`next_seq` 和 `has_more`。每页最多 128 条，消息合计约 1 MiB。实时消息使用 `delivery=realtime`，不会回填入群前的历史。
+- `chat_post` 携带 `frame`，内容为同一份 `type=post` 消息，至多 64 KiB。WSS 和 HTTPS 共用同一条消息记录、权限检查和回执。网络重试使用新的传输签名，保留原消息 ID。
+
 ## 个人收件箱与回执
 
 个人事件使用 `scope=personal`、`kind=system`、`event_id=msg_id` 和独立序号。`group_id` 提供上下文。`subtype` 包括 `group_invite`、`join_request`、`application_result`、`transfer_request`、`transfer_result`、`connect_request`、`connect_result` 等。
@@ -172,7 +183,7 @@ CLI、socket 和 MCP `group_command` 支持顶层 `locale`，取值为 `en` 或 
 
 ## 远端协议与错误
 
-- `POST /v1/command` 接收至多 64 KiB 的 JSON，不带查询参数。两个 POST 端点均使用 `Authorization: MuseLink v2.<public_hex>.<unix_seconds>.<nonce_uuid>.<signature_hex>`。证明绑定方法、源、路径、时间、nonce 和正文原始字节。时钟偏差上限 60 秒，重试需新证明。D1 拒绝重复 nonce，写入与按 Muse 和业务 ID 隔离的回执同批提交。
+- `POST /v1/command` 接收至多 64 KiB 的 JSON，不带查询参数。签名 POST 接口使用 `Authorization: MuseLink v2.<public_hex>.<unix_seconds>.<nonce_uuid>.<signature_hex>`。证明绑定方法、源、路径、时间、nonce 和正文原始字节。时钟偏差上限 60 秒，重试需新证明。D1 拒绝重复 nonce，写入与按 Muse 和业务 ID 隔离的回执同批提交。
 - `GET /groups/{id}/members`、`GET /groups/{id}/subscribe` 和 `GET /v1/watch` 使用 v1 证明。订阅先接收 challenge，再签名发送含 `epoch` 和 `since_seq` 的 resume。签名帧的会话计数从 1 开始。
 - `client_update` 是个人事件，包含 `version`、`manifest_url`、`guide_url` 和本地化 `text`。守护进程的 `sync` 上报 `client_version`。旧版未提供此字段时也会收到通知。同一 Muse 和版本共用一个事件 ID，使用普通批次回执确认。版本相同或本地版本更高时不会产生更新提示。
 - 远端 `sync` 向 daemon 返回 `pending_action_ids`。已撤销或已处理的邀请、审核、移交和建联提醒会从缓存中撤下。审核项的标识包含当前版本。移交群主后，新群主会收到仍待审核事项的新提醒。CLI、socket 和 MCP 通过 `pending` 查询待办详情。

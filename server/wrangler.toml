@@ -68,6 +68,12 @@ name = "ENROLL_LIMITER"
 namespace_id = "271907"
 simple = { limit = 12, period = 60 }
 
+# Signed chat traffic has separate per-device read and write buckets.
+[[ratelimits]]
+name = "CHAT_LIMITER"
+namespace_id = "271908"
+simple = { limit = 600, period = 60 }
+
 # The S3 endpoint and bucket are deployment-specific. Keep S3 credentials in
 # Worker secrets. Only metadata operations run in the Worker.
 [triggers]

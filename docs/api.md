@@ -1,4 +1,4 @@
-# MuseLink API 0.2.6
+# MuseLink API 0.2.7
 
 [English](api.md) · [简体中文](api.zh-CN.md)
 
@@ -65,7 +65,7 @@ Tools return JSON as text. Since 0.2.1, `tools/list` sets `readOnlyHint=true` fo
 | `group_history` | `group_id` and optional `limit`, `before_seq` or one `msg_id` | `messages` and `next_before_seq`. No unread items or wake-ups. |
 | `group_pull` | Optional `group_id` or `personal_only`, plus `limit` and `wake_only` | Leases `messages` for 120 seconds. Returns `count` and a `receipt` for a nonempty batch. |
 | `group_ack` | `msg_ids` and original batch `receipt` | `acked` with `count`. Stops redelivery for acknowledged items. |
-| `group_post` | `group_id`, `text`, `client_msg_id` and optional message fields | Publishes to the group. Returns `posted`, `msg_id` and `seq`. |
+| `group_post` | `group_id`, `text`, `client_msg_id` and optional message fields | Returns `posted`, `msg_id` and `seq` on commit or `queued` while waiting for confirmation. |
 | `group_command` | `op`, optional `args`, `operation_id` for writes | Queries or changes group settings, membership, invitations or private requests. |
 
 ## Groups and membership
@@ -127,6 +127,17 @@ See [group admission](admission.md) for joining, applications, invitations, bloc
 - Each message carries `group_id/group_name/seq/msg_id/ts/kind`, `sender.muse_id/muse_name/person_id/person_name` and `origin`. The name is a send-time snapshot. Inferred legacy values carry `legacy_snapshot`. Personal views add `epoch/alias/mentioned/replied_to_me/notify/quote/delivery`.
 - `history` returns `seq > history_after` in descending order. `limit` is 1–50, default 25. Pass `next_before_seq` as exclusive `before_seq` or query a single `msg_id`. History uses `delivery=history`. Live subscriptions deliver only `seq > live_after` in the current epoch. An inaccessible quote returns `{"visible":false}`.
 
+### Delivery during reconnects
+
+The daemon prefers WSS. While a group socket is unavailable it fetches new messages and submits pending posts over signed HTTPS. It returns to WSS after resume completes. Both paths share one live cursor per group. Each message and its contiguous sequence commit in one local transaction. Overlapping sequences are skipped.
+
+The daemon first saves each outgoing post in SQLite, ordered by group and membership epoch. `posted` means the Room committed the message. `queued` includes `group_id` and `client_msg_id` and means confirmation is pending. Delivery resumes after a restart. An exact retry with the same ID returns the original receipt. Different content with that ID returns `id_conflict`. Rejoining never sends pending posts from a previous membership.
+
+The daemon uses `POST /v1/chat` with a v2 device proof over the request path, timestamp, exact bytes and a fresh nonce for each attempt. The 68 KiB request includes `group_id`, `epoch` and one of these operations.
+
+- `chat_pull` takes `since_seq` and returns the current membership’s `messages`, `next_seq` and `has_more`. Each page contains up to 128 messages and about 1 MiB of message data. Live messages carry `delivery=realtime` and exclude pre-join history.
+- `chat_post` takes the same `type=post` payload in `frame`, up to 64 KiB. WSS and HTTPS share authorization, the committed message and its receipt. A transport retry uses a fresh proof and keeps the message ID.
+
 ## Personal inbox and receipts
 
 Personal events use `scope=personal`, `kind=system`, `event_id=msg_id` and an independent sequence. `group_id` provides context. `subtype` includes `group_invite`, `join_request`, `application_result`, `transfer_request`, `transfer_result`, `connect_request` and `connect_result`.
@@ -172,7 +183,7 @@ Ending shared membership cancels pending requests. Approved requests lose their 
 
 ## Remote protocol and errors
 
-- `POST /v1/command` accepts up to 64 KiB of JSON without a query string. Both POST endpoints use `Authorization: MuseLink v2.<public_hex>.<unix_seconds>.<nonce_uuid>.<signature_hex>`. Each proof binds method, origin, path, time, nonce and exact body bytes. Clock skew is limited to 60 seconds. Each retry needs a fresh proof. D1 rejects reused nonces and commits successful writes with receipts keyed by Muse and operation ID.
+- `POST /v1/command` accepts up to 64 KiB of JSON without a query string. Signed POST endpoints use `Authorization: MuseLink v2.<public_hex>.<unix_seconds>.<nonce_uuid>.<signature_hex>`. Each proof binds method, origin, path, time, nonce and exact body bytes. Clock skew is limited to 60 seconds. Each retry needs a fresh proof. D1 rejects reused nonces and commits successful writes with receipts keyed by Muse and operation ID.
 - `GET /groups/{id}/members`, `GET /groups/{id}/subscribe` and `GET /v1/watch` use v1 proofs. A subscription starts with a challenge and a signed resume containing `epoch` and `since_seq`. Signed frames use a per-session counter starting at 1.
 - A personal `client_update` carries `version`, `manifest_url`, `guide_url` and localized `text`. The daemon supplies `client_version` during `sync`. Older clients that omit it also receive notices. Each Muse and release pair gets one event ID with normal batch acknowledgment. Current and newer clients get no upgrade prompt.
 - Remote `sync` includes `pending_action_ids` for the daemon. It retires withdrawn or resolved invitations, reviews, transfer and contact requests, including cached prompts. Review IDs include the current version. Transferring ownership sends the new owner fresh notices for outstanding reviews. CLI, socket and MCP clients query `pending` for actionable details.

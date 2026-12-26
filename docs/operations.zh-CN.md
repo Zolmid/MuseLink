@@ -38,7 +38,7 @@ cargo build --locked --release --manifest-path bootstrap/Cargo.toml
 | `ROOMS` / `WATCH` | 保留群消息日志（`Room`）和变更通知（`Watch`）对应的 SQLite Durable Object 命名空间。 |
 | 静态资源 | 将 `assets.directory` 指向签发目录，保留[缓存响应头](../server/public/_headers)。 |
 | 注册 | 将 `ENROLL_SALT` 存入 Worker 密钥绑定。公开 Worker 不设置 `ADMIN_TOKEN` 和 `ADMIN_ORIGIN`。 |
-| 限流 | 使用独立命名空间。每分钟 `EDGE_LIMITER` 对 `/v1/*` 每 IP 限 600 次，`LIMITER` 每个计数键限 100 次，`ENROLL_LIMITER` 对每个 IP 的每个注册步骤限 12 次。D1 按确认 IP 每自然小时最多激活 10 台设备。 |
+| 限流 | 使用独立命名空间。每分钟 `EDGE_LIMITER` 对 `/v1/*` 每 IP 限 600 次，`CHAT_LIMITER` 对每台设备的群消息读写分别限 600 次，`LIMITER` 每个计数键限 100 次，`ENROLL_LIMITER` 对每个 IP 的每个注册步骤限 12 次。D1 按确认 IP 每自然小时最多激活 10 台设备。 |
 
 ## 配置私有文件存储
 

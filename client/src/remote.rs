@@ -1,3 +1,5 @@
+mod chat;
+
 use crate::messages::Msg;
 use crate::{
     command::Op,
@@ -63,7 +65,8 @@ pub struct Remote {
     server: Server,
     http: Client,
     db: Inbox,
-    routes: RwLock<Directory>,
+    routes: Arc<RwLock<Directory>>,
+    chat_budget: Arc<chat::Budget>,
     // Serializes directory sync. A cold start may need more authenticated
     // head reads than fit in one rate-limit window.
     recovery: Mutex<RecoveryHeads>,
@@ -81,7 +84,7 @@ type RecoveryHeads = HashMap<String, (String, i64)>;
 
 struct Subscription {
     epoch: String,
-    route: watch::Receiver<Route>,
+    mailbox: Arc<chat::Mailbox>,
     task: JoinHandle<()>,
 }
 
@@ -131,7 +134,8 @@ impl Remote {
             server,
             http,
             db,
-            routes: RwLock::new(Directory::default()),
+            routes: Arc::new(RwLock::new(Directory::default())),
+            chat_budget: Arc::new(chat::Budget::new()),
             recovery: Mutex::new(HashMap::new()),
             acks: Mutex::new(()),
             refresh: Arc::new(Notify::new()),
@@ -230,24 +234,7 @@ impl Remote {
         if body.len() > MAX_FRAME {
             return Ok(error("too_large", Msg::CommandSize.text()));
         }
-        let origin = url.origin().ascii_serialization();
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
-        let nonce = Uuid::new_v4().to_string();
-        let proof = self
-            .server
-            .key
-            .post_proof(&origin, url.path(), now, &nonce, &body);
-        let mut auth = HeaderValue::from_str(&format!("MuseLink {proof}"))?;
-        auth.set_sensitive(true);
-        let response = self
-            .http
-            .post(url)
-            .header("Accept-Language", crate::language::tag())
-            .header("Authorization", auth)
-            .header("Content-Type", "application/json")
-            .body(body)
-            .send()
-            .await?;
+        let response = self.server.signed_post(&self.http, url, body).await?;
         if matches!(response.status().as_u16(), 401 | 403) {
             self.suspend().await;
             if request["op"]
@@ -258,24 +245,7 @@ impl Remote {
             }
             bail!(Msg::AuthRejected.text());
         }
-        if response.status().as_u16() == 429 {
-            let mut reply = error("rate_limited", Msg::CommandRate.text());
-            if let Some(seconds) = crate::files::retry_after(response.headers()) {
-                reply["retry_after"] = json!(seconds);
-            }
-            return Ok(reply);
-        }
-        let mut response = response.error_for_status()?;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            ensure!(
-                bytes.len() + chunk.len() <= 2 * 1024 * 1024,
-                Msg::ResponseSize.text()
-            );
-            bytes.extend_from_slice(&chunk);
-        }
-        let reply: Value = serde_json::from_slice(&bytes)?;
-        ensure!(reply["op"].is_string(), Msg::CommandResponse.text());
+        let reply = Server::decode(response).await?;
         if reply["op"] == "error" && reply["code"] == "revoked" {
             self.suspend().await;
         }
@@ -291,11 +261,15 @@ impl Remote {
     }
 
     async fn suspend(&self) {
-        let mut routes = self.routes.write().await;
+        Self::invalidate(&self.routes, &self.refresh).await;
+    }
+
+    async fn invalidate(routes: &RwLock<Directory>, refresh: &Notify) {
+        let mut routes = routes.write().await;
         routes.revision = routes.revision.wrapping_add(1);
         if routes.active.take().is_some() {
             // Wake a sleeping 120 s audit, without looping on repeated failures.
-            self.refresh.notify_one();
+            refresh.notify_one();
         }
     }
 
@@ -429,17 +403,9 @@ impl Remote {
             directory.get(id) == Some(&subscription.epoch) && !subscription.task.is_finished()
         });
         for (group, epoch) in directory {
-            active.entry(group.clone()).or_insert_with(|| {
-                let (tx, route) = watch::channel(None);
-                let task = tokio::spawn(self.server.clone().supervise(
-                    group,
-                    epoch.clone(),
-                    self.db.clone(),
-                    tx,
-                    self.refresh.clone(),
-                ));
-                Subscription { epoch, route, task }
-            });
+            active
+                .entry(group.clone())
+                .or_insert_with(|| chat::subscribe(self, group, epoch));
         }
         Ok(())
     }
@@ -545,9 +511,8 @@ impl Remote {
         let valid_text = data["text"]
             .as_str()
             .is_some_and(|s| s.len() <= 32 * 1024 && (!s.trim().is_empty() || has_files));
-        // The same trigger may wake more than one worker if it ran for >120s.
-        // One default reply per source message and Muse survives daemon restarts.
-        // Multiple intentional messages require distinct explicit operation IDs.
+        // A retry keeps its ID across both transports and daemon restarts.
+        // Legacy callers may derive one from the quoted message.
         let key = match data.get("client_msg_id") {
             Some(Value::String(id)) => id.clone(),
             None => match data["reply_to"].as_str() {
@@ -559,23 +524,6 @@ impl Remote {
         if !valid_text || !(1..=128).contains(&key.len()) || key.chars().any(char::is_control) {
             return invalid();
         }
-        let route = self
-            .routes
-            .read()
-            .await
-            .active
-            .as_ref()
-            .and_then(|active| active.get(group))
-            .map(|subscription| subscription.route.clone());
-        let Some(mut route) = route else {
-            return error("offline", Msg::Offline.text());
-        };
-        // A newly joined group may not have completed its signed resume.
-        // Wait only on the original membership's channel, never cross a rejoin.
-        let sender = match timeout(IO_TIMEOUT, route.wait_for(Option::is_some)).await {
-            Ok(Ok(sender)) => sender.as_ref().expect("route is ready").clone(),
-            _ => return error("offline", Msg::Offline.text()),
-        };
         let mut frame = json!({"type":"post","client_msg_id":key});
         for key in ["text", "reply_to", "mentions", "attachments", "extra"] {
             if let Some(value) = data.get(key) {
@@ -585,18 +533,59 @@ impl Remote {
         if frame.to_string().len() > MAX_FRAME {
             return error("too_large", Msg::PostSize.text());
         }
-        let (reply, receiver) = oneshot::channel();
-        if sender.try_send(Post { data: frame, reply }).is_err() {
-            return error("busy", Msg::Busy.text());
-        }
-        match timeout(IO_TIMEOUT, receiver).await {
-            Ok(Ok(answer)) => answer,
-            _ => error("unconfirmed", Msg::RetryPost.text()),
-        }
+        self.queue_and_wait(group, &frame)
+            .await
+            .unwrap_or_else(|_| error("storage_error", Msg::QueueError.text()))
     }
 }
 
 impl Server {
+    // Serialize once per attempt. Both routes bind the path, body, origin and
+    // fresh nonce to the proof. Reconnecting never reuses an HTTP proof.
+    async fn signed_post(
+        &self,
+        http: &Client,
+        url: Url,
+        body: Vec<u8>,
+    ) -> Result<reqwest::Response> {
+        let origin = url.origin().ascii_serialization();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+        let nonce = Uuid::new_v4().to_string();
+        let proof = self.key.post_proof(&origin, url.path(), now, &nonce, &body);
+        let mut auth = HeaderValue::from_str(&format!("MuseLink {proof}"))?;
+        auth.set_sensitive(true);
+        Ok(http
+            .post(url)
+            .header("Accept-Language", crate::language::tag())
+            .header("Authorization", auth)
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await?)
+    }
+
+    async fn decode(response: reqwest::Response) -> Result<Value> {
+        if response.status().as_u16() == 429 {
+            let mut reply = error("rate_limited", Msg::CommandRate.text());
+            if let Some(seconds) = crate::files::retry_after(response.headers()) {
+                reply["retry_after"] = json!(seconds);
+            }
+            return Ok(reply);
+        }
+        let mut response = response.error_for_status()?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                bytes.len() + chunk.len() <= 2 * 1024 * 1024,
+                Msg::ResponseSize.text()
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        let reply: Value = serde_json::from_slice(&bytes)?;
+        ensure!(reply["op"].is_string(), Msg::CommandResponse.text());
+        Ok(reply)
+    }
+
     fn new(address: &str, token: &str) -> Result<Self> {
         let base = base_url(address)?;
         let mut http_base = base.clone();
@@ -716,7 +705,7 @@ impl Server {
             if progress || delay == 1 {
                 refresh.notify_one();
             }
-            route.send_replace(None);
+            route.send_if_modified(|current| current.take().is_some());
             if progress {
                 delay = 1;
             }
@@ -772,17 +761,18 @@ impl Server {
         heartbeat.tick().await;
         let mut last_read = Instant::now();
         loop {
+            let waiting = pending.is_some();
             tokio::select! {
+                // The sender has switched to HTTPS after an unanswered post.
+                // Retire this session so a late ACK cannot match a later frame.
+                _ = async { if let Some(job) = &mut pending { job.reply.closed().await; } }, if waiting => bail!("post timeout"),
                 _ = sleep_until(last_read + IDLE_TIMEOUT) => bail!("heartbeat timeout"),
                 _ = heartbeat.tick() => {
-                    if pending.as_ref().is_some_and(|job| job.reply.is_closed()) {
-                        bail!("post timeout");
-                    }
-                    timeout(IO_TIMEOUT, socket.send(Message::Ping(Default::default()))).await??;
+                    timeout(chat::POST_ACK, socket.send(Message::Ping(Default::default()))).await??;
                 }
-                Some(job) = rx.recv(), if pending.is_none() => {
+                Some(job) = rx.recv(), if !waiting => {
                     if !job.reply.is_closed() {
-                        timeout(IO_TIMEOUT, socket.send(sign(&job.data)?)).await??;
+                        timeout(chat::POST_ACK, socket.send(sign(&job.data)?)).await??;
                         pending = Some(job);
                     }
                 }
@@ -798,9 +788,13 @@ impl Server {
                     // Never wait for ready to commit. A long replay can span many
                     // sessions, with a 1013 close between successive batches.
                     if body.get("group_id").is_some() && body.get("msg_id").is_some() {
-                        let saved = db.enqueue_live(group, epoch, body).await?;
-                        *progress |= saved > seq;
-                        seq = saved;
+                        // A concurrent HTTPS page may already have advanced
+                        // SQLite beyond this particular WebSocket replay.
+                        let received = body["seq"].as_i64().context("missing sequence")?;
+                        ensure!(seq.checked_add(1) == Some(received), "non-contiguous stream");
+                        db.enqueue_live(group, epoch, body).await?;
+                        *progress = true;
+                        seq = received;
                         continue;
                     }
                     match body["type"].as_str() {

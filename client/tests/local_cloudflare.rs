@@ -1199,3 +1199,5 @@ include!("scenarios/file_daemon.rs");
 include!("scenarios/small_groups.rs");
 
 include!("scenarios/plaza.rs");
+
+include!("scenarios/transport.rs");

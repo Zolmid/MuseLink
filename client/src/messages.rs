@@ -101,8 +101,6 @@ catalog! {
     PostInvalid => "Expected group_id, client_msg_id and text", "群消息需要有效的 group_id、client_msg_id 和 text";
     Offline => "Group is not connected", "群聊尚未连接";
     PostSize => "Post exceeds 64 KiB", "发送内容超过 64 KiB";
-    Busy => "Group is busy or disconnected", "群聊繁忙或连接已断开";
-    RetryPost => "Retry with the same client_msg_id", "发送未确认，可使用相同的 client_msg_id 重试";
     ServerUrl => "invalid server URL", "服务地址无效";
 
     // Daemon responses

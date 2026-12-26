@@ -3,7 +3,7 @@
 mod history_extra {
     use super::*;
 
-    async fn resume(
+    pub(super) async fn resume(
         port: u16,
         dir: &TempDir,
         group: &str,

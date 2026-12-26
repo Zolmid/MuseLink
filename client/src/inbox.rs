@@ -1,5 +1,7 @@
 //! The cursor survives local ACK. Each group advances only after the complete
 //! next envelope and its cursor have committed in the same transaction.
+mod outbox;
+
 use crate::messages::Msg;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -191,6 +193,7 @@ impl Inbox {
                AND (NOT p.member_only OR NOT EXISTS (
                     SELECT 1 FROM expired_groups w WHERE w.group_id=p.group_id));",
         )?;
+        outbox::init(&db)?;
         let has_receipt: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('inbox') WHERE name='receipt')",
             [],
@@ -225,6 +228,7 @@ impl Inbox {
                         AND NOT EXISTS(SELECT 1 FROM personal_inbox)
                         AND NOT EXISTS(SELECT 1 FROM file_events)
                         AND NOT EXISTS(SELECT 1 FROM recovered_claims)
+                        AND NOT EXISTS(SELECT 1 FROM post_outbox)
                         AND NOT EXISTS(SELECT 1 FROM event_ack_outbox)",
                     [],
                     |row| row.get(0),
@@ -416,6 +420,7 @@ impl Inbox {
             // was already revoked when v0.2 first contacted the service.
             tx.execute("DELETE FROM inbox WHERE group_id NOT IN (SELECT group_id FROM subscriptions)", [])?;
             tx.execute("DELETE FROM cursors WHERE group_id NOT IN (SELECT group_id FROM subscriptions)", [])?;
+            outbox::retire_stale(&tx)?;
             let previous_cursor = cursor;
             for mut ev in snapshot.events {
                 let seq = ev["seq"].as_i64().context("missing event sequence")?;

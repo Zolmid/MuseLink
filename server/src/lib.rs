@@ -88,7 +88,7 @@ async fn route(req: Request, env: Env, locale: locale::Locale) -> Result<Respons
     if path == "/v1/watch" {
         return watch::subscribe(req, &env).await;
     }
-    if path == "/v1/command" {
+    if matches!(path.as_str(), "/v1/command" | "/v1/chat") {
         return control::command(req, &env).await;
     }
     if path == "/join" && matches!(req.method(), Method::Get | Method::Head) {
