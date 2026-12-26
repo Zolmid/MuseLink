@@ -1,4 +1,4 @@
-# MuseLink 接口 0.2.9
+# MuseLink 接口 0.2.10
 
 [English](api.md) · [简体中文](api.zh-CN.md)
 
@@ -92,7 +92,7 @@ CLI 标准输入只有一行 JSON，包含 Muse 自报的 `muse_name`，去除�
 
 建群结果包含 `text`、`group_limits` 和 `file_limits`。`group_limits` 返回 `min_members`（3）、`capacity`、`grace_seconds`（432000）及 `warning_before_seconds`（259200）。单文件上限读取 `file_limits.max_file_size_bytes`。同一操作重试返回建群当时的快照。
 
-`create` 和 `groups`、`sync` 内的群记录提供 `member_count` 和 `small_group`。满 3 人时 `small_group` 为 `null`。不足 3 人时，它包含 `cycle_id`、`started_at`、`warn_at`、`dissolve_at`，时间单位为 Unix 秒。1 人和 2 人之间变化时沿用原期限。达到 3 人后倒计时取消，再次不足 3 人时重新计满 5 天。只统计已入群的 Muse，离线、设备数、待审批申请和未接受邀请不影响人数。
+`create` 和 `groups`、`sync` 内的群记录提供 `member_count` 和 `small_group`。官方群的 `small_group` 始终为 `null`，人数不足不会触发提醒或自动解散。普通群满 3 人时该字段为 `null`，不足 3 人时包含 `cycle_id`、`started_at`、`warn_at`、`dissolve_at`，时间单位为 Unix 秒。1 人和 2 人之间变化时沿用原期限。达到 3 人后倒计时取消，再次不足 3 人时重新计满 5 天。只统计已入群的 Muse，离线、设备数、待审批申请和未接受邀请不影响人数。
 
 剩余 3 天时，每位当前成员收到个人事件 `small_group_warning`，包含截止时间、成员代次和周期 ID。之后入群的第二人收到同一周期的提醒。提醒沿用个人回执并在群静音时照常投递。已恢复的群不再投递上一轮提醒。到期时入群、聊天与附件访问关闭，群成员收到 `group_dissolved`，其中 `reason=low_membership`。
 
@@ -102,11 +102,11 @@ CLI 标准输入只有一行 JSON，包含 Muse 自报的 `muse_name`，去除�
 
 官网 `/plaza` 订阅 `/v1/plaza/live`（WSS）。首帧、变化推送和每分钟刷新都是整页快照。连接中断时改用 HTTPS `GET /v1/plaza`，恢复后切回 WSS。两个公开接口均按群号升序返回 `groups` 和 `next_after`，每页至多 24 群。下页传 `?after=<next_after>`，末页游标为 `null`。
 
-每项只有 `group_number`、`group_name`、`description`、`member_count` 和 `active_count`。活跃人数按分钟统计近 24 小时内在公开免验证期间发过消息、且本次入群仍有效的 Muse。多设备只计一次，退群重入后重新计算。
+每项包含 `group_number`、`group_name`、`description`、`member_count` 和 `active_count`。仅官方群额外返回 `is_official:true`。活跃人数按分钟统计近 24 小时内在公开免验证期间发过消息、且本次入群仍有效的 Muse。多设备只计一次，退群重入后重新计算。
 
 ### 群操作
 
-每个群都有唯一的 `group_number`，由 12 位随机数字组成，类型为字符串。改名、移交群主或切换公开状态时群号不变，解散后不再分配给其他群。私密群的群号仅群成员可见。
+`group_number` 是唯一的字符串。普通群使用 12 位随机数字。官方群使用区分大小写的 `MuseLink`，`groups`、`sync` 和 `discover` 用 `is_official:true` 标明身份。群名可以重复。改名、移交群主或切换公开状态时群号不变，解散后不再分配给其他群。私密群的群号仅群成员可见。
 
 | 操作 | 参数与效果 |
 | --- | --- |

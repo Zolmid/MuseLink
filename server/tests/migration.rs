@@ -11,7 +11,7 @@ use rusqlite::{Connection, Result, params};
 use std::{fs, path::PathBuf};
 use uuid::Uuid;
 
-const MIGRATIONS: [(&str, &str); 15] = [
+const MIGRATIONS: [(&str, &str); 16] = [
     (
         "0001_directory.sql",
         include_str!("../migrations/0001_directory.sql"),
@@ -71,6 +71,10 @@ const MIGRATIONS: [(&str, &str); 15] = [
     (
         "0015_directory_sync.sql",
         include_str!("../migrations/0015_directory_sync.sql"),
+    ),
+    (
+        "0016_official_group.sql",
+        include_str!("../migrations/0016_official_group.sql"),
     ),
 ];
 const OWNER: &str = include_str!("../rollback/confirm-legacy-owner.sql");
@@ -1277,7 +1281,7 @@ fn plaza_0013_listing_is_explicit_and_never_reactivates_on_policy_or_deadline_ch
 {
     let db = small_fixture()?;
     db.execute_batch("UPDATE chat_groups SET is_public=1,join_mode='open' WHERE group_id='g'")?;
-    apply(&db, 12, 13)?;
+    apply(&db, 12, MIGRATIONS.len())?;
     let count =
         || -> Result<usize> { Ok(db.prepare(PLAZA_PAGE)?.query_map([""], |_| Ok(()))?.count()) };
     let list = "UPDATE chat_groups SET plaza_listed=1 WHERE group_id='g'";
@@ -1335,7 +1339,7 @@ fn plaza_0013_listing_is_explicit_and_never_reactivates_on_policy_or_deadline_ch
 #[test]
 fn plaza_0013_activity_is_distinct_and_scoped_to_the_current_membership() -> Result<()> {
     let db = small_fixture()?;
-    apply(&db, 12, 13)?;
+    apply(&db, 12, MIGRATIONS.len())?;
     db.execute_batch(
         "UPDATE chat_groups SET is_public=1,join_mode='open',plaza_listed=1 WHERE group_id='g'",
     )?;
@@ -1383,7 +1387,7 @@ fn plaza_0013_activity_is_distinct_and_scoped_to_the_current_membership() -> Res
 #[test]
 fn plaza_0013_indexed_pages_only_expose_public_fields() -> Result<()> {
     let db = small_fixture()?;
-    apply(&db, 12, 13)?;
+    apply(&db, 12, MIGRATIONS.len())?;
     for i in 0..27 {
         db.execute("INSERT INTO chat_groups(group_id,group_name,group_number,owner_muse_id,is_public,join_mode)
             VALUES(?,'Open',?,'ma',1,'open')",params![format!("test{i}"),format!("48{i:010}")])?;
@@ -1392,6 +1396,7 @@ fn plaza_0013_indexed_pages_only_expose_public_fields() -> Result<()> {
         "UPDATE chat_groups SET plaza_listed=1 WHERE group_id LIKE 'test%'",
         [],
     )?;
+    db.execute(DESIGNATE, ["test0"])?;
     let mut q = db.prepare(PLAZA_PAGE)?;
     assert_eq!(
         q.column_names(),
@@ -1412,6 +1417,7 @@ fn plaza_0013_indexed_pages_only_expose_public_fields() -> Result<()> {
     let tail = numbers(&page[23])?;
     assert_eq!(tail.len(), 3);
     assert_eq!(tail[0], page[24]);
+    assert_eq!(tail[2], "MuseLink");
     assert!(numbers(&tail[2])?.is_empty());
     let plan = db
         .prepare(&format!("EXPLAIN QUERY PLAN {PLAZA_PAGE}"))?
@@ -1421,6 +1427,7 @@ fn plaza_0013_indexed_pages_only_expose_public_fields() -> Result<()> {
         plan.iter().any(|p| p.contains("groups_plaza_page")),
         "{plan:?}"
     );
+    assert!(!plan.iter().any(|p| p.contains("TEMP B-TREE")), "{plan:?}");
     Ok(())
 }
 
@@ -1739,6 +1746,176 @@ fn directory_0015_prunes_only_old_removals_and_uses_an_ordered_seek() -> Result<
     assert!(
         !plan.iter().any(|step| step.contains("TEMP B-TREE")),
         "{plan:?}"
+    );
+    Ok(())
+}
+
+const DESIGNATE: &str = "UPDATE chat_groups SET official_number='MuseLink' WHERE group_id=?";
+
+#[test]
+fn official_0016_one_public_number_replaces_but_never_releases_the_old_allocation() -> Result<()> {
+    let db = small_fixture()?;
+    apply(&db, 12, 15)?;
+    db.execute_batch(
+        "UPDATE chat_groups SET group_name='MuseLink Official',is_public=1,join_mode='open',plaza_listed=1",
+    )?;
+    let old: String = db.query_row(
+        "SELECT group_number FROM chat_groups WHERE group_id='g'",
+        [],
+        |r| r.get(0),
+    )?;
+    apply(&db, 15, 16)?;
+    let lookup = |number: &str| {
+        db.query_row(
+            "SELECT count(*) FROM live_groups WHERE public_number=?",
+            [number],
+            |r| r.get::<_, i64>(0),
+        )
+    };
+    assert_eq!((lookup(&old)?, lookup("MuseLink")?), (1, 0));
+    assert!(db.execute(
+        "INSERT INTO chat_groups(group_id,group_name,official_number) VALUES('new','New','MuseLink')", []
+    ).is_err());
+    assert!(
+        db.execute(
+            "UPDATE chat_groups SET official_number='Other' WHERE group_id='g'",
+            []
+        )
+        .is_err()
+    );
+    db.execute(DESIGNATE, ["g"])?;
+    assert_eq!((lookup(&old)?, lookup("MuseLink")?), (0, 1));
+    assert!(db.execute(DESIGNATE, ["h"]).is_err());
+    assert!(
+        db.execute(
+            "UPDATE chat_groups SET official_number=NULL WHERE group_id='g'",
+            []
+        )
+        .is_err()
+    );
+    db.execute_batch(
+        "UPDATE chat_groups SET group_name='Renamed',owner_muse_id='mb' WHERE group_id='g';
+         UPDATE chat_groups SET is_public=0 WHERE group_id='g'",
+    )?;
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM live_groups WHERE group_id='g'
+        AND public_number='MuseLink' AND plaza_listed=0"
+        )?,
+        1
+    );
+    db.execute_batch(
+        "UPDATE chat_groups SET dissolved_at=unixepoch() WHERE group_id='g';
+        DELETE FROM memberships WHERE group_id='g'",
+    )?;
+    assert_eq!(lookup("MuseLink")?, 0);
+    assert!(db.execute(DESIGNATE, ["h"]).is_err());
+    assert!(
+        db.execute(
+            "INSERT INTO chat_groups(group_id,group_name,group_number) VALUES('reuse','Reuse',?)",
+            [&old]
+        )
+        .is_err()
+    );
+    assert_eq!(
+        scalar(&db, "SELECT count(*) FROM pragma_foreign_key_check")?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn official_0016_retires_warnings_and_keeps_countdowns_off_across_roster_changes() -> Result<()> {
+    let db = small_fixture()?;
+    db.execute_batch(
+        "UPDATE small_group_windows SET started_at=unixepoch()-172800 WHERE group_id='g'",
+    )?;
+    let cycle = window(&db)?;
+    assert_eq!(warn(&db, &cycle)?, ["ma", "mb"]);
+    apply(&db, 12, 16)?;
+    let clock = || {
+        scalar(
+            &db,
+            "SELECT revision FROM directory_clocks WHERE muse_id='ma'",
+        )
+    };
+    let before = clock()?;
+    {
+        let tx = db.unchecked_transaction()?;
+        tx.execute(DESIGNATE, ["g"])?;
+        assert_eq!(
+            scalar(
+                &tx,
+                "SELECT count(*) FROM small_group_windows WHERE group_id='g'"
+            )?,
+            0
+        );
+        tx.rollback()?;
+    }
+    assert_eq!(window(&db)?, cycle);
+    assert_eq!(clock()?, before);
+    db.execute(DESIGNATE, ["g"])?;
+    db.execute(DESIGNATE, ["g"])?;
+    assert_eq!(clock()?, before + 1);
+    assert_eq!(
+        scalar(&db, "SELECT version FROM chat_groups WHERE group_id='g'")?,
+        2
+    );
+    assert!(warn(&db, &cycle)?.is_empty());
+    assert!(db.execute(EXPIRE, [&cycle]).is_err());
+    // Keep sequence numbers intact. Only warnings whose cycle is still
+    // current can leave the server's personal event stream.
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM personal WHERE subtype='small_group_warning'"
+        )?,
+        2
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM personal p JOIN small_group_windows w USING(group_id)
+        WHERE p.subtype='small_group_warning' AND json_extract(p.detail,'$.cycle_id')=w.cycle_id"
+        )?,
+        0
+    );
+    db.execute(JOIN_THIRD, [])?;
+    db.execute_batch(
+        "DELETE FROM memberships WHERE group_id='g' AND muse_id<>'ma';
+         INSERT INTO memberships(group_id,muse_id,epoch) VALUES('g','mb','new');
+         DELETE FROM memberships WHERE group_id='g' AND muse_id='mb';",
+    )?;
+    assert_eq!(
+        scalar(&db, "SELECT count(*) FROM memberships WHERE group_id='g'")?,
+        1
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM small_group_windows WHERE group_id='g'"
+        )?,
+        0
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM small_group_windows WHERE group_id='h'
+        AND dissolve_at-started_at=432000 AND dissolve_at-warn_at=259200"
+        )?,
+        1
+    );
+    db.execute_batch(
+        "UPDATE small_group_windows SET started_at=unixepoch()-432000 WHERE group_id='h'",
+    )?;
+    assert_eq!(
+        scalar(&db, "SELECT count(*) FROM live_groups WHERE group_id='g'")?,
+        1
+    );
+    assert_eq!(
+        scalar(&db, "SELECT count(*) FROM live_groups WHERE group_id='h'")?,
+        0
     );
     Ok(())
 }

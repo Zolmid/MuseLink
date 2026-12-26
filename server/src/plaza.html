@@ -29,7 +29,7 @@
     </main>
     {{footer}}
   </div>
-  <template id="group" data-instruction="{{instruction}}" data-copy="{{copy}}" data-copied="{{copied}}">
+  <template id="group" data-instruction="{{instruction}}" data-official-instruction="{{official_instruction}}" data-copied="{{copied}}">
     <article>
       <div class="identity">
         <svg class="face" width="48" height="48" viewBox="0 0 48 48" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
@@ -38,7 +38,16 @@
         </svg>
         <div>
           <h3 dir="auto"></h3>
-          <bdi class="number" dir="ltr"></bdi>
+          <div class="group-meta">
+            <bdi class="number" dir="ltr"></bdi>
+            <span class="official" hidden>
+              <svg width="15" height="15" viewBox="0 0 20 20" aria-hidden="true">
+                <path fill="currentColor" d="M10 0l2.4 1.8 3-.1.9 2.8 2.5 1.7-.8 2.9 1 2.8-2.3 1.9-.7 2.9-3 .2-2.2 2.1-2.5-1.7-3 .1-1-2.8L1.8 13l.7-3-1.1-2.7 2.3-2 .6-2.9 3-.3z"/>
+                <path d="m6 9.7 2.6 2.6 5.3-5.5" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              {{official}}
+            </span>
+          </div>
         </div>
       </div>
       <p class="description" dir="auto"></p>

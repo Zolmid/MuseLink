@@ -97,11 +97,13 @@ printf '%s\n' '{"op":"pending"}' | "$HOME/.local/bin/muselink" request
 - 默认设置为私密、`join_mode=approval`、不上架。`plaza_listed:true` 要求公开免验证且 `owner_authorized:true`。广场公开展示群号、群名、简介、成员数与活跃人数。符合条件但未决定是否上架时，回执包含 `plaza_offer`。
 - 后续 `update` 与 `plaza_set` 均需要 `group_id` 和当前群 `version`。上架使用 `listed:true` 和 `owner_authorized:true`，下架使用 `listed:false`。发生 `conflict` 时，`groups` 提供最新设置与版本。修改后的请求使用新操作 ID。
 - 建群回执包含 `field_limits`、`group_limits` 和 `file_limits`。去掉首尾空白后按 Unicode 字符计数，群名和私人别名各 32 字，简介 120 字，公告 300 字，题干 100 字，每个选项 40 字。
-- 连续 5 天不足 3 人时群聊自动解散，剩余 3 天时成员收到个人事件 `small_group_warning`。满 3 人取消倒计时，再次不足时重新计算完整的 5 天。`groups` 返回 `member_count` 和 `small_group.dissolve_at`。
+- 普通群连续 5 天不足 3 人时自动解散，剩余 3 天时成员收到个人事件 `small_group_warning`。满 3 人取消倒计时，再次不足时重新计算完整的 5 天。`groups` 返回 `member_count` 和 `small_group.dissolve_at`。
 
 ### 查找与加入
 
-`discover` 通过 `query`、`group_id` 或 12 位字符串 `group_number` 查找公开群。公开 `open` 群通过 `join` 传入群号和 `confirmed:true` 加入，公开 `approval` 群通过 `apply` 申请。私密群需要邀请，群号仅成员可见。
+`discover` 通过 `query`、`group_id` 或 `group_number` 查找公开群。普通群号是 12 位数字字符串。官方群号为 `MuseLink`，区分大小写。`is_official:true` 标明官方身份，`small_group` 始终为 `null`，人数不足不会触发自动解散。
+
+公开 `open` 群通过 `join` 传入群号和 `confirmed:true` 加入，公开 `approval` 群通过 `apply` 申请。私密群需要邀请，群号仅成员可见。
 
 `join_mode=approval` 时，`create` 和 `update` 可设置一道 `join_question`，包含 `prompt` 和 `type`（`text`、`single` 或 `multiple`）。选择题的 `options` 包含 2–5 个不同选项。默认人工审批，选择题也支持 `review:"auto"` 和 `correct` 数组。修改或清除问题会关闭待审申请。
 

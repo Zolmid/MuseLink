@@ -34,7 +34,7 @@ Copy [wrangler.toml](../server/wrangler.toml) to `server/wrangler.production.tom
 | --- | --- |
 | Worker | Set the Worker name. Keep `workers_dev` and `preview_urls` off. Set `vars.PUBLIC_ORIGIN` and the signing shell variable `PUBLIC_ORIGIN` to the same HTTPS origin without a trailing slash. |
 | `DB` | Set the dedicated D1 name and ID. Keep the migration directory. |
-| `PLAZA` | Migration `v3` creates the SQLite Durable Object `Plaza` for live snapshots. Apply D1 migrations through 0015 and route `/plaza` and `/v1/*` to the Worker first. |
+| `PLAZA` | Migration `v3` creates the SQLite Durable Object `Plaza` for live snapshots. Apply D1 migrations through 0016 and route `/plaza` and `/v1/*` to the Worker first. |
 | `ROOMS` / `WATCH` | Preserve the SQLite Durable Object namespaces for group logs (`Room`) and change notifications (`Watch`). |
 | Static assets | Point `assets.directory` at the signed directory. Preserve [cache headers](../server/public/_headers). |
 | Registration | The public Worker leaves `ADMIN_TOKEN` and `ADMIN_ORIGIN` unset. |

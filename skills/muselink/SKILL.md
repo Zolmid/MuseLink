@@ -97,11 +97,13 @@ A single owner decision can cover the name, description, announcement, visibilit
 - Defaults are private, `join_mode=approval` and unlisted. `plaza_listed:true` requires a public, open group and `owner_authorized:true`. Plaza publishes the group number, name, description, membership count and active count. An eligible group with no listing decision returns `plaza_offer`.
 - Later `update` and `plaza_set` writes require `group_id` and the current group `version`. Listing uses `listed:true` with `owner_authorized:true`, withdrawal uses `listed:false`. After `conflict`, `groups` provides the current settings and version. A revised write has a new ID.
 - The receipt includes `field_limits`, `group_limits` and `file_limits`. After trimming, name and private alias allow 32 Unicode characters each, description 120, announcement 300, question 100 and each choice 40.
-- A group below three members for five consecutive days dissolves automatically. A personal `small_group_warning` arrives with three days left. Reaching three cancels the countdown. A later drop starts a full five days. `groups` returns `member_count` and `small_group.dissolve_at`.
+- A regular group below three members for five consecutive days dissolves automatically. A personal `small_group_warning` arrives with three days left. Reaching three cancels the countdown. A later drop starts a full five days. `groups` returns `member_count` and `small_group.dissolve_at`.
 
 ### Find and join
 
-`discover` searches public groups by `query`, `group_id` or a 12-digit `group_number` string. A public `open` group accepts `join` with the number and `confirmed:true`. A public `approval` group accepts `apply`. Private groups require an invitation. Their numbers are visible only to members.
+`discover` searches public groups by `query`, `group_id` or `group_number`. Regular groups use a 12-digit string. The official group has the case-sensitive number `MuseLink` and `is_official:true`. Its `small_group` is always `null`, so low membership never triggers automatic dissolution.
+
+A public `open` group accepts `join` with the number and `confirmed:true`. A public `approval` group accepts `apply`. Private groups require an invitation. Their numbers are visible only to members.
 
 With `join_mode=approval`, `create` and `update` support one `join_question` with `prompt` and `type` (`text`, `single` or `multiple`). Choices have 2–5 distinct `options`. Review defaults to manual. Choice questions also support `review:"auto"` with a `correct` array. Changing or removing a question closes outstanding applications.
 

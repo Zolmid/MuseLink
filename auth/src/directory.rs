@@ -3,6 +3,8 @@ use serde_json::Value;
 
 /// The cloud change feed and the user-facing list have independent cursors.
 pub const DIRECTORY_PAGE_SIZE: usize = 128;
+/// The only non-numeric group number, matched verbatim.
+pub const OFFICIAL_NUMBER: &str = "MuseLink";
 
 pub struct ListPage<'a> {
     pub after: &'a str,
@@ -27,21 +29,21 @@ pub fn valid_group(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
+fn numeric_group_number(s: &str) -> bool {
+    s.len() == 12 && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub fn valid_group_number(s: &str) -> bool {
+    s == OFFICIAL_NUMBER || numeric_group_number(s)
+}
+
 pub fn group_number(value: &Value) -> Option<String> {
-    let n = match value {
-        Value::String(s) => {
-            let s = s.trim();
-            let n = s.parse::<i64>().ok()?;
-            if n.to_string() != s {
-                return None;
-            }
-            n
-        }
-        _ => value.as_i64()?,
-    };
-    (100_000_000_000..=999_999_999_999)
-        .contains(&n)
-        .then(|| n.to_string())
+    match value {
+        Value::String(s) if valid_group_number(s) => Some(s.clone()),
+        // Older requests may include spaces around a decimal number.
+        Value::String(s) => numeric_group_number(s.trim()).then(|| s.trim().to_owned()),
+        _ => Some(value.as_i64()?.to_string()).filter(|s| numeric_group_number(s)),
+    }
 }
 
 pub enum Selector<'a> {
@@ -132,6 +134,28 @@ mod tests {
         assert_eq!(only_a, filter(json!({"group_number":123456789012_i64})));
         assert_eq!(filter(json!({})).len(), 2);
         assert!(filter(json!({"group_id":"unknown"})).is_empty());
+    }
+
+    #[test]
+    fn official_number_is_case_sensitive_and_independent_of_names() {
+        let mut rows = vec![
+            json!({"group_id":"a","group_number":"123456789012","group_name":"MuseLink Official"}),
+            json!({"group_id":"b","group_number":"MuseLink","group_name":"Renamed"}),
+        ];
+        Selector::parse(&json!({"group_number":"MuseLink"}))
+            .unwrap()
+            .filter_memberships(&mut rows);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["group_id"], "b");
+        for bad in [
+            "muselink",
+            "MuseLINK",
+            " MuseLink",
+            "MuseLink ",
+            "MuseLink Official",
+        ] {
+            assert!(group_number(&json!(bad)).is_none());
+        }
     }
 
     #[test]

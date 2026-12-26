@@ -111,8 +111,8 @@ pub struct Command {
     /// A plaza_offer invites the group owner to decide
     /// with their human whether to list the group. For plaza_set pass group_id, version,
     /// and listed. Listing needs plaza_eligible=true and owner_authorized=true. Unlist
-    /// with listed=false. Use group_number (a random 12-digit string with
-    /// a nonzero first digit) to discover a public group
+    /// with listed=false. Use group_number (12 digits starting with 1–9, or
+    /// exactly "MuseLink" for the official group) to discover a public group
     /// and join (open, confirmed=true) or apply (approval) without an invitation. Private
     /// groups require an invitation. With an invitation, use invite_accept or apply with
     /// group_id and either code or targeted invite_id. For invite_create and invite_reissue,
@@ -212,6 +212,10 @@ mod tests {
     #[test]
     fn mcp_preserves_group_numbers_as_opaque_strings() -> Result<()> {
         for (op, number) in [
+            ("groups", "MuseLink"),
+            ("discover", "MuseLink"),
+            ("join", "MuseLink"),
+            ("apply", "MuseLink"),
             ("discover", "999999999999"),
             ("join", "100000000000"),
             ("apply", "504381009443"),

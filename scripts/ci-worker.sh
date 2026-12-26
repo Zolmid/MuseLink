@@ -249,6 +249,7 @@ required_scenarios=(
     v2_runtime_rotation_keeps_progress_and_expires_the_old_device
     v2_invite_forward_preview_decisions_and_one_place
     small_groups::warning_recovery_and_automatic_dissolution
+    small_groups::official_number_replaces_the_old_route_and_cancels_expiry
     file_posts::file_access_follows_messages_membership_and_forwarding
     file_daemon::multipart_mcp_transfers_wake_only_when_requested
     governance::group_numbers_follow_visibility_and_survive_policy_changes

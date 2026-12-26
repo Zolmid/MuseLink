@@ -50,8 +50,16 @@ fn settings_receipt(mut answer: Value, previous: &Value, initial_listing: Option
     answer
 }
 
+// This number comes from the unique database projection, never a group name.
+pub(crate) fn mark_official(group: &mut Value) {
+    if group["group_number"] == muselink_auth::directory::OFFICIAL_NUMBER {
+        group["is_official"] = json!(true);
+    }
+}
+
 pub(crate) fn memberships(mut groups: Vec<Value>) -> Vec<Value> {
     for group in &mut groups {
+        mark_official(group);
         group["join_question"] = question::for_member(group);
         let eligible = plaza_eligible(group);
         group["plaza_eligible"] = json!(eligible);
@@ -96,7 +104,7 @@ fn plaza_set(tx: &mut Tx<'_>, info: &Value, version: i64) -> Result<Value> {
         )?;
     }
     Ok(json!({
-        "op":"plaza_set","group_id":tx.group,"group_number":info["group_number"],
+        "op":"plaza_set","group_id":tx.group,"group_number":info["public_number"],
         "version":version + i64::from(changed),"plaza_listed":listed,"plaza_eligible":eligible
     }))
 }
@@ -510,7 +518,7 @@ fn update(tx: &mut Tx<'_>, info: &Value, version: i64) -> Result<Value> {
         tx.broadcast("group_updated", event)?
     }
     Ok(settings_receipt(
-        json!({"op":"update","group_id":g,"version":version+1,"group_number":info["group_number"],"is_public":u8::from(public),"join_mode":join,"join_question":question.visible}),
+        json!({"op":"update","group_id":g,"version":version+1,"group_number":info["public_number"],"is_public":u8::from(public),"join_mode":join,"join_question":question.visible}),
         info,
         None,
     ))
@@ -799,7 +807,13 @@ mod tests {
             )?,
             free
         );
-        assert!(insert("three", json!([taken, free])).is_err());
+        assert!(
+            insert(
+                "three",
+                json!([taken, free, taken, free, taken, free, taken, free])
+            )
+            .is_err()
+        );
         assert_eq!(
             db.query_row("SELECT count(*) FROM chat_groups", [], |r| r
                 .get::<_, i64>(0))?,

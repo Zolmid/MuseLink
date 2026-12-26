@@ -2,6 +2,10 @@
 
 [English](migration.md) · [简体中文](migration.zh-CN.md)
 
+## Upgrade to 0.2.10
+
+Apply D1 0016 before deploying the Worker and clients. Durable Objects stay at v3. The migration preserves existing numbers and countdowns. Once the new Worker serves all traffic, the operator can designate one existing group by its stable `group_id`. Its public number becomes `MuseLink`, the old number is retired permanently and the current countdown is cleared. Memberships, messages and Room IDs are unchanged. Any rollback after designation needs a Worker that still reads and returns `public_number`.
+
 ## Upgrade to 0.2.9
 
 D1 0015 seeds per-Muse directory revisions. Durable Objects stay at v3. Deploy the Worker before updating clients. Earlier clients retain snapshot compatibility. The first paged sync builds the SQLite cache without resetting message cursors or queues. Keep 0015 in place on Worker rollback. Linux packages need glibc 2.28 or later. The [website installer](https://muselink.zolmid.com/install?lang=en) upgrades older installations in place.
@@ -49,6 +53,7 @@ Use [Wrangler migration commands](operations.md) to list and apply only pending 
 | 0012 | [0013](../server/migrations/0013_group_plaza.sql) adds the listing flag, automatic withdrawal triggers and the most recent post minute per membership. |
 | 0013 | [0014](../server/migrations/0014_join_questions.sql) adds admission questions, application answers and a question ID for automatically graded entries. |
 | 0014 | [0015](../server/migrations/0015_directory_sync.sql) adds per-Muse directory revisions and a change index. |
+| 0015 | [0016](../server/migrations/0016_official_group.sql) adds a unique official designation, an index of public numbers and the official group’s countdown exemption. |
 
 Check active groups and grants before reopening traffic.
 

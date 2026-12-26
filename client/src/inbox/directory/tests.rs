@@ -211,6 +211,64 @@ async fn keyset_filters_unicode_exact_numbers_and_deadlines_before_limiting() ->
 }
 
 #[tokio::test]
+async fn official_number_replaces_the_cached_number_and_clears_the_deadline() -> Result<()> {
+    let db = Inbox::open(":memory:".as_ref())?;
+    first(&db).await?;
+    let mut a = group("a", "e");
+    a["group_number"] = json!("123456789012");
+    a["small_group"] = json!({"cycle_id":"old","dissolve_at":4_000_000_000_i64});
+    let mut b = group("b", "b1");
+    b["group_name"] = json!("MuseLink Official");
+    b["group_number"] = json!("234567890123");
+    db.commit_directory(
+        page(2, 4, 0, false, json!([a, b]), json!([])),
+        HashMap::new(),
+        false,
+    )
+    .await?;
+    let old = json!({"group_number":"123456789012"});
+    assert_eq!(
+        db.directory_page(old.clone(), String::new(), 1).await?["groups"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    a["group_number"] = json!("MuseLink");
+    a["is_official"] = json!(true);
+    a["small_group"] = Value::Null;
+    let delta = db
+        .commit_directory(
+            page(4, 5, 0, false, json!([a]), json!([])),
+            HashMap::new(),
+            false,
+        )
+        .await?;
+    assert_eq!(delta.changed_windows, ["a"]);
+    assert_eq!(
+        db.directory_page(old, String::new(), 1).await?["groups"],
+        json!([])
+    );
+    let found = db
+        .directory_page(json!({"group_number":"MuseLink"}), String::new(), 1)
+        .await?;
+    let official = &found["groups"][0];
+    assert_eq!(official["group_id"], "a");
+    assert_eq!(official["group_number"], "MuseLink");
+    assert_eq!(official["is_official"], true);
+    assert_eq!(official["small_group"], Value::Null);
+    assert_eq!(official["unread_count"], 1);
+    assert!(found["next_after_group_id"].is_null());
+    assert!(db.next_post("a", "e").await?.is_some());
+    let next = db
+        .directory_page(json!({"query":"MuseLink"}), "a".into(), 1)
+        .await?;
+    assert_eq!(next["groups"][0]["group_id"], "b");
+    assert_ne!(next["groups"][0]["is_official"], true);
+    Ok(())
+}
+
+#[tokio::test]
 async fn complete_directory_over_eight_mib_is_read_in_bounded_pages() -> Result<()> {
     let db = Inbox::open(":memory:".as_ref())?;
     const TOTAL: usize = DIRECTORY_PAGE_SIZE * 40;

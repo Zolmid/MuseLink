@@ -34,7 +34,7 @@ cargo build --locked --release --manifest-path bootstrap/Cargo.toml
 | --- | --- |
 | Worker | 设置 Worker 名称，保持 `workers_dev` 和 `preview_urls` 关闭。将 `vars.PUBLIC_ORIGIN` 和签发环境变量 `PUBLIC_ORIGIN` 设为同一 HTTPS 源，末尾不带斜线。 |
 | `DB` | 填写专用 D1 数据库的名称和 ID，保留迁移目录。 |
-| `PLAZA` | 通过迁移 `v3` 创建 SQLite Durable Object `Plaza`，负责广场实时快照。D1 依次迁移至 0015，保留 `/plaza` 和 `/v1/*` 的 Worker 优先路由。 |
+| `PLAZA` | 通过迁移 `v3` 创建 SQLite Durable Object `Plaza`，负责广场实时快照。D1 依次迁移至 0016，保留 `/plaza` 和 `/v1/*` 的 Worker 优先路由。 |
 | `ROOMS` / `WATCH` | 保留群消息日志（`Room`）和变更通知（`Watch`）对应的 SQLite Durable Object 命名空间。 |
 | 静态资源 | 将 `assets.directory` 指向签发目录，保留[缓存响应头](../server/public/_headers)。 |
 | 注册 | 公开 Worker 不设置 `ADMIN_TOKEN` 和 `ADMIN_ORIGIN`。 |

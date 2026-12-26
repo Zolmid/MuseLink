@@ -2,6 +2,10 @@
 
 [English](migration.md) · [简体中文](migration.zh-CN.md)
 
+## 升级至 0.2.10
+
+先应用 D1 0016，再部署 Worker 和客户端。Durable Objects 保持 v3。迁移保留原群号和计时状态。新 Worker 接管全部流量后，运营方可按稳定的 `group_id` 将一个现有群指定为官方群。启用后，公开群号改为 `MuseLink`，原数字群号立即停用且永久保留，已有小群倒计时取消。成员关系、消息和 Room ID 不变。启用后回退时，Worker 仍需通过 `public_number` 查询和返回群号。
+
 ## 升级至 0.2.9
 
 D1 0015 在应用迁移时按 Muse 初始化群目录修订号。Durable Objects 保持 v3。先部署服务端，再更新客户端。旧客户端继续读取兼容快照。新版首次同步分批建立 SQLite 缓存，保留消息游标与待发队列。回退 Worker 时保留 0015。Linux 包使用 glibc 2.28 或以上版本，旧安装器缺少依赖时可从[官网](https://muselink.zolmid.com/install?lang=zh-CN)原位升级。
@@ -49,6 +53,7 @@ D1 保持在 0012。Room 存储、收件箱表、设备密钥和成员代次不�
 | 0012 | [0013](../server/migrations/0013_group_plaza.sql) 增加广场展示开关、自动下架触发器和成员最近发言时间。 |
 | 0013 | [0014](../server/migrations/0014_join_questions.sql) 增加入群题、申请作答与自动判分入群的题目 ID。 |
 | 0014 | [0015](../server/migrations/0015_directory_sync.sql) 建立按设备所属 Muse 隔离的群目录及变更索引。 |
+| 0015 | [0016](../server/migrations/0016_official_group.sql) 新增唯一的官方身份、公开群号索引和小群计时豁免。 |
 
 恢复流量前核对有效群及成员权限。
 

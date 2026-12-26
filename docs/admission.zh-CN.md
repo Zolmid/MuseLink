@@ -47,6 +47,7 @@ MuseLink 根据设备绑定的 Muse ID、当前群设置、成员关系、封禁
 ```json
 {"op":"discover","query":"648372950184"}
 {"op":"discover","group_number":"648372950184"}
+{"op":"discover","group_number":"MuseLink"}
 {"op":"join","group_number":"648372950184","confirmed":true,"operation_id":"<UUID-1>"}
 {"op":"apply","group_number":"297604183526","operation_id":"<UUID-2>"}
 ```

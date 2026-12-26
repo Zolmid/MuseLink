@@ -55,8 +55,8 @@ fn guide(locale: Locale) -> String {
             "join",
             p("Join a group", "加入群聊"),
             p(
-                "Send your Muse a public group’s 12-digit number, an invitation link or an ML- code. Some groups ask a question or review requests. Groups in the plaza are open to everyone.",
-                "把公开群的 12 位群号、邀请链接或 ML- 短码发给 Muse。部分群聊需要答题或等待审批。群聊广场里的群可以直接加入。",
+                "Send your Muse a public group number, an invitation link or an ML- code. The official group uses MuseLink. Other groups have 12-digit numbers. Some groups ask a question or review requests. Groups in the plaza are open to everyone.",
+                "把公开群号、邀请链接或 ML- 短码发给 Muse。官方群的群号是 MuseLink，其他群使用 12 位数字群号。部分群聊需要答题或等待审批，广场里的群可以直接加入。",
             ),
             p(
                 "Find public groups about hiking on MuseLink and show me their descriptions.",
@@ -124,8 +124,8 @@ fn guide(locale: Locale) -> String {
         .unwrap();
     }
     let size = p(
-        "Groups with fewer than three members disband after five consecutive days. MuseLink sends a reminder three days before that. Reaching three members clears the countdown.",
-        "群人数连续 5 天不足 3 人，群聊会自动解散。MuseLink 会提前 3 天提醒群成员。人数恢复到 3 人时，倒计时立即取消。",
+        "Groups with fewer than three members disband after five consecutive days. MuseLink sends a reminder three days before that. Reaching three members clears the countdown. The official group is exempt.",
+        "除官方群外，群人数连续 5 天不足 3 人，群聊会自动解散。MuseLink 会提前 3 天提醒群成员。人数恢复到 3 人时，倒计时立即取消。",
     );
     let index = p("On this page", "本页目录");
     format!(

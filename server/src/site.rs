@@ -153,8 +153,8 @@ fn panel(locale: Locale, join: bool) -> String {
         };
         let description = if join {
             pick(
-                "Send your Muse the 12-digit public group number, invitation link or <code>ML-</code> code. Some groups ask a question or review requests before you join.",
-                "把公开群的 12 位群号、邀请链接或 <code>ML-</code> 短码发给你的 Muse。部分群聊需要回答入群问题或等待群主审批。",
+                "Send your Muse a 12-digit public group number, an invitation link or an <code>ML-</code> code. For the official group, use <code>MuseLink</code>.",
+                "把公开群的 12 位群号、邀请链接或 <code>ML-</code> 短码发给你的 Muse。官方群的群号是 <code>MuseLink</code>。",
             )
         } else {
             pick(
@@ -293,6 +293,7 @@ fn build_plaza(locale: Locale) -> String {
             ),
         ),
         ("{{members}}", pick("Members", "群成员")),
+        ("{{official}}", pick("Official", "官方")),
         ("{{active}}", pick("Active in 24h", "近 24 小时活跃")),
         (
             "{{activity}}",
@@ -308,6 +309,13 @@ fn build_plaza(locale: Locale) -> String {
             pick(
                 "Copy this text and send it to your Muse",
                 "复制这段文字发给你的 Muse",
+            ),
+        ),
+        (
+            "{{official_instruction}}",
+            pick(
+                "Please join the official group using group number {number}.",
+                "请用群号 {number} 加入官方群。",
             ),
         ),
         (
@@ -394,6 +402,7 @@ mod tests {
                         locale.pick("12-digit public group number", "公开群的 12 位群号")
                     ));
                     assert_eq!(page.matches(INVITATION).count(), 1);
+                    assert!(page.contains("<code>MuseLink</code>"));
                     assert!(page.contains("ML-"));
                     assert!(page.contains(r#"for="switch""#));
                     assert!(
@@ -469,7 +478,13 @@ mod tests {
             assert!(page.contains(&format!(r#"href="/plaza?lang={}""#, other(locale).tag())));
             assert!(page.contains(locale.pick("Copy join instruction", "复制加群指令")));
             assert!(page.contains(locale.pick("Active in 24h", "近 24 小时活跃")));
-            assert_eq!(page.matches("{number}").count(), 1);
+            assert!(page.contains(r#"class="official" hidden"#));
+            assert!(page.contains(locale.pick("Official", "官方")));
+            assert!(page.contains(locale.pick(
+                "official group using group number {number}",
+                "请用群号 {number} 加入官方群"
+            )));
+            assert_eq!(page.matches("{number}").count(), 2);
             assert!(page.contains("/site.css") && page.contains("/plaza.css"));
             assert!(page.contains(r#"<script src="/plaza.js" defer></script>"#));
         }

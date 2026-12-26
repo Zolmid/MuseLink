@@ -224,7 +224,7 @@ pub async fn command(mut req: Request, env: &Env, locale: Locale) -> Result<Resp
                 one(
                     &db,
                     "SELECT group_id FROM live_groups
-                 WHERE group_number=? AND is_public=1",
+                 WHERE public_number=? AND is_public=1",
                     &[&n],
                 )
                 .await?
@@ -405,7 +405,7 @@ pub async fn in_room(
     if let Some(previous) = receipt(&db, actor, operation, &fingerprint).await? {
         return Ok(previous);
     }
-    let answer = match op {
+    let mut answer = match op {
         "file_start" | "file_complete" | "file_abort" | "file_pin" | "file_delete"
         | "file_forward" => crate::files::handle(env, hash, &mut tx).await?,
         "event_ack" => ack(&mut tx)?,
@@ -425,6 +425,9 @@ pub async fn in_room(
     if answer["op"] == "error" {
         return Ok(answer);
     }
+    if matches!(op, "update" | "plaza_set") {
+        lifecycle::mark_official(&mut answer);
+    }
     let cached = tx.receipt.as_ref().unwrap_or(&answer).to_string();
     // NULL fails the NOT NULL constraint, rolling back all changes on a
     // concurrent key rotation or expiry. Duplicate IDs roll back too.
@@ -443,12 +446,19 @@ pub async fn in_room(
     } else {
         group
     };
+    // A designation may retire the number after Room routing but before commit.
+    let requested_number = if matches!(op, "join" | "apply") {
+        group_number(&body["group_number"]).unwrap_or_default()
+    } else {
+        String::new()
+    };
     tx.sql(&format!("INSERT INTO operations(muse_id,operation_id,fingerprint,response)
         VALUES((SELECT muse_id FROM devices WHERE token_hash=?1 AND muse_id=?2
             AND revoked_at IS NULL AND unixepoch()<CAST(?6 AS INTEGER)
-            AND NOT EXISTS(SELECT 1 FROM small_group_windows WHERE group_id=?7 AND dissolve_at<=unixepoch())),
+            AND NOT EXISTS(SELECT 1 FROM small_group_windows WHERE group_id=?7 AND dissolve_at<=unixepoch())
+            AND (?8='' OR EXISTS(SELECT 1 FROM chat_groups WHERE group_id=?7 AND public_number=?8 AND is_public=1))),
             ?3,?4,{response}){returning}"),
-        &[hash,actor,operation,&fingerprint,&cached,&tx.deadline.unwrap_or(i64::MAX).to_string(),guard_group])?;
+        &[hash,actor,operation,&fingerprint,&cached,&tx.deadline.unwrap_or(i64::MAX).to_string(),guard_group,&requested_number])?;
     let committed = match db.batch(tx.batch).await {
         Ok(results) => results,
         Err(e) => {
@@ -592,7 +602,7 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
     }
     if op == "discover" {
         let after = field(body, "after_group_id");
-        let projection = "SELECT group_id,group_number,group_name,
+        let projection = "SELECT group_id,public_number AS group_number,group_name,
             description,is_public,join_mode,join_question,history_mode,history_count
             FROM live_groups
             WHERE is_public=1 AND group_id>?2";
@@ -604,7 +614,7 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
             Some(Selector::Number(number)) => {
                 rows(
                     db,
-                    &format!("{projection} AND group_number=?1"),
+                    &format!("{projection} AND public_number=?1"),
                     &[&number, after],
                 )
                 .await?
@@ -614,7 +624,7 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
                     db,
                     &format!(
                         "{projection} AND (instr(lower(group_name),lower(?1))
-               OR instr(lower(description),lower(?1)) OR group_id=?1 OR group_number=?1)
+               OR instr(lower(description),lower(?1)) OR group_id=?1 OR public_number=?1)
                ORDER BY group_id LIMIT 30"
                     ),
                     &[q, after],
@@ -623,6 +633,7 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
             }
         };
         for group in &mut groups {
+            lifecycle::mark_official(group);
             group["join_question"] = crate::question::public(group);
         }
         return Ok(json!({"op":op,"groups":groups}));
@@ -833,7 +844,11 @@ mod number_tests {
     }
 
     #[test]
-    fn number_lookup_accepts_decimal_numbers_and_canonical_text_only() {
+    fn number_lookup_accepts_allocated_numbers_and_the_official_identifier() {
+        assert_eq!(
+            group_number(&json!("MuseLink")).as_deref(),
+            Some("MuseLink")
+        );
         for input in [
             json!(578342963701_i64),
             json!("578342963701"),

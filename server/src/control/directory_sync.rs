@@ -9,7 +9,8 @@ use worker::{D1PreparedStatement, Result};
 const SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MEMBERSHIP: &str = "g.group_id,g.group_name,m.epoch,m.alias,m.notify,m.live_after,
     w.cycle_id,w.started_at,w.warn_at,w.dissolve_at";
-const PROFILE: &str = ",g.group_number,g.description,g.announcement,g.version,g.owner_muse_id,
+const PROFILE: &str =
+    ",g.public_number AS group_number,g.description,g.announcement,g.version,g.owner_muse_id,
     g.is_public,g.join_mode,g.join_question,g.plaza_listed,g.history_mode,
     g.history_count,g.member_invites,g.capacity,m.history_after,m.preference_version,
     CASE WHEN g.owner_muse_id=?1 THEN 'owner' ELSE 'member' END AS role,
@@ -41,7 +42,7 @@ pub(super) async fn list(tx: &Tx<'_>) -> Result<Value> {
             1
         }
         Selector::Number(number) => {
-            sql.push_str(" AND g.group_number=?3");
+            sql.push_str(" AND g.public_number=?3");
             args.push(number);
             1
         }

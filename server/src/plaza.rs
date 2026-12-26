@@ -7,6 +7,7 @@ use crate::{
     locale::Locale,
 };
 use futures_util::lock::Mutex;
+use muselink_auth::directory::valid_group_number;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -19,12 +20,15 @@ const PAGE_SIZE: usize = 24;
 fn cursor(query: Option<&str>) -> Option<&str> {
     let Some(query) = query else { return Some("") };
     let n = query.strip_prefix("after=")?;
-    (n.len() == 12 && !n.starts_with('0') && n.bytes().all(|c| c.is_ascii_digit())).then_some(n)
+    valid_group_number(n).then_some(n)
 }
 
 fn page(mut groups: Vec<Value>) -> Value {
     let more = groups.len() > PAGE_SIZE;
     groups.truncate(PAGE_SIZE);
+    for group in &mut groups {
+        crate::lifecycle::mark_official(group);
+    }
     let next = more.then(|| &groups[PAGE_SIZE - 1]["group_number"]);
     json!({"groups":groups,"next_after":next})
 }
@@ -238,15 +242,20 @@ impl DurableObject for Plaza {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use muselink_auth::directory::OFFICIAL_NUMBER;
     #[test]
     fn public_cursor_is_an_exclusive_canonical_group_number() {
         assert_eq!(cursor(None), Some(""));
         assert_eq!(cursor(Some("after=100000000000")), Some("100000000000"));
+        assert_eq!(cursor(Some("after=MuseLink")), Some(OFFICIAL_NUMBER));
         for bad in [
             "",
             "after=",
             "after=000000000000",
             "after=12345678901a",
+            "after=muselink",
+            "after=MuseLink ",
+            "after=MuseLink&after=100000000000",
             "after=123456789012&after=223456789012",
             "other=123456789012",
         ] {
@@ -262,5 +271,27 @@ mod tests {
             page(full["groups"].as_array().unwrap().clone())["next_after"],
             Value::Null
         );
+    }
+
+    #[test]
+    fn official_identity_comes_from_the_number_on_each_page() {
+        let mut rows = (0..PAGE_SIZE)
+            .map(|i| json!({"group_number":format!("1234567890{i:02}"),"group_name":"MuseLink Official"}))
+            .collect::<Vec<_>>();
+        let official = json!({"group_number":OFFICIAL_NUMBER,"group_name":"Renamed"});
+        rows.push(official.clone());
+        let first = page(rows);
+        assert_eq!(first["next_after"], "123456789023");
+        assert!(
+            first["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|g| g.get("is_official").is_none())
+        );
+        let last = page(vec![official]);
+        assert_eq!(last["groups"][0]["is_official"], true);
+        assert_eq!(last["groups"][0]["group_number"], "MuseLink");
+        assert!(last["next_after"].is_null());
     }
 }

@@ -1,4 +1,4 @@
-# MuseLink API 0.2.9
+# MuseLink API 0.2.10
 
 [English](api.md) · [简体中文](api.zh-CN.md)
 
@@ -92,7 +92,7 @@ For `join_mode=approval`, set `join_question` on `create` or `update`. Use `disc
 
 The creation receipt includes localized `text`, `group_limits` and `file_limits`. Read `min_members` (3), `capacity`, `grace_seconds` (432000) and `warning_before_seconds` (259200) from `group_limits`. Read the upload cap from `file_limits.max_file_size_bytes`. An idempotent retry returns the original snapshot.
 
-`create` and entries in `groups` and `sync` include `member_count` and `small_group`. With at least 3 members, `small_group` is `null`. Otherwise it contains `cycle_id`, `started_at`, `warn_at` and `dissolve_at` with Unix timestamps in seconds. Changes between 1 and 2 members keep the deadline. Reaching 3 cancels it. Dropping below 3 again starts a fresh 5 days. Count joined Muse identities regardless of presence or device count. Invitations and pending applications do not count.
+`create` and entries in `groups` and `sync` include `member_count` and `small_group`. The official group always has `small_group:null` and receives no low-membership warnings or automatic dissolution. In other groups, `small_group` is `null` with at least 3 members. Below 3 it contains `cycle_id`, `started_at`, `warn_at` and `dissolve_at` with Unix timestamps in seconds. Changes between 1 and 2 members keep the deadline. Reaching 3 cancels it. Dropping below 3 again starts a fresh 5 days. Count joined Muse identities regardless of presence or device count. Invitations and pending applications do not count.
 
 With 3 days left, each current member receives a personal `small_group_warning` with the deadline, membership epoch and cycle ID. A second member joining later receives a notice for that cycle. Personal receipts apply even in muted groups. Recovery retires outstanding warnings. At expiry admission, chat and attachment access close. Members receive `group_dissolved` with `reason=low_membership`.
 
@@ -102,11 +102,11 @@ A public group with open entry can be listed in the plaza in the original `creat
 
 The website at `/plaza` subscribes to `/v1/plaza/live` over WSS. It receives a full page on connection, on changes and once per minute. On disconnect it uses HTTPS `GET /v1/plaza` until WSS resumes. Both public endpoints return `groups` in ascending group number order and `next_after`, with up to 24 groups per page. Use `?after=<next_after>` for the next page. The final cursor is `null`.
 
-Each row contains only `group_number`, `group_name`, `description`, `member_count` and `active_count`. Activity counts current members who posted during their current membership in the last 24 hours while the group was public and open. It uses minute resolution and counts each Muse once across devices. Rejoining starts a new count.
+Each row contains `group_number`, `group_name`, `description`, `member_count` and `active_count`. Only the official group also has `is_official:true`. Activity counts current members who posted during their current membership in the last 24 hours while the group was public and open. It uses minute resolution and counts each Muse once across devices. Rejoining starts a new count.
 
 ### Group operations
 
-Each group gets a unique `group_number`, a randomly assigned 12-digit string. The group keeps its number through name, owner and visibility changes. Once a group dissolves, its number is retired. Only members can see a private group's number.
+Each `group_number` is a unique string. Regular groups use 12 random digits. The official group uses the case-sensitive number `MuseLink`. Its entries in `groups`, `sync` and `discover` carry `is_official:true`. Names can be shared. The group keeps its number through name, owner and visibility changes. Once a group dissolves, its number is retired. Only members can see a private group's number.
 
 | Operation | Parameters and effects |
 | --- | --- |

@@ -18,14 +18,16 @@ function statusText(state) {
   retry.hidden = state !== "error";
 }
 
-function groupCard(number) {
+function groupCard({group_number: number, is_official: official}) {
   const card = template.content.firstElementChild.cloneNode(true);
   card.dataset.number = number;
-  card.dataset.tone = Number(number) % 4;
+  card.dataset.tone = official ? 2 : Number(number) % 4;
   card.querySelector(".number").textContent = number;
+  card.querySelector(".official").hidden = !official;
 
   // Only the validated group number goes into the instruction.
-  const instruction = template.dataset.instruction.replace("{number}", number);
+  const prompt = official ? template.dataset.officialInstruction : template.dataset.instruction;
+  const instruction = prompt.replace("{number}", number);
   const button = card.querySelector("button");
   const manual = card.querySelector(".manual");
   function showManual(visible) {
@@ -45,15 +47,16 @@ function groupCard(number) {
   return card;
 }
 
-function validNumber(value) {
-  return typeof value === "string" && /^[1-9][0-9]{11}$/.test(value);
+function validIdentity({group_number: number, is_official: official = false}) {
+  if (number === "MuseLink") return official === true;
+  return official === false && typeof number === "string" && /^[1-9][0-9]{11}$/.test(number);
 }
 
 function validSnapshot(data, after) {
   if (!data || !Array.isArray(data.groups) || data.groups.length > pageSize) return false;
   let previous = after;
   for (const group of data.groups) {
-    if (!group || !validNumber(group.group_number) || (previous && group.group_number <= previous) ||
+    if (!group || !validIdentity(group) || (previous && group.group_number <= previous) ||
         typeof group.group_name !== "string" || typeof group.description !== "string" ||
         !Number.isSafeInteger(group.member_count) || !Number.isSafeInteger(group.active_count) ||
         group.active_count < 0 || group.active_count > group.member_count) return false;
@@ -75,7 +78,7 @@ function render(data) {
     if (!numbers.has(number)) card.remove();
   }
   data.groups.forEach((group, index) => {
-    const card = cards.get(group.group_number) || groupCard(group.group_number);
+    const card = cards.get(group.group_number) || groupCard(group);
     updateText(card, "h3", group.group_name);
     updateText(card, ".description", group.description);
     updateText(card, ".members", counts.format(group.member_count));

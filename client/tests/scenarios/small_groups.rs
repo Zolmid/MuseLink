@@ -120,6 +120,117 @@ mod small_groups {
 
     #[tokio::test]
     #[ignore = "requires disposable Wrangler state and scheduled events"]
+    async fn official_number_replaces_the_old_route_and_cancels_expiry() -> Result<()> {
+        let port = local_port()?;
+        let owner = register(port, "", "Creator").await?;
+        let guest = register(port, "", "Visitor").await?;
+        let created = admission_write(
+            port,
+            &owner,
+            json!({
+                "op":"create","group_name":"Community","is_public":true,"join_mode":"open",
+                "plaza_listed":true,"owner_authorized":true,
+                "official_number":"MuseLink","group_number":"MuseLink","is_official":true
+            }),
+        )
+        .await?;
+        let id = created["group_id"].as_str().context("group")?;
+        let retired = group_number(&created)?;
+        let window = window(&created, 1)?;
+        let db = local_database(id)?;
+        age(&db, id, window, 3 * DAY)?;
+        tick(port).await?;
+        ensure!(events(&snapshot(port, &owner).await?, WARNING).len() == 1);
+        let before = command(port, &owner, json!({"op":"sync","directory_after":0})).await?;
+        ensure!(before["groups"][0]["group_number"] == retired);
+        {
+            let db = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            assert_eq!(
+                db.execute(
+                    "UPDATE chat_groups SET official_number='MuseLink'
+                 WHERE group_id=? AND group_number=? AND official_number IS NULL",
+                    [id, retired],
+                )?,
+                1
+            );
+        }
+        let delta = command(
+            port,
+            &owner,
+            json!({"op":"sync","directory_after":before["directory_next"]}),
+        )
+        .await?;
+        let entry = &delta["groups"][0];
+        ensure!(entry["group_id"] == id && entry["group_number"] == "MuseLink");
+        ensure!(entry["is_official"] == true && entry["small_group"].is_null());
+        ensure!(events(&delta, WARNING).is_empty());
+        for op in ["discover", "groups"] {
+            for key in ["group_number", "query"] {
+                let find = |n| json!({"op":op,(key):n});
+                let old = command(port, &owner, find(retired)).await?;
+                ensure!(old["groups"] == json!([]));
+                let current = command(port, &owner, find("MuseLink")).await?;
+                ensure!(
+                    current["groups"][0]["group_id"] == id
+                        && current["groups"][0]["is_official"] == true
+                );
+            }
+        }
+        for op in ["join", "apply"] {
+            let bad = command(
+                port,
+                &guest,
+                write_op(json!({"op":op,"group_number":retired,"confirmed":true})),
+            )
+            .await?;
+            ensure!(bad["code"] == "invalid_group");
+        }
+        let url = format!("http://127.0.0.1:{port}/v1/plaza?after=999999999999");
+        let page: Value = http()?
+            .get(&url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        ensure!(
+            page["groups"][0]["is_official"] == true
+                && page["groups"][0]["group_number"] == "MuseLink"
+        );
+        let joined = admission_write(
+            port,
+            &guest,
+            json!({"op":"join","group_number":"MuseLink","confirmed":true}),
+        )
+        .await?;
+        ensure!(joined["status"] == "joined" && joined["group_id"] == id);
+        leave(port, &guest).await?;
+        tick(port).await?;
+        let current = snapshot(port, &owner).await?;
+        ensure!(
+            current["groups"][0]["small_group"].is_null() && events(&current, WARNING).is_empty()
+        );
+        let updated = admission_write(
+            port,
+            &owner,
+            json!({"op":"update","group_id":id,
+            "group_name":"Renamed","version":entry["version"]}),
+        )
+        .await?;
+        ensure!(updated["group_number"] == "MuseLink" && updated["is_official"] == true);
+        let ticket = admission_write(
+            port,
+            &owner,
+            json!({"op":"dissolve_prepare","group_id":id,"version":updated["version"]}),
+        )
+        .await?;
+        let closed=admission_write(port,&owner,json!({"op":"dissolve","group_id":id,"confirmation":ticket["confirmation"],"confirmed":true})).await?;
+        ensure!(closed["status"] == "dissolved");
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Wrangler state and scheduled events"]
     async fn warning_recovery_and_automatic_dissolution() -> Result<()> {
         let port = local_port()?;
         let owner = register(port, "", "Creator").await?;
@@ -248,11 +359,16 @@ mod small_groups {
         )
         .await?;
 
-        let session = matrix.verify(&owner, json!({
-            "op":"file_start","group_id":group,"name":"held.bin","size":1,
-            "sha256":format!("{}{}",Uuid::new_v4().simple(),Uuid::new_v4().simple()),
-            "mime":"application/octet-stream","detected_mime":"application/octet-stream"
-        })).await?;
+        let session = matrix
+            .verify(
+                &owner,
+                json!({
+                    "op":"file_start","group_id":group,"name":"held.bin","size":1,
+                    "sha256":format!("{}{}",Uuid::new_v4().simple(),Uuid::new_v4().simple()),
+                    "mime":"application/octet-stream","detected_mime":"application/octet-stream"
+                }),
+            )
+            .await?;
         let upload = session["upload_id"].as_str().context("upload")?;
         let sign = || json!({"op":"file_sign","upload_id":upload,"parts":[1]});
         ensure!(command(port, &owner, sign()).await?["urls"].is_array());
@@ -261,13 +377,27 @@ mod small_groups {
         age(&db, group, fresh, 5 * DAY)?;
         ensure!(command(port, &owner, sign()).await?["op"] == "error");
         ensure!(command(port, &third, preview()).await?["op"] == "error");
-        ensure!(command(port, &owner, json!({"op":"head","group_id":group})).await?["op"] == "error");
-        ensure!(command(port, &third, json!({"op":"discover","group_number":group_number(&created)?})).await?["groups"] == json!([]));
+        ensure!(
+            command(port, &owner, json!({"op":"head","group_id":group})).await?["op"] == "error"
+        );
+        ensure!(
+            command(
+                port,
+                &third,
+                json!({"op":"discover","group_number":group_number(&created)?})
+            )
+            .await?["groups"]
+                == json!([])
+        );
         ensure!(command(port, &third, write_op(join())).await?["op"] == "error");
-        tokio::try_join!(tick(port),tick(port))?;
+        tokio::try_join!(tick(port), tick(port))?;
         tick(port).await?;
         let cancelled = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)?
-            .query_row("SELECT cancelled FROM file_uploads WHERE upload_id=?", [upload], |r| r.get::<_,bool>(0))?;
+            .query_row(
+                "SELECT cancelled FROM file_uploads WHERE upload_id=?",
+                [upload],
+                |r| r.get::<_, bool>(0),
+            )?;
         ensure!(cancelled);
         for who in [&owner, &second] {
             let ended = snapshot(port, who).await?;
