@@ -1,0 +1,55 @@
+name = "muselink"
+main = "build/index.js"
+compatibility_date = "2026-04-01"
+
+# Minify the generated Wasm loader and preserve export names for DO classes.
+minify = true
+keep_names = true
+workers_dev = false
+preview_urls = false
+
+[build]
+command = "worker-build --release -- --locked"
+watch_dir = ["./src", "../auth/src"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "muselink"
+# Local development only. Replace with the provisioned D1 ID before deployment.
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "Room"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Room"]
+
+# Counters are approximate and scoped to one Cloudflare location.
+# Keep this ID unique within the account.
+[[ratelimits]]
+name = "LIMITER"
+namespace_id = "271905"
+simple = { limit = 100, period = 60 }
+
+[assets]
+directory = "./public"
+html_handling = "none"
+not_found_handling = "none"
+run_worker_first = ["/admin", "/admin/*", "/v1/*", "/groups/*", "/join", "/health"]
+
+# Guard unverified traffic at the edge, then apply a separate device budget.
+[[ratelimits]]
+name = "EDGE_LIMITER"
+namespace_id = "271906"
+simple = { limit = 600, period = 60 }
+
+[[durable_objects.bindings]]
+name = "WATCH"
+class_name = "Watch"
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["Watch"]

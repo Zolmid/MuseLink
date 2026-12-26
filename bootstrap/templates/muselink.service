@@ -1,0 +1,14 @@
+[Unit]
+Description=MuseLink daemon for this Muse runtime
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/muselink daemon %h/.config/muselink/config.toml
+UMask=0077
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

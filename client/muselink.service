@@ -1,0 +1,14 @@
+[Unit]
+Description=MuseLink daemon
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/muselink daemon %h/.config/muselink/config.toml
+UMask=0077
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

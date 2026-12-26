@@ -1,0 +1,766 @@
+//! Against disposable local Wrangler state only. Set MUSELINK_TEST_SERVER and
+//! MUSELINK_TEST_ADMIN, then cargo test --test local_cloudflare -- --ignored.
+#![cfg(unix)]
+
+use anyhow::{Context, Result, ensure};
+use futures_util::{SinkExt, TryStreamExt};
+use muselink_auth::DeviceKey;
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    io::{ErrorKind, Write},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tempfile::TempDir;
+use tokio::{
+    net::UnixStream,
+    time::{sleep, timeout},
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::{Message, client::IntoClientRequest, protocol::frame::coding::CloseCode},
+};
+use tokio_util::codec::{Framed, LinesCodec};
+use uuid::Uuid;
+
+fn local_port() -> Result<u16> {
+    // Derive every URL from a numeric port. Never send credentials to a supplied URL.
+    env::var("MUSELINK_TEST_SERVER")?
+        .trim_end_matches('/')
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|p| *p > 0)
+        .context("expected http://127.0.0.1:PORT")
+}
+
+fn http() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()?)
+}
+
+async fn register(port: u16, group: &str, name: &str) -> Result<TempDir> {
+    provision(port, group, name, "").await
+}
+
+async fn provision(port: u16, group: &str, name: &str, existing: &str) -> Result<TempDir> {
+    let origin = format!("http://127.0.0.1:{port}");
+    let admin = env::var("MUSELINK_TEST_ADMIN")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .context("missing MUSELINK_TEST_ADMIN")?;
+    let client = http()?;
+    let url = format!("{origin}/admin");
+    let page = client
+        .get(&url)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let (form_id, _) = page
+        .split_once(r#"name="form_id" value=""#)
+        .and_then(|(_, s)| s.split_once('"'))
+        .filter(|(v, _)| !v.is_empty())
+        .context("registration form missing form_id")?;
+    let submit = client.post(&url).header("Origin", origin).form(&[
+        ("form_id", form_id),
+        ("admin_token", admin.as_str()),
+        (
+            "action",
+            if existing.is_empty() {
+                "register"
+            } else {
+                "issue"
+            },
+        ),
+        ("muse_id", existing),
+        ("person_name", name),
+        ("muse_name", name),
+        ("group_id", group),
+        ("group_name", group),
+    ]);
+    let html = submit
+        .try_clone()
+        .context("form is not reusable")?
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let token = html
+        .split_once(r#"<code id="device-token">"#)
+        .and_then(|(_, s)| s.split_once("</code>"))
+        .map(|(s, _)| s)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .context("registration did not return a device token")?;
+    let repeated = submit.send().await?;
+    assert_eq!(repeated.status(), reqwest::StatusCode::CONFLICT);
+
+    let dir = tempfile::tempdir_in("/tmp")?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    let root = dir.path().display();
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dir.path().join("token"))?
+        .write_all(token.as_bytes())?;
+    let configured = if group.is_empty() {
+        String::new()
+    } else {
+        format!("groups = [\"{group}\"]")
+    };
+    fs::write(
+        dir.path().join("config.toml"),
+        format!(
+            r#"
+server = "ws://127.0.0.1:{port}"
+{configured}
+token_file = "{root}/token"
+socket_path = "{root}/bridge.sock"
+"#
+        ),
+    )?;
+    Ok(dir)
+}
+
+struct Daemon(Child, PathBuf);
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Daemon {
+    fn start(dir: &Path) -> Result<Self> {
+        let child = Command::new(env!("CARGO_BIN_EXE_muselink"))
+            .env_remove("MUSELINK_TEST_ADMIN")
+            .arg("daemon")
+            .arg(dir.join("config.toml"))
+            .spawn()?;
+        Ok(Self(child, dir.join("bridge.sock")))
+    }
+
+    // One request per connection, including a fresh connection for each ACK.
+    async fn request(&self, req: Value) -> Result<Value> {
+        timeout(Duration::from_secs(20), async {
+            loop {
+                let stream = match UnixStream::connect(&self.1).await {
+                    Ok(stream) => stream,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                        ) =>
+                    {
+                        sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                let mut lines = Framed::new(stream, LinesCodec::new_with_max_length(128 * 1024));
+                lines.send(req.to_string()).await?;
+                let reply: Value =
+                    serde_json::from_str(&lines.try_next().await?.context("missing reply")?)?;
+                if reply["code"] == "offline"
+                    || (req["op"] == "pull" && reply == json!({"op":"end","count":0}))
+                {
+                    sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                ensure!(reply["op"] != "error", "daemon error {}", reply["code"]);
+                if req["op"] == "pull" {
+                    assert_eq!(reply["op"], "msg");
+                    let end: Value =
+                        serde_json::from_str(&lines.try_next().await?.context("missing end")?)?;
+                    assert_eq!(end, json!({"op":"end","count":1}));
+                }
+                return Ok(reply);
+            }
+        })
+        .await
+        .with_context(|| format!("timed out waiting for {}", req["op"]))?
+    }
+
+    async fn hook_pull(&self) -> Result<Value> {
+        use tokio::io::AsyncWriteExt;
+        let mut cli = tokio::process::Command::new(env!("CARGO_BIN_EXE_muselink"))
+            .arg("request")
+            .env_remove("MUSELINK_TEST_ADMIN")
+            .env("MUSELINK_SOCKET", &self.1)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        cli.stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"op":"pull","limit":50}"#)
+            .await?;
+        let out = cli.wait_with_output().await?;
+        ensure!(out.status.success(), "hook pull failed");
+        let batch: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(batch["count"], 1);
+        ensure!(batch["receipt"].is_string(), "no receipt");
+        Ok(batch)
+    }
+
+    async fn receive(&self, posted: &Value, via_mcp: bool) -> Result<Value> {
+        let frame = self.request(json!({"op":"pull","limit":50})).await?;
+        let msg = &frame["data"];
+        assert_eq!(msg["msg_id"], posted["msg_id"]);
+        assert_eq!(msg["seq"], posted["seq"]);
+        let ack = if via_mcp {
+            timeout(
+                Duration::from_secs(10),
+                mcp_ack(&self.1, &msg["msg_id"], &Value::Null),
+            )
+            .await??
+        } else {
+            self.request(json!({"op":"ack","msg_ids":[msg["msg_id"]]}))
+                .await?
+        };
+        assert_eq!(ack, json!({"op":"acked","count":1}));
+        let unread = self.request(json!({"op":"unread_count"})).await?;
+        assert_eq!(unread["op"], "unread_count");
+        assert_eq!(unread["count"], 0);
+        Ok(msg.clone())
+    }
+}
+
+// Simulate a worker acknowledging the envelope delivered by a separate hook.
+async fn mcp_ack(socket: &Path, id: &Value, receipt: &Value) -> Result<Value> {
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_muselink"))
+        .arg("mcp")
+        .env_remove("MUSELINK_TEST_ADMIN")
+        .env("MUSELINK_SOCKET", socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let io = tokio::io::join(child.stdout.take().unwrap(), child.stdin.take().unwrap());
+    let mut rpc = Framed::new(io, LinesCodec::new_with_max_length(128 * 1024));
+    let mut result = Value::Null;
+    for req in [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2025-11-25","capabilities":{},
+            "clientInfo":{"name":"muselink-test","version":"1"}
+        }}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+            "name":"group_ack","arguments":{"msg_ids":[id],"receipt":receipt}
+        }}),
+    ] {
+        rpc.send(req.to_string()).await?;
+        if req["id"].is_null() {
+            continue;
+        }
+        let response: Value = serde_json::from_str(&rpc.try_next().await?.context("MCP exited")?)?;
+        assert_eq!(response["id"], req["id"]);
+        ensure!(
+            response["error"].is_null(),
+            "MCP call failed: {}",
+            req["method"]
+        );
+        result = response["result"].clone();
+        if req["id"] == 1 {
+            assert!(result["capabilities"]["tools"].is_object());
+        } else if req["id"] == 2 {
+            let tools = result["tools"].as_array().context("no MCP tools")?;
+            for name in [
+                "group_ack",
+                "group_pull",
+                "group_post",
+                "group_unread_count",
+                "group_members",
+            ] {
+                assert!(tools.iter().any(|tool| tool["name"] == name));
+            }
+        }
+    }
+    drop(rpc);
+    ensure!(child.wait().await?.success(), "MCP exited unsuccessfully");
+    ensure!(result["isError"] != true, "group_ack failed");
+    Ok(serde_json::from_str(
+        result["content"][0]["text"]
+            .as_str()
+            .context("missing MCP output")?,
+    )?)
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable local Wrangler server"]
+async fn two_devices_and_offline_replay() -> Result<()> {
+    let port = local_port()?;
+    let group = Uuid::new_v4().to_string();
+    let a = register(port, &group, "Alice").await?;
+    let b = register(port, &group, "Bob").await?;
+    let alice = Daemon::start(a.path())?;
+    let bob = Daemon::start(b.path())?;
+    let roster = bob
+        .request(json!({"op":"members","group_id":group}))
+        .await?;
+    assert_eq!(roster["op"], "members");
+    let members = roster["members"].as_array().context("missing members")?;
+    assert_eq!(members.len(), 2);
+    for name in ["Alice", "Bob"] {
+        assert!(members.iter().any(|m| m["muse_name"] == name));
+    }
+
+    let post = |text: &str| {
+        json!({"op":"post","data":{
+            "group_id":group,"client_msg_id":Uuid::new_v4().to_string(),"text":text
+        }})
+    };
+    let text = "  你好\nMuseLink  ";
+    let req = post(text);
+    let first = alice.request(req.clone()).await?;
+    assert_eq!(first["op"], "posted");
+    let echo = alice.receive(&first, false).await?;
+    assert_eq!(echo["text"], text);
+    assert_eq!(echo["group_id"], group);
+    assert_eq!(echo["origin"], "muse");
+    assert_eq!(echo["sender"]["muse_name"], "Alice");
+    assert_eq!(bob.receive(&first, true).await?, echo);
+
+    let retry = alice.request(req).await?;
+    assert_eq!(retry["op"], "posted");
+    assert_eq!(retry["msg_id"], first["msg_id"]);
+    assert_eq!(retry["seq"], first["seq"]);
+    drop(bob);
+    let second = alice.request(post("offline")).await?;
+    assert_eq!(second["op"], "posted");
+    assert_eq!(
+        second["seq"],
+        first["seq"].as_u64().context("missing seq")? + 1
+    );
+    let echo = alice.receive(&second, false).await?;
+    assert_eq!(echo["text"], "offline");
+    let restarted = Daemon::start(b.path())?;
+    assert_eq!(restarted.receive(&second, false).await?, echo);
+
+    // A worker can finish posting but stop before it acknowledges the trigger.
+    let reply = json!({"op":"post","data":{"group_id":group,"reply_to":second["msg_id"],"text":"received"}});
+    let posted = restarted.request(reply.clone()).await?;
+    assert_eq!(posted["seq"], 3);
+    let mut sender = restarted.receive(&posted, false).await?;
+    let mut recipient = alice.receive(&posted, false).await?;
+    assert_eq!(sender["replied_to_me"], false);
+    assert_eq!(recipient["replied_to_me"], true);
+    for key in ["replied_to_me", "epoch", "notify"] {
+        sender.as_object_mut().unwrap().remove(key);
+        recipient.as_object_mut().unwrap().remove(key);
+    }
+    assert_eq!(sender, recipient);
+    drop(restarted);
+    let worker = Daemon::start(b.path())?;
+    assert_eq!(worker.request(reply).await?, posted);
+    assert_eq!(
+        worker.request(json!({"op":"unread_count"})).await?["count"],
+        0
+    );
+    Ok(())
+}
+
+type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn next_json(ws: &mut Socket) -> Result<Value> {
+    let Message::Text(text) = ws.try_next().await?.context("closed before JSON")? else {
+        anyhow::bail!("expected a JSON message");
+    };
+    Ok(serde_json::from_str(&text)?)
+}
+
+async fn expect_policy_close(ws: &mut Socket) -> Result<()> {
+    let Some(Message::Close(Some(frame))) = ws.try_next().await? else {
+        anyhow::bail!("expected a policy close");
+    };
+    assert_eq!(frame.code, CloseCode::Policy);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable local Wrangler server"]
+async fn one_time_requests_and_session_bound_frames() -> Result<()> {
+    let port = local_port()?;
+    let group = Uuid::new_v4().to_string();
+    let device = register(port, &group, "One-time fixture").await?;
+    let key = DeviceKey::from_hex(&fs::read_to_string(device.path().join("token"))?)
+        .context("invalid test device key")?;
+    let origin = format!("http://127.0.0.1:{port}");
+    let authorization = |path: &str| -> Result<String> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+        let proof = key.http_proof(&origin, path, now, &Uuid::new_v4().to_string());
+        Ok(format!("MuseLink {proof}"))
+    };
+    let path = format!("/groups/{group}/members");
+    let request = http()?
+        .get(format!("{origin}{path}"))
+        .header("Authorization", authorization(&path)?);
+    let first = request
+        .try_clone()
+        .context("members request")?
+        .send()
+        .await?;
+    assert_eq!(first.status(), 200);
+    let members: Value = first.json().await?;
+    assert_eq!(
+        members["members"]
+            .as_array()
+            .context("missing members")?
+            .len(),
+        1
+    );
+    let repeated = request.send().await?;
+    assert!(matches!(repeated.status().as_u16(), 401 | 403 | 409));
+
+    let once = http()?
+        .get(format!("{origin}{path}"))
+        .header("Authorization", authorization(&path)?);
+    let (a, b) = tokio::try_join!(once.try_clone().unwrap().send(), once.send())?;
+    let mut statuses = [a.status().as_u16(), b.status().as_u16()];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 403]);
+
+    let subscribe = || async {
+        let path = format!("/groups/{group}/subscribe");
+        let mut request = format!("ws://127.0.0.1:{port}{path}").into_client_request()?;
+        let mut auth =
+            tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&authorization(&path)?)?;
+        auth.set_sensitive(true);
+        request.headers_mut().insert("Authorization", auth);
+        let (mut ws, _) = connect_async(request).await?;
+        let challenge = next_json(&mut ws).await?;
+        assert_eq!(challenge["type"], "challenge");
+        let session = challenge["session_id"]
+            .as_str()
+            .context("missing challenge")?;
+        Uuid::parse_str(session)?;
+        Ok::<_, anyhow::Error>((ws, session.to_owned()))
+    };
+    timeout(Duration::from_secs(25), async {
+        let (mut ws, session) = subscribe().await?;
+        let resume = json!({"type":"resume","since_seq":0}).to_string();
+        let start = key.sign_frame(&group, &session, 1, &resume);
+        ws.send(Message::text(start.clone())).await?;
+        assert_eq!(next_json(&mut ws).await?, json!({"type":"ready","seq":0}));
+        let payload = json!({"type":"post","client_msg_id":"fixture-1","text":"hello"}).to_string();
+        let post = key.sign_frame(&group, &session, 2, &payload);
+        ws.send(Message::text(post.clone())).await?;
+        let only = next_json(&mut ws).await?;
+        assert_eq!(only["seq"], 1);
+        assert_eq!(only["text"], "hello");
+        let receipt = next_json(&mut ws).await?;
+        assert_eq!(receipt["type"], "posted");
+        assert_eq!(receipt["msg_id"], only["msg_id"]);
+        let changed =
+            json!({"type":"post","client_msg_id":"fixture-1","text":"different"}).to_string();
+        ws.send(Message::text(key.sign_frame(&group, &session, 3, &changed)))
+            .await?;
+        assert_eq!(next_json(&mut ws).await?["code"], "id_conflict");
+        ws.send(Message::text(post)).await?;
+        expect_policy_close(&mut ws).await?;
+
+        // Both sessions expect counter 1 for resume. Only the session ID differs.
+        let (mut other, fresh) = subscribe().await?;
+        assert_ne!(fresh, session);
+        other.send(Message::text(start)).await?;
+        expect_policy_close(&mut other).await?;
+
+        // A new signed resume must return exactly the one committed envelope.
+        let (mut check, fresh) = subscribe().await?;
+        check
+            .send(Message::text(key.sign_frame(&group, &fresh, 1, &resume)))
+            .await?;
+        assert_eq!(next_json(&mut check).await?, only);
+        assert_eq!(
+            next_json(&mut check).await?,
+            json!({"type":"ready","seq":1})
+        );
+        check.close(None).await?;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+#[ignore = "requires local Wrangler and waits for the actual 120-second wake timeout"]
+async fn interrupted_worker_redelivery() -> Result<()> {
+    let port = local_port()?;
+    let group = Uuid::new_v4().to_string();
+    let dir = register(port, &group, "Recovery").await?;
+    let daemon = Daemon::start(dir.path())?;
+    let send = |text: &str| {
+        json!({"op":"post","data":{
+            "group_id":group, "client_msg_id":Uuid::new_v4().to_string(), "text":text
+        }})
+    };
+    let first = daemon.request(send("before interruption")).await?;
+    let pending = daemon.hook_pull().await?;
+    assert_eq!(pending["messages"][0]["msg_id"], first["msg_id"]);
+    drop(daemon);
+    let daemon = Daemon::start(dir.path())?;
+    assert_eq!(
+        daemon.request(json!({"op":"unread_count"})).await?["count"],
+        1
+    );
+    let second = daemon.request(send("after restart")).await?;
+    // Only the second message may be claimed while the first is inflight.
+    let newer = daemon.request(json!({"op":"pull","limit":50})).await?;
+    assert_eq!(newer["data"]["msg_id"], second["msg_id"]);
+    assert_eq!(
+        daemon
+            .request(json!({"op":"ack","msg_ids":[second["msg_id"]]}))
+            .await?["count"],
+        1
+    );
+    // One owner needs longer than a wake lease to decide. Their notification
+    // has been presented and ACKed, but the invitation must remain actionable.
+    let wait_a = register(port, "", "A").await?;
+    let wait_b = register(port, "", "B").await?;
+    let target = command(port, &wait_b, json!({"op":"groups"})).await?;
+    let group = command(
+        port,
+        &wait_a,
+        write_op(json!({"op":"create","group_name":"等待审批"})),
+    )
+    .await?;
+    let invite=command(port,&wait_a,write_op(json!({"op":"invite_create","group_id":group["group_id"],"target_muse_id":target["muse_id"]}))).await?;
+    let waiting = Daemon::start(wait_b.path())?;
+    waiting.request(json!({"op":"sync"})).await?;
+    let notice = waiting.hook_pull().await?;
+    assert_eq!(notice["messages"][0]["invite_id"], invite["invite_id"]);
+    assert_eq!(waiting.request(json!({"op":"ack","msg_ids":[notice["messages"][0]["msg_id"]],"receipt":notice["receipt"]})).await?["count"],1);
+    sleep(Duration::from_secs(121)).await;
+    assert_eq!(
+        waiting.request(json!({"op":"unread_count"})).await?["count"],
+        0
+    );
+    assert_eq!(
+        waiting.request(json!({"op":"pending"})).await?["items"][0]["invite_id"],
+        invite["invite_id"]
+    );
+    let joined=waiting.request(write_op(json!({"op":"invite_accept","group_id":group["group_id"],"invite_id":invite["invite_id"]}))).await?;
+    assert_eq!(joined["status"], "joined");
+    let redelivered = daemon.hook_pull().await?;
+    assert_eq!(redelivered["messages"], pending["messages"]);
+    assert_ne!(redelivered["receipt"], pending["receipt"]);
+    let ack =
+        |batch: &Value| json!({"op":"ack","msg_ids":[first["msg_id"]],"receipt":batch["receipt"]});
+    assert_eq!(daemon.request(ack(&pending)).await?["count"], 0);
+    assert_eq!(
+        daemon
+            .request(json!({"op":"ack","msg_ids":[first["msg_id"]]}))
+            .await?["count"],
+        0
+    );
+    assert_eq!(
+        mcp_ack(&daemon.1, &first["msg_id"], &redelivered["receipt"]).await?["count"],
+        1
+    );
+    assert_eq!(
+        daemon
+            .request(json!({"op":"ack","msg_ids":[first["msg_id"]]}))
+            .await?["count"],
+        0
+    );
+    let third = daemon.request(send("after idle")).await?;
+    assert_eq!(third["seq"], 3);
+    daemon.receive(&third, false).await?;
+    Ok(())
+}
+
+fn write_op(mut req: Value) -> Value {
+    req["operation_id"] = json!(Uuid::new_v4().to_string());
+    req
+}
+
+fn signed(port: u16, dir: &TempDir, body: &Value) -> Result<reqwest::RequestBuilder> {
+    let key = DeviceKey::from_hex(&fs::read_to_string(dir.path().join("token"))?)
+        .context("invalid fixture")?;
+    let origin = format!("http://127.0.0.1:{port}");
+    let path = "/v1/command";
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+    let bytes = serde_json::to_vec(body)?;
+    let proof = key.post_proof(&origin, path, now, &Uuid::new_v4().to_string(), &bytes);
+    Ok(http()?
+        .post(format!("{origin}{path}"))
+        .header("Authorization", format!("MuseLink {proof}"))
+        .header("Content-Type", "application/json")
+        .body(bytes))
+}
+
+async fn command(port: u16, dir: &TempDir, body: Value) -> Result<Value> {
+    let r = signed(port, dir, &body)?.send().await?;
+    ensure!(
+        r.status().is_success(),
+        "{} failed with {}",
+        body["op"],
+        r.status()
+    );
+    Ok(r.json().await?)
+}
+
+impl Daemon {
+    async fn raw(&self, req: Value) -> Result<Value> {
+        timeout(Duration::from_secs(20), async {
+            loop {
+                match UnixStream::connect(&self.1).await {
+                    Ok(stream) => {
+                        let mut lines =
+                            Framed::new(stream, LinesCodec::new_with_max_length(128 * 1024));
+                        lines.send(req.to_string()).await?;
+                        return Ok(serde_json::from_str(
+                            &lines.try_next().await?.context("empty reply")?,
+                        )?);
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                        ) =>
+                    {
+                        sleep(Duration::from_millis(40)).await
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        })
+        .await?
+    }
+}
+
+include!("scenarios/invites.rs");
+
+include!("scenarios/chat.rs");
+
+include!("scenarios/governance.rs");
+
+#[tokio::test]
+#[ignore = "local Wrangler only, copies an isolated, stopped test daemon"]
+async fn v2_runtime_rotation_keeps_progress_and_expires_the_old_device() -> Result<()> {
+    let port = local_port()?;
+    let old = register(port, "", "VM1").await?;
+    let guest = register(port, "", "Guest").await?;
+    let owner = Daemon::start(old.path())?;
+    let account = owner.request(json!({"op":"groups"})).await?;
+    let group = owner
+        .request(write_op(json!({"op":"create","group_name":"换机"})))
+        .await?;
+    let grant = command(
+        port,
+        &guest,
+        write_op(json!({"op":"create","group_name":"未决"})),
+    )
+    .await?;
+    let invitation=command(port,&guest,write_op(json!({"op":"invite_create","group_id":grant["group_id"],"target_muse_id":account["muse_id"]}))).await?;
+    owner.request(json!({"op":"sync"})).await?;
+    let notice = owner.hook_pull().await?;
+    let event = &notice["messages"][0]["msg_id"];
+    assert_eq!(notice["messages"][0]["invite_id"], invitation["invite_id"]);
+    owner
+        .request(json!({"op":"ack","msg_ids":[event],"receipt":notice["receipt"]}))
+        .await?;
+    let sent=owner.request(json!({"op":"post","data":{"group_id":group["group_id"],"text":"resume","client_msg_id":"checkpoint"}})).await?;
+    let before = owner.hook_pull().await?;
+    assert_eq!(before["messages"][0]["msg_id"], sent["msg_id"]);
+    drop(owner);
+    let target = provision(port, "", "", account["muse_id"].as_str().unwrap()).await?;
+    let expired = signed(
+        port,
+        &old,
+        &write_op(json!({"op":"leave","group_id":group["group_id"],"epoch":group["epoch"]})),
+    )?
+    .send()
+    .await?;
+    assert_eq!(expired.status(), 403);
+    fs::copy(
+        old.path().join("inbox.sqlite3"),
+        target.path().join("inbox.sqlite3"),
+    )?;
+    let out = Command::new(env!("CARGO_BIN_EXE_muselink"))
+        .env_remove("MUSELINK_TEST_ADMIN")
+        .arg("recover")
+        .arg(target.path().join("config.toml"))
+        .output()?;
+    ensure!(out.status.success(), "recover failed");
+    let recovered = Daemon::start(target.path())?;
+    recovered.request(json!({"op":"sync"})).await?;
+    let after = recovered.hook_pull().await?;
+    assert_eq!(after["messages"], before["messages"]);
+    assert_ne!(after["receipt"], before["receipt"]);
+    for (r, n) in [(&before, 0), (&after, 1)] {
+        assert_eq!(
+            recovered
+                .request(json!({"op":"ack","msg_ids":[sent["msg_id"]],"receipt":r["receipt"]}))
+                .await?["count"],
+            n
+        );
+    }
+    assert_eq!(
+        recovered.request(json!({"op":"pending"})).await?["items"][0]["invite_id"],
+        invitation["invite_id"]
+    );
+    assert_eq!(
+        recovered.request(json!({"op":"unread_count"})).await?["count"],
+        0
+    );
+    Ok(())
+}
+
+include!("scenarios/replay.rs");
+
+#[tokio::test]
+#[ignore = "local Wrangler only"]
+async fn v2_watch_zero_group_gets_private_hint_and_automatic_delivery() -> Result<()> {
+    let port = local_port()?;
+    let a = register(port, "", "A").await?;
+    let b = register(port, "", "B").await?;
+    let owner = Daemon::start(a.path())?;
+    let guest = Daemon::start(b.path())?;
+    let group = owner
+        .request(write_op(json!({"op":"create","group_name":"Watch"})))
+        .await?;
+    let me = guest.request(json!({"op":"groups"})).await?;
+    assert_eq!(me["groups"], json!([]));
+    let key = DeviceKey::from_hex(&fs::read_to_string(b.path().join("token"))?).unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+    let proof = key.http_proof(
+        &format!("http://127.0.0.1:{port}"),
+        "/v1/watch",
+        now,
+        &Uuid::new_v4().to_string(),
+    );
+    let mut req = format!("ws://127.0.0.1:{port}/v1/watch").into_client_request()?;
+    req.headers_mut()
+        .insert("Authorization", format!("MuseLink {proof}").parse()?);
+    let (mut watch, _) = connect_async(req).await?;
+    assert_eq!(next_json(&mut watch).await?, json!({"type":"changed"}));
+    sleep(Duration::from_millis(600)).await;
+    let start = std::time::Instant::now();
+    let invite=owner.request(write_op(json!({"op":"invite_create","group_id":group["group_id"],"target_muse_id":me["muse_id"]}))).await?;
+    assert_eq!(
+        timeout(Duration::from_secs(4), next_json(&mut watch)).await??,
+        json!({"type":"changed"})
+    );
+    let msg = timeout(
+        Duration::from_secs(4),
+        guest.request(json!({"op":"pull","personal_only":true,"limit":1})),
+    )
+    .await??;
+    assert_eq!(msg["data"]["invite_id"], invite["invite_id"]);
+    eprintln!(
+        "watch to personal queue including write {} ms",
+        start.elapsed().as_millis()
+    );
+    Ok(())
+}

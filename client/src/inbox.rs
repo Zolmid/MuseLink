@@ -1,0 +1,955 @@
+//! The cursor survives local ACK. Each group advances only after the complete
+//! next envelope and its cursor have committed in the same transaction.
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Clone)]
+pub struct Inbox(Arc<Mutex<Connection>>);
+
+#[derive(Clone, Deserialize)]
+pub struct Membership {
+    pub group_id: String,
+    pub group_name: String,
+    pub epoch: String,
+    pub live_after: i64,
+    pub alias: Option<String>,
+    pub notify: String,
+}
+
+#[derive(Deserialize)]
+pub struct Snapshot {
+    pub muse_id: String,
+    pub groups: Vec<Membership>,
+    pub events: Vec<Value>,
+    pub more: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Filter {
+    pub personal_only: bool,
+    pub wake_only: bool,
+}
+
+// Reserve headroom for hook framing in addition to the compact JSON wrapper.
+const MAX_PAYLOAD: usize = 64 * 1024 - 256;
+
+#[derive(Debug)]
+pub struct OversizedEnvelope;
+
+impl std::fmt::Display for OversizedEnvelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Envelope exceeds the wake payload budget")
+    }
+}
+
+impl std::error::Error for OversizedEnvelope {}
+
+fn cursor(db: &Connection, group: &str) -> Result<i64> {
+    Ok(db
+        .query_row(
+            "SELECT seq FROM cursors WHERE group_id=?1",
+            [group],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0))
+}
+
+impl Inbox {
+    pub fn open(path: &Path) -> Result<Self> {
+        let db = Connection::open(path)?;
+        db.execute_batch(
+            "PRAGMA journal_mode=DELETE;
+             PRAGMA synchronous=FULL;
+             PRAGMA secure_delete=ON;
+             CREATE TABLE IF NOT EXISTS identity(
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                origin TEXT NOT NULL, device TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS cursors(group_id TEXT PRIMARY KEY, seq INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS inbox(
+                group_id TEXT NOT NULL, seq INTEGER NOT NULL, msg_id TEXT PRIMARY KEY,
+                envelope TEXT NOT NULL, enqueued_at INTEGER NOT NULL DEFAULT (unixepoch()),
+                inflight_since INTEGER, receipt TEXT, UNIQUE(group_id, seq)
+             );
+             CREATE INDEX IF NOT EXISTS inbox_order ON inbox(seq,group_id);
+             CREATE TABLE IF NOT EXISTS account(
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                muse_id TEXT NOT NULL, seq INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS subscriptions(
+                group_id TEXT PRIMARY KEY, epoch TEXT NOT NULL,
+                alias TEXT, notify TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS personal_inbox(
+                seq INTEGER PRIMARY KEY, msg_id TEXT NOT NULL UNIQUE,
+                envelope TEXT NOT NULL, enqueued_at INTEGER NOT NULL DEFAULT (unixepoch()),
+                inflight_since INTEGER, receipt TEXT
+             );
+             CREATE TABLE IF NOT EXISTS event_ack_outbox(
+                operation_id TEXT PRIMARY KEY, event_ids TEXT NOT NULL
+             );",
+        )?;
+        let has_receipt: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('inbox') WHERE name='receipt')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_receipt {
+            db.execute("ALTER TABLE inbox ADD COLUMN receipt TEXT", [])?;
+        }
+        Ok(Self(Arc::new(Mutex::new(db))))
+    }
+
+    // Never reinterpret an existing queue under a new origin or signing key.
+    pub async fn bind_identity(&self, origin: String, device: String) -> Result<()> {
+        self.with(move |db| {
+            let tx = db.transaction()?;
+            let previous: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT origin,device FROM identity WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((old_origin, old_device)) = previous {
+                ensure!(
+                    old_origin == origin && old_device == device,
+                    "queue belongs to another server or device; use a different socket directory"
+                );
+            } else {
+                let empty: bool = tx.query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM cursors) AND NOT EXISTS(SELECT 1 FROM inbox)
+                        AND NOT EXISTS(SELECT 1 FROM account)
+                        AND NOT EXISTS(SELECT 1 FROM personal_inbox)
+                        AND NOT EXISTS(SELECT 1 FROM event_ack_outbox)",
+                    [],
+                    |row| row.get(0),
+                )?;
+                ensure!(
+                    empty,
+                    "unbound legacy queue; use a different socket directory"
+                );
+                tx.execute(
+                    "INSERT INTO identity VALUES(1,?1,?2)",
+                    params![origin, device],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn recovery_source(&self, origin: String) -> Result<(String, String)> {
+        self.with(move |db| {
+            db.query_row(
+                "SELECT i.device,a.muse_id FROM identity i JOIN account a USING(singleton)
+                 WHERE i.origin=?",
+                [origin], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).context("no verified Muse on this origin; restore a trusted v0.2 snapshot or use a fresh directory")
+        }).await
+    }
+
+    // Called only under the exclusive daemon lock after authenticated
+    // recovery_check proves same account and revocation of the previous key.
+    pub async fn recover_identity(
+        &self,
+        origin: String,
+        previous: String,
+        next: String,
+        muse: String,
+    ) -> Result<()> {
+        self.with(move |db| {
+            let tx = db.transaction()?;
+            ensure!(previous != next, "device already bound");
+            ensure!(
+                tx.execute(
+                    "UPDATE identity SET device=? WHERE origin=? AND device=?
+                 AND EXISTS(SELECT 1 FROM account WHERE muse_id=?)
+                 AND NOT EXISTS(SELECT 1 FROM event_ack_outbox)",
+                    params![next, origin, previous, muse],
+                )? == 1,
+                "recovery snapshot changed or local acknowledgements remain"
+            );
+            // Replay only notifications not already acknowledged at the service.
+            // Keep live cursors and group rows for the normal epoch reconciliation.
+            tx.execute("DELETE FROM personal_inbox", [])?;
+            tx.execute("UPDATE account SET seq=0", [])?;
+            tx.execute("UPDATE inbox SET inflight_since=NULL,receipt=NULL", [])?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn with<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let db = self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = db
+                .lock()
+                .map_err(|_| anyhow::anyhow!("inbox unavailable"))?;
+            op(&mut guard)
+        })
+        .await?
+    }
+
+    pub async fn cursor(&self, group: &str) -> Result<i64> {
+        let group = group.to_owned();
+        self.with(move |db| cursor(db, &group)).await
+    }
+
+    pub async fn personal_cursor(&self) -> Result<Option<i64>> {
+        self.with(|db| {
+            Ok(db
+                .query_row("SELECT seq FROM account", [], |row| row.get(0))
+                .optional()?)
+        })
+        .await
+    }
+
+    // Only v0.1 legacy memberships may inherit a cursor without an epoch.
+    pub async fn has_legacy_cursor(&self, group: &str) -> Result<bool> {
+        let group = group.to_owned();
+        self.with(move |db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM cursors WHERE group_id=?)",
+                [group],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+    }
+
+    // Change membership and fence the old sockets in the same transaction.
+    // Any already scheduled enqueue either gets purged here or sees the new epoch.
+    pub async fn reconcile(&self, snapshot: Snapshot, heads: HashMap<String, i64>) -> Result<()> {
+        self.with(move |db| {
+            let tx = db.transaction()?;
+            ensure!(!snapshot.muse_id.is_empty(), "missing Muse identity");
+            let account: Option<(String,i64)> = tx.query_row(
+                "SELECT muse_id,seq FROM account", [], |row| Ok((row.get(0)?,row.get(1)?))
+            ).optional()?;
+            let first = account.is_none();
+            let mut cursor = match account {
+                Some((muse, seq)) => {
+                    ensure!(muse == snapshot.muse_id, "Muse identity changed");
+                    seq
+                }
+                None => 0,
+            };
+            let mut old: HashMap<String,String> = tx
+                .prepare("SELECT group_id,epoch FROM subscriptions")?
+                .query_map([], |row| Ok((row.get(0)?,row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            for group in snapshot.groups {
+                let id = &group.group_id;
+                ensure!(!id.is_empty() && !group.epoch.is_empty() && group.live_after >= 0,
+                    "invalid membership");
+                ensure!(matches!(group.notify.as_str(), "all" | "mentions" | "mute"),
+                    "invalid preference");
+                let previous = old.remove(id);
+                let inherit = previous.as_ref() == Some(&group.epoch)
+                    || (first && group.epoch == "legacy" && !heads.contains_key(id));
+                if !inherit {
+                    tx.execute("DELETE FROM inbox WHERE group_id=?1", [id])?;
+                    tx.execute("DELETE FROM cursors WHERE group_id=?1", [id])?;
+                }
+                if first && inherit {
+                    // v0.1 envelopes lack the send-time name. Record the first
+                    // verified name once without claiming historical accuracy.
+                    tx.execute(
+                        "UPDATE inbox SET envelope=json_set(envelope,'$.group_name',?,
+                            '$.group_name_source','legacy_snapshot')
+                         WHERE group_id=? AND json_type(envelope,'$.group_name') IS NULL",
+                        params![group.group_name,id])?;
+                }
+                let start = heads.get(id).copied().unwrap_or(group.live_after);
+                ensure!(start >= group.live_after, "invalid recovery cursor");
+                tx.execute(
+                    "INSERT INTO cursors VALUES(?1,?2) ON CONFLICT(group_id)
+                     DO UPDATE SET seq=excluded.seq WHERE seq<excluded.seq",
+                    params![id,start])?;
+                tx.execute("DELETE FROM inbox WHERE group_id=? AND seq<=?",
+                    params![id,group.live_after])?;
+                tx.execute(
+                    "INSERT INTO subscriptions VALUES(?1,?2,?3,?4) ON CONFLICT(group_id) DO UPDATE SET
+                       epoch=excluded.epoch, alias=excluded.alias, notify=excluded.notify
+                     WHERE epoch!=excluded.epoch OR alias IS NOT excluded.alias OR notify!=excluded.notify",
+                    params![id, group.epoch,group.alias,group.notify])?;
+            }
+            for id in old.keys() {
+                tx.execute("DELETE FROM subscriptions WHERE group_id=?", [id])?;
+            }
+            // This also discards rows from an old installation whose membership
+            // was already revoked when v0.2 first contacted the service.
+            tx.execute("DELETE FROM inbox WHERE group_id NOT IN (SELECT group_id FROM subscriptions)", [])?;
+            tx.execute("DELETE FROM cursors WHERE group_id NOT IN (SELECT group_id FROM subscriptions)", [])?;
+            for mut ev in snapshot.events {
+                let seq = ev["seq"].as_i64().context("missing event sequence")?;
+                ensure!(Some(seq) == cursor.checked_add(1), "personal sequence gap");
+                cursor = seq;
+                if ev["acked"] == true {
+                    // Tombstones preserve continuity when restoring on a new VM.
+                    continue;
+                }
+                ensure!(ev["kind"] == "system" && ev["subtype"].is_string()
+                    && ev["msg_id"] == ev["event_id"], "invalid personal event");
+                ev["scope"] = json!("personal");
+                let id = ev["msg_id"].as_str().filter(|s| !s.is_empty()).context("missing event ID")?;
+                let raw = ev.to_string();
+                ensure!(raw.len() + 128 <= MAX_PAYLOAD, OversizedEnvelope);
+                tx.execute("INSERT INTO personal_inbox(seq,msg_id,envelope) VALUES(?,?,?)",
+                    params![seq,id,raw])?;
+            }
+            tx.execute("INSERT INTO account VALUES(1,?,?) ON CONFLICT(singleton)
+                DO UPDATE SET seq=excluded.seq WHERE seq!=excluded.seq", params![snapshot.muse_id,cursor])?;
+            tx.commit()?;
+            Ok(())
+        }).await
+    }
+
+    pub async fn group_counts(&self, mut response: Value) -> Result<Value> {
+        self.with(move |db| {
+            let mut counts = db.prepare(
+                "SELECT count(*), count(*) FILTER(WHERE json_extract(envelope,'$.mentioned')=1),
+                     EXISTS(SELECT 1 FROM personal_inbox WHERE json_extract(envelope,'$.group_id')=?1
+                           AND json_extract(envelope,'$.subtype')='announcement_changed')
+                 FROM inbox WHERE group_id=?1 AND
+                     EXISTS(SELECT 1 FROM subscriptions WHERE group_id=?1 AND epoch=?2)",
+            )?;
+            for group in response["groups"]
+                .as_array_mut()
+                .context("missing groups")?
+            {
+                let (unread, mentions, changed): (i64, i64, bool) = counts.query_row(
+                    params![group["group_id"].as_str(), group["epoch"].as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                group["unread_count"] = json!(unread);
+                group["mention_count"] = json!(mentions);
+                group["announcement_changed"] = json!(changed);
+            }
+            Ok(response)
+        })
+        .await
+    }
+
+    #[cfg(test)]
+    pub async fn enqueue(&self, group: &str, msg: Value) -> Result<i64> {
+        self.store(group, None, msg).await
+    }
+
+    pub async fn enqueue_live(&self, group: &str, epoch: &str, msg: Value) -> Result<i64> {
+        ensure!(
+            msg["epoch"] == epoch && msg["delivery"] == "realtime",
+            "invalid delivery"
+        );
+        self.store(group, Some(epoch.to_owned()), msg).await
+    }
+
+    async fn store(&self, group: &str, epoch: Option<String>, msg: Value) -> Result<i64> {
+        let group = group.to_owned();
+        self.with(move |db| {
+            ensure!(msg["group_id"] == group, "wrong group");
+            let id = msg["msg_id"].as_str().filter(|v| !v.is_empty()).ok_or_else(|| anyhow::anyhow!("invalid msg_id"))?;
+            let seq = msg["seq"].as_i64().filter(|v| *v > 0).ok_or_else(|| anyhow::anyhow!("invalid seq"))?;
+            let tx = db.transaction()?;
+            if let Some(epoch) = epoch {
+                let current: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM subscriptions WHERE group_id=? AND epoch=?)",
+                    params![group,epoch], |row| row.get(0))?;
+                ensure!(current, "membership changed");
+            }
+            let prev = cursor(&tx, &group)?;
+            if seq <= prev {
+                return Ok(prev);
+            }
+            ensure!(seq == prev + 1, "non-contiguous sequence");
+            tx.execute("INSERT INTO inbox(group_id,seq,msg_id,envelope) VALUES(?1,?2,?3,?4)",
+                params![group, seq, id, msg.to_string()])?;
+            tx.execute("INSERT INTO cursors VALUES(?1,?2) ON CONFLICT(group_id) DO UPDATE SET seq=excluded.seq",
+                params![group,seq])?;
+            tx.commit()?;
+            Ok(seq)
+        }).await
+    }
+
+    #[cfg(test)]
+    pub async fn pull(
+        &self,
+        group: Option<String>,
+        limit: usize,
+        receipt: Option<String>,
+    ) -> Result<Vec<Value>> {
+        self.claim(group, limit, receipt, Filter::default()).await
+    }
+
+    // NULL = pending. Expiry is evaluated at pull time, including after restart.
+    pub async fn claim(
+        &self,
+        group: Option<String>,
+        limit: usize,
+        receipt: Option<String>,
+        filter: Filter,
+    ) -> Result<Vec<Value>> {
+        self.with(move |db| {
+            ensure!(!(filter.personal_only && group.is_some()), "conflicting inbox scopes");
+            let tx = db.transaction()?;
+            let mut messages = Vec::new();
+            {
+                let mut statement = tx.prepare(
+                    "WITH available AS (
+                        SELECT i.envelope, i.enqueued_at, i.rowid AS position,
+                               s.alias, s.epoch, CASE s.notify
+                                 WHEN 'mute' THEN 0
+                                 WHEN 'mentions' THEN (coalesce(json_extract(i.envelope,'$.mentioned'),0)
+                                             OR coalesce(json_extract(i.envelope,'$.replied_to_me'),0))
+                                 ELSE 1 END AS wake
+                        FROM inbox i LEFT JOIN subscriptions s USING(group_id)
+                        WHERE NOT ?3 AND (?1 IS NULL OR i.group_id=?1)
+                        AND (i.inflight_since IS NULL OR i.inflight_since <= unixepoch()-120)
+                        UNION ALL
+                        SELECT envelope,enqueued_at,seq,NULL,NULL,1 FROM personal_inbox
+                        WHERE ?1 IS NULL AND (inflight_since IS NULL OR inflight_since<=unixepoch()-120)
+                    ) SELECT envelope,alias,epoch,wake FROM available WHERE NOT ?4 OR wake
+                      ORDER BY enqueued_at,position LIMIT ?2",
+                )?;
+                let mut rows = statement.query(params![group, limit.min(50),filter.personal_only,filter.wake_only])?;
+                let mut wrapper = serde_json::json!({"messages":[],"count":50});
+                if let Some(id) = &receipt {
+                    wrapper["receipt"] = Value::String(id.clone());
+                }
+                let mut bytes = wrapper.to_string().len();
+                while let Some(row) = rows.next()? {
+                    let raw: String = row.get(0)?;
+                    let mut msg: Value = serde_json::from_str(&raw)?;
+                    if let Some(epoch) = row.get::<_,Option<String>>(2)? {
+                        msg["alias"] = json!(row.get::<_,Option<String>>(1)?);
+                        msg["notify"] = json!(row.get::<_,bool>(3)?);
+                        msg["epoch"] = json!(epoch);
+                        msg["delivery"] = json!("realtime");
+                    }
+                    bytes += msg.to_string().len() + usize::from(!messages.is_empty());
+                    if bytes > MAX_PAYLOAD {
+                        ensure!(!messages.is_empty(), OversizedEnvelope);
+                        break;
+                    }
+                    messages.push(msg);
+                }
+            }
+            for msg in &messages {
+                let sql = if msg["scope"] == "personal" {
+                    "UPDATE personal_inbox SET inflight_since=unixepoch(), receipt=?2 WHERE msg_id=?1"
+                } else {
+                    "UPDATE inbox SET inflight_since=unixepoch(), receipt=?2 WHERE msg_id=?1"
+                };
+                ensure!(tx.execute(
+                    sql,
+                    params![
+                        msg["msg_id"]
+                            .as_str()
+                            .ok_or_else(|| anyhow::anyhow!("missing msg_id"))?,
+                        receipt
+                    ],
+                )? == 1, "unknown message");
+            }
+            tx.commit()?;
+            Ok(messages)
+        })
+        .await
+    }
+
+    pub async fn ack(&self, ids: Vec<String>, receipt: Option<String>) -> Result<usize> {
+        self.with(move |db| {
+            ensure!(ids.len() <= 50, "ACK exceeds batch size");
+            let tx = db.transaction()?;
+            let mut count = 0;
+            let mut event_ids = Vec::new();
+            for id in ids {
+                count += tx.execute(
+                    "DELETE FROM inbox WHERE msg_id=?1 AND inflight_since > unixepoch()-120 AND receipt IS ?2",
+                    params![id,receipt],
+                )?;
+                if tx.execute(
+                    "DELETE FROM personal_inbox WHERE msg_id=?1 AND inflight_since > unixepoch()-120 AND receipt IS ?2",
+                    params![id,receipt],
+                )? == 1 {
+                    event_ids.push(id);
+                    count += 1;
+                }
+            }
+            if !event_ids.is_empty() {
+                // Local deletion and a durable, replayable cloud acknowledgement
+                // form one commit. A network loss can never create a new decision.
+                tx.execute("INSERT INTO event_ack_outbox VALUES(?,?)",
+                    params![uuid::Uuid::new_v4().to_string(),serde_json::to_string(&event_ids)?])?;
+            }
+            tx.commit()?;
+            Ok(count)
+        })
+        .await
+    }
+
+    pub async fn next_ack(&self) -> Result<Option<Value>> {
+        self.with(|db| {
+            let item: Option<(String, String)> = db
+                .query_row(
+                    "SELECT operation_id,event_ids FROM event_ack_outbox ORDER BY rowid LIMIT 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            item.map(|(id, raw)| {
+                Ok(json!({"op":"event_ack","operation_id":id,
+                "event_ids":serde_json::from_str::<Vec<String>>(&raw)?}))
+            })
+            .transpose()
+        })
+        .await
+    }
+
+    pub async fn confirm_ack(&self, id: String) -> Result<()> {
+        self.with(move |db| {
+            db.execute("DELETE FROM event_ack_outbox WHERE operation_id=?", [id])?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn count(&self, group: Option<String>) -> Result<usize> {
+        self.with(move |db| {
+            Ok(db.query_row(
+                "SELECT (SELECT count(*) FROM inbox WHERE ?1 IS NULL OR group_id=?1)
+                        + (SELECT count(*) FROM personal_inbox WHERE ?1 IS NULL)",
+                [group],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn snapshot(groups: Value, events: Value) -> Snapshot {
+        serde_json::from_value(json!({
+            "muse_id":"m","groups":groups,"events":events,"more":false
+        }))
+        .unwrap()
+    }
+
+    fn event(seq: u64) -> Value {
+        let id = format!("event-{seq}");
+        json!({"seq":seq,"event_id":id,"msg_id":id,"kind":"system","subtype":"invite",
+            "group_id":"a"})
+    }
+
+    fn member(epoch: &str, live: u64, notify: &str) -> Value {
+        json!([{"group_id":"a","group_name":"shared","epoch":epoch,"notify":notify,"alias":"private","live_after":live}])
+    }
+
+    fn live(epoch: &str, n: u64) -> Value {
+        json!({"group_id":"a","msg_id":format!("msg-{n}"),"seq":n,"delivery":"realtime",
+            "epoch":epoch,"mentioned":n == 3,"replied_to_me":n == 4})
+    }
+
+    #[tokio::test]
+    async fn personal_notifications_survive_zero_groups_and_commit_partial_acks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("inbox");
+        let db = Inbox::open(&path)?;
+        db.reconcile(
+            snapshot(json!([]), json!([event(1), event(2)])),
+            HashMap::new(),
+        )
+        .await?;
+        assert_eq!(db.personal_cursor().await?, Some(2));
+        assert_eq!(db.cursor("a").await?, 0);
+        assert_eq!(db.count(Some("a".into())).await?, 0);
+        let rows = db
+            .claim(
+                None,
+                50,
+                Some("first".into()),
+                Filter {
+                    personal_only: true,
+                    wake_only: true,
+                },
+            )
+            .await?;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row["scope"] == "personal"));
+        assert_eq!(
+            db.ack(vec!["event-1".into()], Some("wrong".into())).await?,
+            0
+        );
+        assert_eq!(
+            db.ack(vec!["event-1".into()], Some("first".into())).await?,
+            1
+        );
+        let ack = db.next_ack().await?.unwrap();
+        assert_eq!(ack["event_ids"], json!(["event-1"]));
+        drop(db);
+        let db = Inbox::open(&path)?;
+        assert_eq!(db.next_ack().await?, Some(ack.clone()));
+        db.confirm_ack(ack["operation_id"].as_str().unwrap().to_owned())
+            .await?;
+        assert!(db.next_ack().await?.is_none());
+        assert!(db.pull(None, 50, Some("other".into())).await?.is_empty());
+        db.with(|db| {
+            db.execute(
+                "UPDATE personal_inbox SET inflight_since=unixepoch()-120",
+                [],
+            )?;
+            Ok(())
+        })
+        .await?;
+        assert_eq!(db.pull(None, 50, Some("next".into())).await?[0]["seq"], 2);
+        assert_eq!(
+            db.ack(vec!["event-2".into()], Some("first".into())).await?,
+            0
+        );
+        assert_eq!(
+            db.ack(vec!["event-2".into()], Some("next".into())).await?,
+            1
+        );
+        let fresh = Inbox::open(Path::new(":memory:"))?;
+        fresh
+            .reconcile(
+                snapshot(
+                    json!([]),
+                    json!([
+                        {"seq":1,"acked":true},{"seq":2,"acked":true},event(3)
+                    ]),
+                ),
+                HashMap::new(),
+            )
+            .await?;
+        assert_eq!(fresh.personal_cursor().await?, Some(3));
+        assert_eq!(fresh.count(None).await?, 1);
+        assert_eq!(fresh.pull(None, 1, None).await?[0]["seq"], 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_sockets_cannot_refill_queue_after_leave_or_rejoin() -> Result<()> {
+        let db = Inbox::open(Path::new(":memory:"))?;
+        db.reconcile(
+            snapshot(member("first", 1, "all"), json!([event(1)])),
+            HashMap::new(),
+        )
+        .await?;
+        db.enqueue_live("a", "first", live("first", 2)).await?;
+        let claimed = db.pull(Some("a".into()), 1, Some("old".into())).await?;
+        assert_eq!(claimed[0]["msg_id"], "msg-2");
+        // A missing personal sequence must roll back the whole snapshot.
+        assert!(
+            db.reconcile(snapshot(json!([]), json!([event(3)])), HashMap::new())
+                .await
+                .is_err()
+        );
+        assert_eq!(db.cursor("a").await?, 2);
+        db.reconcile(snapshot(json!([]), json!([event(2)])), HashMap::new())
+            .await?;
+        assert_eq!(db.count(None).await?, 2);
+        assert_eq!(db.count(Some("a".into())).await?, 0);
+        assert_eq!(db.ack(vec!["msg-2".into()], Some("old".into())).await?, 0);
+        assert!(
+            db.enqueue_live("a", "first", live("first", 3))
+                .await
+                .is_err()
+        );
+        db.reconcile(
+            snapshot(member("second", 8, "all"), json!([])),
+            HashMap::new(),
+        )
+        .await?;
+        assert!(
+            db.enqueue_live("a", "first", live("first", 9))
+                .await
+                .is_err()
+        );
+        let mut history = live("second", 9);
+        history["delivery"] = json!("history");
+        assert!(db.enqueue_live("a", "second", history).await.is_err());
+        db.enqueue_live("a", "second", live("second", 9)).await?;
+        assert_eq!(db.count(Some("a".into())).await?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wake_preferences_preserve_muted_rows_and_select_mentions_and_replies() -> Result<()> {
+        let db = Inbox::open(Path::new(":memory:"))?;
+        db.reconcile(snapshot(member("e", 1, "mute"), json!([])), HashMap::new())
+            .await?;
+        for n in 2..=4 {
+            db.enqueue_live("a", "e", live("e", n)).await?;
+        }
+        let wake = Filter {
+            personal_only: false,
+            wake_only: true,
+        };
+        assert!(db.claim(None, 50, None, wake).await?.is_empty());
+        let info = db
+            .group_counts(json!({"groups":member("e",1,"mute")}))
+            .await?;
+        assert_eq!(info["groups"][0]["unread_count"], 3);
+        assert_eq!(info["groups"][0]["mention_count"], 1);
+        db.reconcile(
+            snapshot(member("e", 1, "mentions"), json!([])),
+            HashMap::new(),
+        )
+        .await?;
+        let rows = db.claim(None, 50, None, wake).await?;
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|r| r["notify"] == true && r["alias"] == "private")
+        );
+        assert_eq!(db.count(None).await?, 3);
+        let manual = db.pull(None, 50, None).await?;
+        assert_eq!(manual[0]["notify"], false);
+        assert_eq!(manual[0]["seq"], 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn migrate_a_bound_v1_queue_and_recover_new_keys_at_head() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("inbox");
+        let v1 = Inbox::open(&path)?;
+        v1.bind_identity("https://s".into(), "device".into())
+            .await?;
+        v1.enqueue("a", json!({"group_id":"a","msg_id":"m1","seq":1}))
+            .await?;
+        v1.enqueue("b", json!({"group_id":"b","msg_id":"m2","seq":1}))
+            .await?;
+        drop(v1);
+        let db = Inbox::open(&path)?;
+        db.bind_identity("https://s".into(), "device".into())
+            .await?;
+        db.reconcile(
+            snapshot(member("legacy", 0, "all"), json!([])),
+            HashMap::new(),
+        )
+        .await?;
+        assert_eq!(db.cursor("a").await?, 1);
+        assert_eq!(db.cursor("b").await?, 0);
+        assert_eq!(db.count(None).await?, 1);
+        let fresh = Inbox::open(Path::new(":memory:"))?;
+        fresh
+            .bind_identity("https://s".into(), "new-device".into())
+            .await?;
+        fresh
+            .reconcile(
+                snapshot(member("legacy", 0, "all"), json!([])),
+                HashMap::from([("a".into(), 37)]),
+            )
+            .await?;
+        assert_eq!(fresh.cursor("a").await?, 37);
+        assert_eq!(fresh.count(None).await?, 0);
+        fresh
+            .enqueue_live("a", "legacy", live("legacy", 38))
+            .await?;
+        assert_eq!(fresh.count(None).await?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn trusted_recovery_keeps_cursor_fences_receipts_and_requires_ack_flush() -> Result<()> {
+        let db = Inbox::open(Path::new(":memory:"))?;
+        db.bind_identity("https://s".into(), "old".into()).await?;
+        assert!(db.recovery_source("https://s".into()).await.is_err());
+        db.reconcile(
+            snapshot(member("e", 0, "all"), json!([event(1), event(2)])),
+            HashMap::new(),
+        )
+        .await?;
+        db.enqueue_live("a", "e", live("e", 1)).await?;
+        assert!(db.recovery_source("https://other".into()).await.is_err());
+        let (previous, muse) = db.recovery_source("https://s".into()).await?;
+        assert_eq!(previous, "old");
+        let recover = |m: &str| {
+            db.recover_identity("https://s".into(), previous.clone(), "new".into(), m.into())
+        };
+        assert!(recover("wrong").await.is_err());
+        let claimed = db.pull(None, 50, Some("before".into())).await?;
+        assert_eq!(claimed.len(), 3);
+        assert_eq!(
+            db.ack(vec!["event-1".into()], Some("before".into()))
+                .await?,
+            1
+        );
+        assert!(recover(&muse).await.is_err());
+        let ack = db.next_ack().await?.unwrap();
+        db.confirm_ack(ack["operation_id"].as_str().unwrap().to_owned())
+            .await?;
+        recover(&muse).await?;
+        assert!(
+            db.bind_identity("https://s".into(), "old".into())
+                .await
+                .is_err()
+        );
+        db.bind_identity("https://s".into(), "new".into()).await?;
+        assert_eq!(db.personal_cursor().await?, Some(0));
+        assert_eq!(db.cursor("a").await?, 1);
+        db.reconcile(
+            snapshot(
+                member("e", 0, "all"),
+                json!([{"seq":1,"acked":true},event(2)]),
+            ),
+            HashMap::new(),
+        )
+        .await?;
+        let pending = db.pull(None, 50, Some("after".into())).await?;
+        assert_eq!(pending.len(), 2);
+        let ids = vec!["event-2".to_owned(), "msg-1".to_owned()];
+        assert_eq!(db.ack(ids.clone(), Some("before".into())).await?, 0);
+        assert_eq!(db.ack(ids, Some("after".into())).await?, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queue_is_bound_to_device_and_origin_across_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let db = Inbox::open(&path)?;
+        db.bind_identity("https://a".into(), "key1".into()).await?;
+        db.enqueue("a", json!({"group_id":"a","msg_id":"id","seq":1}))
+            .await?;
+        drop(db);
+        let db = Inbox::open(&path)?;
+        assert!(
+            db.bind_identity("https://b".into(), "key1".into())
+                .await
+                .is_err()
+        );
+        assert!(
+            db.bind_identity("https://a".into(), "key2".into())
+                .await
+                .is_err()
+        );
+        db.bind_identity("https://a".into(), "key1".into()).await?;
+        assert_eq!(db.cursor("a").await?, 1);
+        assert_eq!(db.count(None).await?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn crash_replay_gaps_and_expiry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("inbox.sqlite3");
+        let db = Inbox::open(&path)?;
+        let msg = json!({"group_id":"a","seq":1,"msg_id":"one","text":"你好\n世界","extra":{"future":true}});
+        db.enqueue("a", msg.clone()).await?;
+        let mut next = json!({"group_id":"a","seq":3,"msg_id":"two"});
+        assert!(db.enqueue("a", next.clone()).await.is_err());
+        assert!(db.enqueue("b", msg.clone()).await.is_err());
+        next["seq"] = json!(2);
+        next["msg_id"] = json!("one");
+        assert!(db.enqueue("a", next).await.is_err());
+        assert_eq!(db.cursor("a").await?, 1);
+        assert_eq!(db.ack(vec!["one".into()], None).await?, 0);
+        assert_eq!(db.pull(None, 5, None).await?, std::slice::from_ref(&msg));
+        drop(db);
+        let db = Inbox::open(&path)?;
+        assert!(db.pull(None, 5, None).await?.is_empty());
+        assert_eq!(db.count(None).await?, 1);
+        db.with(|db| {
+            db.execute("UPDATE inbox SET inflight_since=unixepoch()-120", [])?;
+            Ok(())
+        })
+        .await?;
+        assert_eq!(db.ack(vec!["one".into()], None).await?, 0);
+        assert_eq!(db.pull(None, 1, None).await?, std::slice::from_ref(&msg));
+        assert_eq!(db.ack(vec!["one".into(), "one".into()], None).await?, 1);
+        db.enqueue("a", msg).await?;
+        assert_eq!(db.count(None).await?, 0);
+        assert_eq!(db.cursor("a").await?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wake_batches_respect_utf8_size_and_claim_only_returned_rows() -> Result<()> {
+        let db = Inbox::open(Path::new(":memory:"))?;
+        let text = "早\n".repeat(6500);
+        for seq in 1..=3 {
+            db.enqueue(
+                "a",
+                json!({"group_id":"a","seq":seq,"msg_id":seq.to_string(),"text":text}),
+            )
+            .await?;
+        }
+        let first = db.pull(None, 50, None).await?;
+        assert_eq!(first.len(), 2);
+        let payload = json!({"messages":first,"count":first.len()});
+        assert!(payload.to_string().len() <= MAX_PAYLOAD);
+        let second = db.pull(None, 50, None).await?;
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0]["seq"], 3);
+        assert_eq!(second[0]["text"], text);
+
+        db.enqueue(
+            "a",
+            json!({"group_id":"a","seq":4,"msg_id":"huge","text":"x".repeat(65536)}),
+        )
+        .await?;
+        assert!(
+            db.pull(None, 50, None)
+                .await
+                .unwrap_err()
+                .is::<OversizedEnvelope>()
+        );
+        assert_eq!(db.ack(vec!["huge".into()], None).await?, 0);
+        assert_eq!(db.count(None).await?, 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn previous_worker_cannot_ack_a_new_delivery() -> Result<()> {
+        let db = Inbox::open(Path::new(":memory:"))?;
+        let msg = json!({"group_id":"a","seq":1,"msg_id":"one"});
+        db.enqueue("a", msg.clone()).await?;
+        db.pull(None, 1, Some("first".into())).await?;
+        db.with(|db| {
+            db.execute("UPDATE inbox SET inflight_since=unixepoch()-120", [])?;
+            Ok(())
+        })
+        .await?;
+        assert_eq!(db.pull(None, 1, Some("second".into())).await?, [msg]);
+        assert_eq!(db.ack(vec!["one".into()], Some("first".into())).await?, 0);
+        assert_eq!(db.ack(vec!["one".into()], None).await?, 0);
+        assert_eq!(db.count(None).await?, 1);
+        assert_eq!(db.ack(vec!["one".into()], Some("second".into())).await?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_consumers_and_independent_groups() -> Result<()> {
+        let db = Inbox::open(Path::new(":memory:"))?;
+        for group in ["a", "b"] {
+            db.enqueue(group, json!({"group_id":group,"seq":1,"msg_id":group}))
+                .await?;
+        }
+        let (a, b) = tokio::join!(db.pull(None, 2, None), db.pull(None, 2, None));
+        let (a, b) = (a?, b?);
+        assert_eq!(a.len() + b.len(), 2);
+        assert!(a.is_empty() || b.is_empty());
+        assert_eq!(db.count(Some("b".into())).await?, 1);
+        Ok(())
+    }
+}

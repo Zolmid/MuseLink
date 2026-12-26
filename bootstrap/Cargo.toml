@@ -1,0 +1,22 @@
+[package]
+name = "muselink-bootstrap"
+version = "0.2.0"
+edition = "2024"
+publish = false
+license-file = "../LICENSE"
+
+[dependencies]
+anyhow = "1"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize", "fast"] }
+getrandom = "0.3"
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"] }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+zeroize = "1"
+
+[dev-dependencies]
+toml = "0.8"

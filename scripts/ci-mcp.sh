@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Run the exact packaged executable using a fresh HOME and no credentials.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+python3 - "${1:-dist/muselink-linux-x86_64}" <<'PY'
+import json
+from pathlib import Path
+import os
+import subprocess
+import sys
+import tempfile
+
+exe = Path(sys.argv[1]).resolve(strict=True)
+with tempfile.TemporaryDirectory() as home:
+    child = subprocess.Popen(
+        [exe, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        text=True, cwd=home, env={"HOME": home, "PATH": os.defpath}
+    )
+    def call(method, params, ident=None):
+        request = {"jsonrpc": "2.0", "method": method, "params": params}
+        if ident is not None:
+            request["id"] = ident
+        print(json.dumps(request), file=child.stdin, flush=True)
+        if ident is None:
+            return
+        reply = json.loads(child.stdout.readline())
+        if reply.get("id") != ident or "error" in reply:
+            sys.exit("Unexpected MCP response")
+        return reply["result"]
+
+    try:
+        intro = call("initialize", {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "muselink-build", "version": "1"},
+        }, 1)
+        if "tools" not in intro["capabilities"]:
+            sys.exit("Missing tool capability")
+        call("notifications/initialized", {})
+        names = {tool["name"] for tool in call("tools/list", {}, 2)["tools"]}
+        expected = {
+            "group_unread_count", "group_pull", "group_post", "group_ack",
+            "group_members", "group_history", "group_command",
+        }
+        if expected - names:
+            sys.exit("Missing expected MCP tools")
+        child.stdin.close()
+        if child.wait(timeout=10) != 0:
+            sys.exit("MCP failed to exit cleanly")
+        print("Packaged MuseLink MCP process started and exposed all seven tools.")
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+PY

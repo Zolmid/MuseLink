@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Local-only integration runner. Requires the packaged Linux client in dist/
+# and the compiled bootstrap utility, plus worker-build and npm on PATH.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+root="$PWD"
+tmp="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/muselink-ci.XXXXXXXX")"
+dev_pid=""
+cleanup() {
+    if [[ -n "$dev_pid" ]]; then
+        kill -TERM "$dev_pid" 2>/dev/null || true
+        wait "$dev_pid" 2>/dev/null || true
+    fi
+    rm -rf -- "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Never import the checkout's test secrets, .wrangler, state or static files.
+unset CLOUDFLARE_API_TOKEN CLOUDFLARE_API_KEY CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_EMAIL
+unset CF_API_TOKEN CF_API_KEY CF_ACCOUNT_ID CF_EMAIL ADMIN_TOKEN LEGACY_FIXTURES
+export WRANGLER_LOG_PATH="$tmp/logs" WRANGLER_SEND_METRICS=false WRANGLER_HIDE_BANNER=true
+export CI=true
+port="${MUSELINK_CI_PORT:-18876}"
+[[ "$port" =~ ^[1-5][0-9]{4}$ ]] || { echo 'Expected a port from 10000 to 59999' >&2; exit 1; }
+inspector_port=$((port+1000))
+origin="http://127.0.0.1:$port"
+tool="$root/bootstrap/target/release/muselink-bootstrap"
+[[ "$(worker-build --version)" == "0.10.0" ]] || { echo 'Expected worker-build 0.10.0' >&2; exit 1; }
+mkdir -p "$tmp/auth" "$tmp/server/public"
+cp LICENSE "$tmp/"
+cp server/public/_headers "$tmp/server/public/"
+cp -R auth/{Cargo.toml,Cargo.lock,src} "$tmp/auth/"
+cp -R server/{Cargo.toml,Cargo.lock,src,migrations,package.json,package-lock.json} "$tmp/server/"
+# Compile once with --locked. Both Wrangler commands must use that same module.
+sed -e '/^\[build\]$/,/^$/d' \
+    server/wrangler.toml > "$tmp/server/wrangler.toml"
+wrangler="$tmp/server/node_modules/.bin/wrangler"
+(
+    cd "$tmp/server"
+    npm ci --ignore-scripts --no-audit --no-fund
+    node -e 'if (require("./node_modules/wrangler/package.json").version !== "4.177.0") process.exit(1)'
+    worker-build --release -- --locked
+    cmp "$root/server/Cargo.lock" Cargo.lock
+    "$wrangler" deploy --dry-run --outdir "$tmp/bundle"
+    "$wrangler" d1 migrations apply muselink --local --persist-to "$tmp/state"
+)
+
+# Only the bundled JS and Wasm are build outputs. No demo asset has been
+# generated at the time of the dry run. Never upload the temp directory.
+artifacts="${MUSELINK_CI_ARTIFACTS:-$root/dist/worker-dry-run}"
+mkdir -p "$artifacts"
+install -m 644 "$tmp"/bundle/*.js "$tmp"/bundle/*.wasm "$artifacts/"
+python3 - "$artifacts" <<'PY'
+from pathlib import Path
+import hashlib, sys
+root = Path(sys.argv[1])
+files = sorted(root.glob('*.wasm')) + sorted(root.glob('*.js'))
+if not any(p.suffix == '.wasm' and p.read_bytes().startswith(b'\0asm') for p in files):
+    sys.exit('Worker Wasm module missing')
+if not any(p.suffix == '.js' and p.stat().st_size for p in files):
+    sys.exit('Worker JS loader missing')
+with (root / 'SHA256SUMS').open('w') as output:
+    for p in files:
+        print(hashlib.sha256(p.read_bytes()).hexdigest(), ' ', p.name, sep='', file=output)
+PY
+
+# Keep the random local administrator credential out of argv, artifacts and
+# Wrangler logs. The demo signing seed only exists in the bootstrap process.
+"$tool" stage-demo "$origin" "$tmp/server/public" > "$tmp/muse-demo.pub"
+"$tool" preview-local "$origin" "$tmp/muse-demo.pub" "$tmp/server/public" linux-x86_64 > "$tmp/disk.json"
+# A matching static file must never shadow a dynamic Worker route.
+printf 'shadow' > "$tmp/server/public/health"
+admin="$(openssl rand -hex 32)"
+if [[ "${GITHUB_ACTIONS:-}" == true ]]; then printf '::add-mask::%s\n' "$admin"; fi
+printf 'ADMIN_TOKEN=%s\nLEGACY_FIXTURES=1\n' "$admin" > "$tmp/.env-test"
+(
+    cd "$tmp/server"
+    exec "$wrangler" dev --local --ip 127.0.0.1 --port "$port" --inspector-port "$inspector_port" \
+        --persist-to "$tmp/state" --env-file "$tmp/.env-test" --no-show-interactive-dev-session
+) > "$tmp/worker.log" 2>&1 &
+dev_pid=$!
+for attempt in {1..90}; do
+    if ! kill -0 "$dev_pid" 2>/dev/null; then
+        echo 'Wrangler exited before the loopback health check succeeded.' >&2
+        exit 1
+    fi
+    if curl -q --noproxy '*' --silent --fail --max-time 2 "$origin/health" | \
+        jq -e '.service == "muselink" and .status == "ok"' >/dev/null; then
+        break
+    fi
+    if [[ "$attempt" -eq 90 ]]; then echo 'Wrangler readiness timeout' >&2; exit 1; fi
+    sleep 1
+done
+# Check the ephemeral signature before sending any fixture credentials.
+"$tool" preview-demo "$origin" "$tmp/muse-demo.pub" > "$tmp/online.json"
+cmp "$tmp/disk.json" "$tmp/online.json"
+jq -e '.status=="preview_only" and .target=="linux-x86_64" and
+       (.verified_files|length)==6 and .actions_performed==[]' "$tmp/online.json" >/dev/null
+echo 'Signed loopback discovery and all six files verified.'
+check_cache() {
+    local path="$1" expected="$2"
+    curl -q --noproxy '*' --fail --silent --show-error --max-time 10 -D - -o /dev/null "$origin$path" |
+        tr -d '\r' | grep -Fix "cache-control: $expected"
+}
+check_cache /.well-known/muselink.json 'no-cache, no-transform'
+check_cache /.well-known/muselink.json.sig 'no-cache, no-transform'
+package_path="$(cd "$tmp/server/public" && find releases -name '*.tar.gz' -type f)"
+check_cache "/${package_path}" 'public, max-age=300, must-revalidate, no-transform'
+check_cache /join no-store
+tests=(cargo test --locked --manifest-path client/Cargo.toml --test local_cloudflare)
+"${tests[@]}" -- --list > "$tmp/scenarios"
+[[ "$(grep -c ': test$' "$tmp/scenarios")" -ge 14 ]]
+for scenario in interrupted_worker_redelivery v2_all_writes v2_watch_zero_group_gets_private_hint_and_automatic_delivery; do
+    grep -Fxq "$scenario: test" "$tmp/scenarios" || {
+        echo "Required integration scenario missing: $scenario" >&2
+        exit 1
+    }
+done
+MUSELINK_TEST_ADMIN="$admin" MUSELINK_TEST_SERVER="$origin" \
+    "${tests[@]}" -- --include-ignored --test-threads=1

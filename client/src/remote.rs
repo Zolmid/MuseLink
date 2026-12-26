@@ -1,0 +1,943 @@
+use crate::{
+    command::Op,
+    inbox::{Inbox, Snapshot},
+};
+use anyhow::{Context, Result, bail, ensure};
+use futures_util::{FutureExt, SinkExt, StreamExt};
+use muselink_auth::DeviceKey;
+use reqwest::{Client, Url, header::HeaderValue};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    sync::{Mutex, Notify, RwLock, mpsc, oneshot, watch},
+    task::JoinHandle,
+    time::{Instant, sleep, sleep_until, timeout},
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async_with_config,
+    tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
+};
+use uuid::Uuid;
+
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_FRAME: usize = 64 * 1024;
+const HEARTBEAT: Duration = Duration::from_secs(30);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const FALLBACK: Duration = Duration::from_secs(5);
+const DIRECTORY_AUDIT: Duration = Duration::from_secs(120);
+
+type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+// Bound each burst to a single refresh. A notification arriving after the
+// debounce window (including while a sync is in flight) remains pending.
+async fn coalesced_refresh(refresh: &Notify) {
+    refresh.notified().await;
+    sleep(Duration::from_millis(250)).await;
+    let _ = refresh.notified().now_or_never();
+}
+
+struct Post {
+    data: Value,
+    reply: oneshot::Sender<Value>,
+}
+
+type Route = Option<mpsc::Sender<Post>>;
+
+#[derive(Clone)]
+struct Server {
+    base: Url,
+    http_base: Url,
+    key: DeviceKey,
+}
+
+pub struct Remote {
+    server: Server,
+    http: Client,
+    db: Inbox,
+    routes: RwLock<Option<HashMap<String, Subscription>>>,
+    serial: Mutex<()>,
+    acks: Mutex<()>,
+    refresh: Arc<Notify>,
+}
+
+struct Subscription {
+    epoch: String,
+    route: watch::Receiver<Route>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn valid_group(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+}
+
+pub fn error(code: &str, message: &str) -> Value {
+    json!({"op":"error","code":code,"message":message})
+}
+
+fn base_url(address: &str) -> Result<Url> {
+    let mut url = Url::parse(address)?;
+    ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.path() == "/",
+        "server must be a WebSocket origin without credentials or path"
+    );
+    if url.scheme() == "ws" && url.host_str() == Some("localhost") {
+        url.set_host(Some("127.0.0.1"))?;
+    }
+    let local = url
+        .host_str()
+        .and_then(|s| s.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+        .is_some_and(|ip| ip.is_loopback());
+    ensure!(
+        url.scheme() == "wss" || (url.scheme() == "ws" && local),
+        "server must use wss (ws allowed on loopback only)"
+    );
+    Ok(url)
+}
+
+impl Remote {
+    fn transport(address: &str, token: &str, db: Inbox) -> Result<Self> {
+        let server = Server::new(address, token)?;
+        let http = Client::builder()
+            .timeout(IO_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()?;
+        Ok(Self {
+            server,
+            http,
+            db,
+            routes: RwLock::new(None),
+            serial: Mutex::new(()),
+            acks: Mutex::new(()),
+            refresh: Arc::new(Notify::new()),
+        })
+    }
+
+    async fn new(address: &str, token: &str, db: Inbox) -> Result<Self> {
+        let remote = Self::transport(address, token, db)?;
+        remote
+            .db
+            .bind_identity(
+                remote.server.http_base.origin().ascii_serialization(),
+                remote.server.key.public_hex(),
+            )
+            .await?;
+        Ok(remote)
+    }
+
+    pub async fn recover(address: &str, token: &str, db: Inbox) -> Result<()> {
+        let remote = Self::transport(address, token, db)?;
+        let origin = remote.server.http_base.origin().ascii_serialization();
+        let next = remote.server.key.public_hex();
+        let (old, muse) = remote.db.recovery_source(origin.clone()).await?;
+        ensure!(next != old, "device unchanged; start the daemon normally");
+        let check = remote
+            .send(&json!({
+                "op":"recovery_check","previous_public_key":old
+            }))
+            .await?;
+        ensure!(
+            check["op"] == "recovery_check"
+                && check["previous_revoked"] == true
+                && check["muse_id"] == muse,
+            "recovery requires the same Muse and a revoked previous device"
+        );
+        while remote.db.next_ack().await?.is_some() {
+            remote.flush_acks().await?;
+        }
+        remote.db.recover_identity(origin, old, next, muse).await
+    }
+
+    pub async fn start(address: &str, token: &str, db: Inbox) -> Result<Arc<Self>> {
+        let remote = Arc::new(Self::new(address, token, db).await?);
+        // First reconcile before exposing any on-disk queue to the hook. A
+        // disconnected daemon still serves ping and can reconnect on its own.
+        let mut synced = remote.sync().await.is_ok();
+        let weak = Arc::downgrade(&remote);
+        let refresh = remote.refresh.clone();
+        let (health, online) = watch::channel(false);
+        let server = remote.server.clone();
+        let hints = refresh.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = health.closed() => {},
+                _ = server.watch_directory(&health, &hints) => {},
+            }
+        });
+        tokio::spawn(async move {
+            loop {
+                let interval = if synced && *online.borrow() {
+                    DIRECTORY_AUDIT
+                } else {
+                    FALLBACK
+                };
+                tokio::select! {
+                    _ = sleep(interval) => {},
+                    _ = coalesced_refresh(&refresh) => {},
+                }
+                let Some(remote) = weak.upgrade() else { break };
+                synced = remote.sync().await.is_ok();
+                if !synced {
+                    eprintln!("directory unavailable retry_in=5s");
+                }
+            }
+        });
+        // Retries originate exclusively in the local durable ACK outbox.
+        // Neither the socket hint nor the read-only sync can initiate a write.
+        let weak = Arc::downgrade(&remote);
+        tokio::spawn(async move {
+            loop {
+                sleep(FALLBACK).await;
+                let Some(remote) = weak.upgrade() else { break };
+                let _ = remote.flush_acks().await;
+            }
+        });
+        Ok(remote)
+    }
+
+    async fn send(&self, request: &Value) -> Result<Value> {
+        let url = self.server.http_base.join("/v1/command")?;
+        let body = serde_json::to_vec(request)?;
+        if body.len() > MAX_FRAME {
+            return Ok(error("too_large", "Command exceeds 64 KiB"));
+        }
+        let origin = url.origin().ascii_serialization();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+        let nonce = Uuid::new_v4().to_string();
+        let proof = self
+            .server
+            .key
+            .post_proof(&origin, url.path(), now, &nonce, &body);
+        let mut auth = HeaderValue::from_str(&format!("MuseLink {proof}"))?;
+        auth.set_sensitive(true);
+        let response = self
+            .http
+            .post(url)
+            .header("Authorization", auth)
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await?;
+        if matches!(response.status().as_u16(), 401 | 403) {
+            *self.routes.write().await = None;
+            bail!("authentication rejected");
+        }
+        if response.status().as_u16() == 429 {
+            return Ok(error(
+                "rate_limited",
+                "Retry later with the same operation ID",
+            ));
+        }
+        let mut response = response.error_for_status()?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                bytes.len() + chunk.len() <= 2 * 1024 * 1024,
+                "response too large"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        let reply: Value = serde_json::from_slice(&bytes)?;
+        ensure!(reply["op"].is_string(), "invalid command response");
+        Ok(reply)
+    }
+
+    pub async fn ready(&self) -> bool {
+        self.routes.read().await.is_some()
+    }
+
+    pub async fn flush_acks(&self) -> Result<()> {
+        let _guard = self.acks.lock().await;
+        // Bound catch-up work so directory reconciliation never starves.
+        for _ in 0..4 {
+            let Some(ack) = self.db.next_ack().await? else {
+                break;
+            };
+            let reply = self.send(&ack).await?;
+            ensure!(reply["op"] == "event_ack", "unconfirmed ACK");
+            self.db
+                .confirm_ack(
+                    ack["operation_id"]
+                        .as_str()
+                        .context("invalid ACK")?
+                        .to_owned(),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn sync(&self) -> Result<Value> {
+        let _guard = self.serial.lock().await;
+        let result = self.sync_page().await;
+        if result.is_err() {
+            // Membership may have changed during the outage. Stop serving old
+            // rows and subscriptions until a complete directory is available.
+            *self.routes.write().await = None;
+        }
+        result
+    }
+
+    async fn sync_page(&self) -> Result<Value> {
+        let after = self.db.personal_cursor().await?;
+        let mut result = self
+            .send(&json!({"op":"sync","after":after.unwrap_or(0)}))
+            .await?;
+        ensure!(result["op"] == "sync", "directory unavailable");
+        let snapshot: Snapshot = serde_json::from_value(result.clone())?;
+        ensure!(
+            !snapshot.more || !snapshot.events.is_empty(),
+            "empty event page"
+        );
+        let mut heads = HashMap::new();
+        let mut directory = HashMap::new();
+        for item in &snapshot.groups {
+            let id = &item.group_id;
+            ensure!(
+                valid_group(id) && directory.insert(id.clone(), item.epoch.clone()).is_none(),
+                "invalid or duplicate membership"
+            );
+            // With no trusted cursor we start live at the current head. Older
+            // readable content remains explicitly available through history.
+            if after.is_none() && !(item.epoch == "legacy" && self.db.has_legacy_cursor(id).await?)
+            {
+                let head = self.send(&json!({"op":"head","group_id":id})).await?;
+                ensure!(
+                    head["op"] == "head" && head["group_id"] == *id && head["epoch"] == item.epoch,
+                    "membership changed during recovery"
+                );
+                heads.insert(
+                    id.clone(),
+                    head["seq"].as_i64().context("invalid recovery head")?,
+                );
+            }
+        }
+        self.db.reconcile(snapshot, heads).await?;
+        self.subscribe(directory).await;
+        if result["more"] == true {
+            self.refresh.notify_one();
+        }
+        // Only pull/wake may claim personal events. A sync response never
+        // hands out an unclaimed copy or a pairing URL.
+        result.as_object_mut().unwrap().remove("events");
+        result["after"] = json!(self.db.personal_cursor().await?);
+        self.db.group_counts(result).await
+    }
+
+    async fn subscribe(&self, directory: HashMap<String, String>) {
+        let mut routes = self.routes.write().await;
+        let active = routes.get_or_insert_with(HashMap::new);
+        active.retain(|id, subscription| {
+            directory.get(id) == Some(&subscription.epoch) && !subscription.task.is_finished()
+        });
+        for (group, epoch) in directory {
+            active.entry(group.clone()).or_insert_with(|| {
+                let (tx, route) = watch::channel(None);
+                let task = tokio::spawn(self.server.clone().supervise(
+                    group,
+                    epoch.clone(),
+                    self.db.clone(),
+                    tx,
+                    self.refresh.clone(),
+                ));
+                Subscription { epoch, route, task }
+            });
+        }
+    }
+
+    pub async fn command(&self, op: Op, data: Value) -> Value {
+        if matches!(op, Op::Sync | Op::Groups) {
+            // A directory read is also a revocation barrier. Do not return a
+            // newer membership list while still serving the prior local queue.
+            let Ok(result) = self.sync().await else {
+                return error("offline", "Cannot reconcile directory");
+            };
+            return if op == Op::Groups {
+                json!({"op":"groups","muse_id":result["muse_id"],"groups":result["groups"]})
+            } else {
+                result
+            };
+        }
+        if op.is_write()
+            && !data["operation_id"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            return error(
+                "missing_operation_id",
+                "Writes require an operation_id. Reuse it only on retry.",
+            );
+        }
+        let Ok(reply) = self.send(&data).await else {
+            return if op.is_write() {
+                error(
+                    "unconfirmed",
+                    "Retry with the same operation_id and request",
+                )
+            } else {
+                error("offline", "Service unavailable")
+            };
+        };
+        if reply["op"] == "error" {
+            return reply;
+        }
+        if op.is_write() {
+            // The write already has its own durable result. An outage during
+            // resync must never turn it into another write with a new ID.
+            let _ = self.sync().await;
+        }
+        reply
+    }
+
+    pub async fn members(&self, group: &str) -> Result<Value> {
+        ensure!(valid_group(group), "invalid group");
+        let url = self
+            .server
+            .http_base
+            .join(&format!("/groups/{group}/members"))?;
+        let auth = self.server.authorization(url.path())?;
+        let body = self
+            .http
+            .get(url)
+            .header("Authorization", auth)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        ensure!(body["members"].is_array(), "missing members");
+        Ok(json!({"op":"members","members":body["members"]}))
+    }
+
+    pub async fn post(&self, data: &Value) -> Value {
+        let invalid = || error("invalid_post", "Expected group_id, client_msg_id and text");
+        let Some(group) = data["group_id"].as_str() else {
+            return invalid();
+        };
+        let has_files = data["attachments"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty());
+        let valid_text = data["text"]
+            .as_str()
+            .is_some_and(|s| s.len() <= 32 * 1024 && (!s.trim().is_empty() || has_files));
+        // The same trigger may wake more than one worker if it ran for >120s.
+        // One default reply per source message and Muse survives daemon restarts.
+        // Multiple intentional messages require distinct explicit operation IDs.
+        let key = match data.get("client_msg_id") {
+            Some(Value::String(id)) => id.clone(),
+            None => match data["reply_to"].as_str() {
+                Some(id) if !id.is_empty() => format!("reply:{id}"),
+                _ => return invalid(),
+            },
+            _ => return invalid(),
+        };
+        if !valid_text || !(1..=128).contains(&key.len()) || key.chars().any(char::is_control) {
+            return invalid();
+        }
+        let sender = self
+            .routes
+            .read()
+            .await
+            .as_ref()
+            .and_then(|active| active.get(group))
+            .and_then(|subscription| subscription.route.borrow().clone());
+        let Some(sender) = sender else {
+            return error("offline", "Group is not connected");
+        };
+        let mut frame = json!({"type":"post","client_msg_id":key});
+        for key in ["text", "reply_to", "mentions", "attachments", "extra"] {
+            if let Some(value) = data.get(key) {
+                frame[key] = value.clone();
+            }
+        }
+        if frame.to_string().len() > MAX_FRAME {
+            return error("too_large", "Post exceeds 64 KiB");
+        }
+        let (reply, receiver) = oneshot::channel();
+        if sender.try_send(Post { data: frame, reply }).is_err() {
+            return error("busy", "Group is busy or disconnected");
+        }
+        match timeout(IO_TIMEOUT, receiver).await {
+            Ok(Ok(answer)) => answer,
+            _ => error("unconfirmed", "Retry with the same client_msg_id"),
+        }
+    }
+}
+
+impl Server {
+    fn new(address: &str, token: &str) -> Result<Self> {
+        let base = base_url(address)?;
+        let mut http_base = base.clone();
+        let scheme = if base.scheme() == "wss" {
+            "https"
+        } else {
+            "http"
+        };
+        http_base
+            .set_scheme(scheme)
+            .map_err(|_| anyhow::anyhow!("invalid server URL"))?;
+        let key = DeviceKey::from_hex(token).context("invalid device key")?;
+        Ok(Self {
+            base,
+            http_base,
+            key,
+        })
+    }
+
+    fn authorization(&self, path: &str) -> Result<HeaderValue> {
+        let origin = self.http_base.origin().ascii_serialization();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+        let nonce = Uuid::new_v4().to_string();
+        let proof = self.key.http_proof(&origin, path, now, &nonce);
+        let mut value = HeaderValue::from_str(&format!("MuseLink {proof}"))?;
+        value.set_sensitive(true);
+        Ok(value)
+    }
+
+    async fn connect(&self, path: &str, limit: usize) -> Result<Socket> {
+        let url = self.base.join(path)?;
+        let mut request = url.as_str().into_client_request()?;
+        request
+            .headers_mut()
+            .insert("Authorization", self.authorization(url.path())?);
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(limit))
+            .max_frame_size(Some(limit));
+        let (socket, _) = timeout(
+            IO_TIMEOUT,
+            connect_async_with_config(request, Some(config), true),
+        )
+        .await??;
+        Ok(socket)
+    }
+
+    async fn watch_directory(&self, health: &watch::Sender<bool>, refresh: &Notify) {
+        let mut delay = 1;
+        loop {
+            let _ = self.watch_session(health, refresh).await;
+            if *health.borrow() {
+                health.send_replace(false);
+                refresh.notify_one();
+                delay = 1;
+            }
+            eprintln!("directory watch disconnected retry_in={delay}s");
+            sleep(Duration::from_secs(delay)).await;
+            delay = (delay * 2).min(60);
+        }
+    }
+
+    async fn watch_session(&self, health: &watch::Sender<bool>, refresh: &Notify) -> Result<()> {
+        let mut socket = self.connect("/v1/watch", 1024).await?;
+        let mut heartbeat = tokio::time::interval(HEARTBEAT);
+        heartbeat.tick().await;
+        let mut deadline = Instant::now() + IO_TIMEOUT;
+        loop {
+            tokio::select! {
+                _ = sleep_until(deadline) => bail!("directory watch timeout"),
+                _ = heartbeat.tick() => {
+                    timeout(IO_TIMEOUT, socket.send(Message::Ping(Default::default()))).await??;
+                }
+                frame = socket.next() => {
+                    match frame.context("watch disconnected")?? {
+                        Message::Text(raw) => {
+                            // No payload, commands or cursors are accepted on this channel.
+                            ensure!(serde_json::from_str::<Value>(&raw)? == json!({"type":"changed"}),
+                                "invalid directory watch hint");
+                            health.send_if_modified(|up| {
+                                let changed = !*up;
+                                *up = true;
+                                changed
+                            });
+                            refresh.notify_one();
+                        }
+                        Message::Ping(_) | Message::Pong(_) => {},
+                        Message::Close(_) => return Ok(()),
+                        _ => bail!("unexpected directory watch frame"),
+                    }
+                    if *health.borrow() {
+                        deadline = Instant::now() + IDLE_TIMEOUT;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn supervise(
+        self,
+        group: String,
+        epoch: String,
+        db: Inbox,
+        route: watch::Sender<Route>,
+        refresh: Arc<Notify>,
+    ) {
+        let mut delay = 1;
+        loop {
+            let mut progress = false;
+            // Errors may contain frame contents or headers. Log state only.
+            let _ = self
+                .session(&group, &epoch, &db, &route, &mut progress)
+                .await;
+            if progress || delay == 1 {
+                refresh.notify_one();
+            }
+            route.send_replace(None);
+            if progress {
+                delay = 1;
+            }
+            eprintln!("group={group} disconnected retry_in={delay}s");
+            sleep(Duration::from_secs(delay)).await;
+            delay = (delay * 2).min(60);
+        }
+    }
+
+    async fn session(
+        &self,
+        group: &str,
+        epoch: &str,
+        db: &Inbox,
+        route: &watch::Sender<Route>,
+        progress: &mut bool,
+    ) -> Result<()> {
+        let mut socket = self
+            .connect(&format!("/groups/{group}/subscribe"), 1024 * 1024)
+            .await?;
+        let challenge = timeout(IO_TIMEOUT, socket.next())
+            .await?
+            .context("missing challenge")??;
+        let Message::Text(text) = challenge else {
+            bail!("expected challenge");
+        };
+        let challenge: Value = serde_json::from_str(&text)?;
+        ensure!(challenge["type"] == "challenge", "expected challenge");
+        let session = challenge["session_id"]
+            .as_str()
+            .context("missing session ID")?;
+        let id = Uuid::parse_str(session)?;
+        ensure!(
+            id.get_version_num() == 4 && id.to_string() == session,
+            "invalid session ID"
+        );
+        let mut counter = 0u64;
+        let mut sign = |payload: &Value| -> Result<Message> {
+            counter = counter.checked_add(1).context("session exhausted")?;
+            Ok(Message::text(self.key.sign_frame(
+                group,
+                session,
+                counter,
+                &payload.to_string(),
+            )))
+        };
+        let mut seq = db.cursor(group).await?;
+        let resume = json!({"type":"resume","since_seq":seq,"epoch":epoch});
+        timeout(IO_TIMEOUT, socket.send(sign(&resume)?)).await??;
+        let (tx, mut rx) = mpsc::channel::<Post>(32);
+        let mut pending: Option<Post> = None;
+        let mut heartbeat = tokio::time::interval(HEARTBEAT);
+        heartbeat.tick().await;
+        let mut last_read = Instant::now();
+        loop {
+            tokio::select! {
+                _ = sleep_until(last_read + IDLE_TIMEOUT) => bail!("heartbeat timeout"),
+                _ = heartbeat.tick() => {
+                    if pending.as_ref().is_some_and(|job| job.reply.is_closed()) {
+                        bail!("post timeout");
+                    }
+                    timeout(IO_TIMEOUT, socket.send(Message::Ping(Default::default()))).await??;
+                }
+                Some(job) = rx.recv(), if pending.is_none() => {
+                    if !job.reply.is_closed() {
+                        timeout(IO_TIMEOUT, socket.send(sign(&job.data)?)).await??;
+                        pending = Some(job);
+                    }
+                }
+                frame = socket.next() => {
+                    last_read = Instant::now();
+                    let raw = match frame.context("disconnected")?? {
+                        Message::Text(raw) => raw,
+                        Message::Close(_) => return Ok(()),
+                        Message::Ping(_) | Message::Pong(_) => continue,
+                        _ => bail!("expected text"),
+                    };
+                    let mut body: Value = serde_json::from_str(&raw)?;
+                    // Never wait for ready to commit. A long replay can span many
+                    // sessions, with a 1013 close between successive batches.
+                    if body.get("group_id").is_some() && body.get("msg_id").is_some() {
+                        let saved = db.enqueue_live(group, epoch, body).await?;
+                        *progress |= saved > seq;
+                        seq = saved;
+                        continue;
+                    }
+                    match body["type"].as_str() {
+                        Some("ready") => {
+                            ensure!(body["seq"] == seq, "resume gap");
+                            route.send_replace(Some(tx.clone()));
+                            eprintln!("group={group} ready seq={seq}");
+                            *progress = true;
+                        }
+                        Some("posted" | "error") => {
+                            let job = pending.take().context("unexpected response")?;
+                            ensure!(body["client_msg_id"] == job.data["client_msg_id"], "unmatched response");
+                            body["op"] = body["type"].take();
+                            body.as_object_mut().unwrap().remove("type");
+                            let _ = job.reply.send(body);
+                        }
+                        _ => bail!("unexpected server frame"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{
+        accept_async,
+        tungstenite::protocol::{CloseFrame, frame::coding::CloseCode},
+    };
+
+    #[tokio::test]
+    async fn watch_uses_an_origin_bound_proof_and_only_accepts_empty_hints() -> Result<()> {
+        use tokio_tungstenite::{
+            accept_hdr_async,
+            tungstenite::handshake::server::{Request, Response},
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let server = Server::new(
+            &format!("ws://{}", listener.local_addr()?),
+            &"07".repeat(32),
+        )?;
+        let (health, online) = watch::channel(false);
+        let refresh = Notify::new();
+        let upstream = async {
+            let mut ws = accept_hdr_async(
+                listener.accept().await?.0,
+                |request: &Request, response: Response| {
+                    assert_eq!(request.method(), "GET");
+                    assert_eq!(request.uri().path(), "/v1/watch");
+                    let wire = request.headers()["authorization"]
+                        .to_str()
+                        .unwrap()
+                        .strip_prefix("MuseLink ")
+                        .unwrap();
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs() as i64;
+                    let origin = server.http_base.origin().ascii_serialization();
+                    let proof =
+                        muselink_auth::verify_http(wire, &origin, "/v1/watch", now).unwrap();
+                    assert_eq!(proof.public_key, server.key.public_hex());
+                    assert!(
+                        muselink_auth::verify_http(wire, &origin, "/groups/g/subscribe", now)
+                            .is_none()
+                    );
+                    Ok(response)
+                },
+            )
+            .await?;
+            for _ in 0..8 {
+                ws.send(Message::text(r#"{"type":"changed"}"#)).await?;
+            }
+            coalesced_refresh(&refresh).await;
+            assert!(*online.borrow());
+            assert!(refresh.notified().now_or_never().is_none());
+            ws.send(Message::text(r#"{"type":"changed","seq":9}"#))
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, sent) = timeout(Duration::from_secs(5), async {
+            tokio::join!(server.watch_session(&health, &refresh), upstream)
+        })
+        .await?;
+        sent?;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "invalid directory watch hint"
+        );
+        assert!(refresh.notified().now_or_never().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_proofs_use_http_origin_without_revealing_seed() -> Result<()> {
+        let seed = "01".repeat(32);
+        let server = Server::new("wss://example.org:8443", &seed)?;
+        assert_eq!(
+            server.http_base.origin().ascii_serialization(),
+            "https://example.org:8443"
+        );
+        let path = "/groups/g/members";
+        let a = server.authorization(path)?;
+        let b = server.authorization(path)?;
+        assert!(a != b && a.is_sensitive() && b.is_sensitive());
+        assert!(a.to_str()?.starts_with("MuseLink "));
+        assert!(!a.to_str()?.contains(&seed));
+        assert!(Server::new("wss://example.org", "not-a-key").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn never_send_resume_without_a_session_challenge() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let server = Server::new(
+            &format!("ws://{}", listener.local_addr()?),
+            &"01".repeat(32),
+        )?;
+        let db = Inbox::open(std::path::Path::new(":memory:"))?;
+        let (route, _) = watch::channel(None);
+        let mut progress = false;
+        let legacy = async {
+            let mut socket = accept_async(listener.accept().await?.0).await?;
+            socket
+                .send(Message::text(r#"{"type":"ready","seq":0}"#))
+                .await?;
+            let frame = timeout(Duration::from_secs(3), socket.next()).await?;
+            assert!(!matches!(frame, Some(Ok(Message::Text(_)))));
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, served) = tokio::join!(
+            server.session("g", "legacy", &db, &route, &mut progress),
+            legacy
+        );
+        served?;
+        assert!(result.is_err() && !progress);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reconnect_from_committed_batch_before_ready() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let db = Inbox::open(std::path::Path::new(":memory:"))?;
+        let seed = "01".repeat(32);
+        let key = DeviceKey::from_hex(&seed).unwrap();
+        let remote = Remote::new(
+            &format!("ws://{}", listener.local_addr()?),
+            &seed,
+            db.clone(),
+        )
+        .await?;
+        db.reconcile(
+            serde_json::from_value(json!({
+                "muse_id":"m","groups":[{"group_id":"g","group_name":"name","epoch":"e","live_after":0,"notify":"all"}],
+                "events":[],"more":false
+            }))?,
+            HashMap::new(),
+        )
+        .await?;
+        remote
+            .subscribe(HashMap::from([("g".into(), "e".into())]))
+            .await;
+        let mut route = remote.routes.read().await.as_ref().unwrap()["g"]
+            .route
+            .clone();
+        let upstream = async {
+            for cursor in 0..=1 {
+                let mut ws = accept_async(listener.accept().await?.0).await?;
+                let session = Uuid::new_v4().to_string();
+                ws.send(Message::text(
+                    json!({"type":"challenge","session_id":session}).to_string(),
+                ))
+                .await?;
+                let resume = ws.next().await.context("resume")??;
+                assert_eq!(
+                    resume.to_text()?,
+                    key.sign_frame(
+                        "g",
+                        &session,
+                        1,
+                        &json!({"type":"resume","since_seq":cursor,"epoch":"e"}).to_string()
+                    )
+                );
+                let envelope = json!({"group_id":"g","epoch":"e","delivery":"realtime","msg_id":format!("id-{cursor}"),"seq":cursor+1,"text":"a"});
+                ws.send(Message::text(envelope.to_string())).await?;
+                if cursor == 0 {
+                    ws.close(Some(CloseFrame {
+                        code: CloseCode::Again,
+                        reason: "more".into(),
+                    }))
+                    .await?;
+                } else {
+                    ws.send(Message::text(json!({"type":"ready","seq":2}).to_string()))
+                        .await?;
+                    let post = ws.next().await.context("post")??;
+                    assert_eq!(
+                        post.to_text()?,
+                        key.sign_frame(
+                            "g",
+                            &session,
+                            2,
+                            &json!({"type":"post","client_msg_id":"id","text":"hi"}).to_string()
+                        )
+                    );
+                    ws.send(Message::text(
+                        json!({"type":"posted","client_msg_id":"id","msg_id":"new","seq":3})
+                            .to_string(),
+                    ))
+                    .await?;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let downstream = async {
+            drop(route.wait_for(Option::is_some).await?);
+            let result = remote
+                .post(&json!({"group_id":"g","client_msg_id":"id","text":"hi","origin":"person"}))
+                .await;
+            assert_eq!(
+                result,
+                json!({"op":"posted","client_msg_id":"id","msg_id":"new","seq":3})
+            );
+            assert_eq!(db.cursor("g").await?, 2);
+            assert_eq!(db.count(None).await?, 2);
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(10), async {
+            tokio::try_join!(upstream, downstream)
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[test]
+    fn plaintext_only_on_loopback() {
+        for allowed in [
+            "wss://example.org",
+            "ws://127.0.0.1:8787",
+            "ws://localhost",
+            "ws://[::1]",
+        ] {
+            assert!(base_url(allowed).is_ok());
+        }
+        for denied in [
+            "ws://example.org",
+            "ws://127.0.0.1.example.org",
+            "ws://192.168.1.10",
+            "http://localhost",
+            "wss://user:pass@example.org",
+            "wss://example.org/?token=x",
+        ] {
+            assert!(base_url(denied).is_err());
+        }
+    }
+}

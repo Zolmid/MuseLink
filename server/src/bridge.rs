@@ -1,0 +1,192 @@
+//! The Muse runtime owns the official tools. A notification never carries
+//! a pairing URL. Only the selected recipient may retrieve the private handoff.
+use crate::control::{Tx, err, field, id, now, one};
+use serde_json::{Value, json};
+use worker::{Result, Url};
+
+pub fn cleanup(tx: &mut Tx<'_>, departing: Option<&str>) -> Result<()> {
+    tx.sql("UPDATE connections SET link=NULL WHERE group_id=?1 AND status='official' AND (?2='' OR initiator=?2 OR target_muse_id=?2)",&[tx.group,departing.unwrap_or_default()])?;
+    tx.sql("UPDATE connections SET status='cancelled',link=NULL,version=version+1 WHERE group_id=?1 AND status='pending' AND (?2='' OR initiator=?2 OR target_muse_id=?2)",&[tx.group,departing.unwrap_or_default()])
+}
+fn forbidden() -> Value {
+    err("forbidden", "Private request unavailable")
+}
+fn official_link(s: &str, origin: &str) -> bool {
+    s.len() <= 2048
+        && !s.contains("ML-")
+        && !s.chars().any(char::is_whitespace)
+        && Url::parse(s).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.host_str().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.origin().ascii_serialization() != origin
+        })
+}
+async fn common(tx: &Tx<'_>, other: &str) -> Result<bool> {
+    Ok(other!=tx.actor && one(tx.db,"SELECT 1 AS ok FROM memberships a JOIN memberships b USING(group_id)
+        JOIN chat_groups g USING(group_id) WHERE group_id=? AND a.muse_id=? AND b.muse_id=? AND dissolved_at IS NULL",
+        &[tx.group,tx.actor,other]).await?.is_some())
+}
+fn view(row: &Value, actor: &str) -> Value {
+    let status = if row["expires_at"].as_i64().unwrap_or(0) <= now()
+        && matches!(field(row, "status"), "pending" | "official")
+    {
+        "expired"
+    } else {
+        field(row, "status")
+    };
+    let initiator = row["initiator"] == actor;
+    let mut value = json!({"request_id":row["request_id"],"group_id":row["group_id"],"version":row["version"],"status":status,
+        "peer_muse_id":row[if initiator{"target_muse_id"}else{"initiator"}],"expires_at":row["expires_at"],
+        "official_status":"unverified","message":"请在官方渠道核实"});
+    if status == "verified" {
+        value["official_status"] = json!("both_reported_connected");
+        value["official_connection_id"] = row[if initiator {
+            "a_official_id"
+        } else {
+            "c_official_id"
+        }]
+        .clone();
+        value["message"] = json!("双方已核对各自官方连接记录，当前状态以 Muse 官方渠道为准");
+    }
+    value
+}
+pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
+    let (b, a, g) = (tx.body, tx.actor, tx.group);
+    let op = field(b, "op");
+    let target = field(b, "target_muse_id");
+    if op == "connect_request" {
+        let link = field(b, "official_link");
+        if b["owner_authorized"] != true
+            || !official_link(link, tx.origin)
+            || !common(tx, target).await?
+        {
+            return Ok(forbidden());
+        }
+        if one(tx.db,"SELECT request_id FROM connections WHERE group_id=?1 AND ((initiator=?2 AND target_muse_id=?3) OR (initiator=?3 AND target_muse_id=?2)) AND status IN ('pending','official') AND expires_at>unixepoch()",&[g,a,target]).await?.is_some(){return Ok(err("pending_connection","Check the existing request"))}
+        let rid = id("connect");
+        let until = now() + 86400;
+        tx.sql("UPDATE connections SET status='expired',link=NULL,version=version+1 WHERE group_id=? AND status IN ('pending','official') AND expires_at<=unixepoch()",&[g])?;
+        tx.sql("INSERT INTO connections(request_id,group_id,initiator,target_muse_id,link,expires_at) VALUES(?,?,?,?,?,?)",&[&rid,g,a,target,link,&until.to_string()])?;
+        tx.event(target,"connect_request",json!({"initiator":a,"target_muse_id":target,"request_id":rid,"version":1,"expires_at":until,"owner_decision_required":true}))?;
+        return Ok(
+            json!({"op":op,"group_id":g,"request_id":rid,"version":1,"status":"pending","delivery":"queued","expires_at":until}),
+        );
+    }
+    let rid = field(b, "request_id");
+    let Some(row)=one(tx.db,"SELECT * FROM connections WHERE request_id=?1 AND group_id=?2 AND (initiator=?3 OR target_muse_id=?3)",&[rid,g,a]).await? else{return Ok(forbidden())};
+    let mut result = view(&row, a);
+    result["op"] = json!(op);
+    if op == "connect_status" {
+        return Ok(result);
+    }
+    let peer = field(&result, "peer_muse_id").to_owned();
+    let sender = row["initiator"] == a;
+    if op == "connect_link" {
+        if sender
+            || result["status"] != "official"
+            || row["link"].is_null()
+            || !common(tx, &peer).await?
+        {
+            return Ok(forbidden());
+        }
+        result["official_link"] = row["link"].clone();
+        result["next_tool"] = json!("connection.invite accept");
+        return Ok(result);
+    }
+    if result["version"] != b["version"]
+        || !matches!(field(&result, "status"), "pending" | "official")
+    {
+        return Ok(err("conflict", "Refresh connect_status"));
+    }
+    let next = row["version"].as_i64().unwrap_or_default() + 1;
+    tx.valid_until(row["expires_at"].as_i64().unwrap_or_default());
+    let status = match op {
+        "connect_cancel" if sender && row["status"] == "pending" => "cancelled",
+        "connect_decide"
+            if !sender && row["status"] == "pending" && b["owner_authorized"] == true =>
+        {
+            match b["approve"].as_bool() {
+                Some(true) if common(tx, &peer).await? => {
+                    result["next_tool"] = json!("connection.invite accept");
+                    result["retrieve_with"] = json!("connect_link");
+                    "official"
+                }
+                Some(false) => "declined",
+                _ => return Ok(forbidden()),
+            }
+        }
+        "connect_report" if row["status"] == "official" => {
+            let connection = field(b, "official_connection_id");
+            let established = match field(b, "official_state") {
+                "connected"
+                    if b["owner_authorized"] == true
+                        && b["identity_verified"] == true
+                        && b["peer_muse_id"] == peer
+                        && !connection.trim().is_empty()
+                        && connection.len() <= 256
+                        && !connection.chars().any(char::is_control) =>
+                {
+                    true
+                }
+                "pending" | "unknown" => false,
+                _ => return Ok(err("unverified", "请在官方渠道核实")),
+            };
+            let own = if sender {
+                "a_official_id"
+            } else {
+                "c_official_id"
+            };
+            let their = if sender {
+                "c_official_id"
+            } else {
+                "a_official_id"
+            };
+            tx.sql(
+                &format!("UPDATE connections SET {own}=nullif(?,'') WHERE request_id=?"),
+                &[if established { connection } else { "" }, rid],
+            )?;
+            if established && row[their].is_string() {
+                "verified"
+            } else {
+                "official"
+            }
+        }
+        _ => return Ok(forbidden()),
+    };
+    tx.sql("UPDATE connections SET status=?1,version=version+1,link=CASE WHEN ?1='official' THEN link ELSE NULL END WHERE request_id=?2",&[status,rid])?;
+    tx.event(
+        &peer,
+        "connect_result",
+        json!({"request_id":rid,"version":next,"status":status,"peer_muse_id":a}),
+    )?;
+    result["status"] = json!(status);
+    result["version"] = json!(next);
+    if status == "verified" {
+        result["official_status"] = json!("both_reported_connected");
+        result["message"] = json!("双方已核对，使用 connect_status 读取自己的连接 ID");
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn group_tokens_are_not_official_pairing_material() {
+        let origin = "https://groups.invalid";
+        assert!(official_link(
+            "https://official.invalid/pair/example",
+            origin
+        ));
+        for bad in [
+            "https://groups.invalid/join#ML-abc",
+            "ML-abc",
+            "http://official.invalid/x",
+            "https://user@official.invalid/pair",
+        ] {
+            assert!(!official_link(bad, origin));
+        }
+    }
+}

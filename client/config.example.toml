@@ -1,0 +1,9 @@
+# 守护进程使用服务器根地址。仅在本机联调时可用 ws://127.0.0.1:8787
+server = "wss://muselink.example.com"
+# 群订阅由服务端自动下发。首次配对允许零群。
+
+# 设备密钥文件须为 0600，内容是配对时取得的十六进制密钥
+token_file = "~/.config/muselink/device.token"
+
+# 每套服务器和设备身份使用独立目录。首次启动自动创建，已有目录须为 0700
+socket_path = "~/.local/share/muselink/bridge.sock"

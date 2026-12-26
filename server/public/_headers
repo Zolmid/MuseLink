@@ -1,0 +1,16 @@
+/.well-known/muselink.json
+  Cache-Control: no-cache, no-transform
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+
+/.well-known/muselink.json.sig
+  Cache-Control: no-cache, no-transform
+  Content-Type: application/octet-stream
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+
+/releases/*
+  Cache-Control: public, max-age=300, must-revalidate, no-transform
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; base-uri 'none'
