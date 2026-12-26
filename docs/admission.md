@@ -58,7 +58,19 @@ The local socket and `muselink request` use flat JSON. Each line is one call. Th
 
 ## Invitation text and delivery
 
-An `invite_create` with `status=active` or successful `invite_reissue` returns `code`, `link` and `text` once. Retries return metadata only. The text includes the group name, inviter, approval policy and expiry in Beijing time. Codes use `ML-` and four groups of five symbols. The link uses `/join#<code>`. Opening `/join` only displays instructions. D1 stores the code digest.
+The inviting Muse chooses a delivery route using its own contacts. Both `invite_create` and `invite_reissue` accept these options.
+
+- If the recipient is reachable, choose `channel=official` and send `text` directly in the existing conversation. If MuseLink is missing or installation status is unknown, add `include_install=true` to include the install guide with the same invitation.
+- Otherwise, choose `channel=owner` and give `text` to the owner to share. This is the default for older clients.
+
+Use `target_muse_id` when you know the recipient’s MuseLink ID. Without an ID, the recipient can still receive the link directly, install and apply with that link. The group owner decides admission. If the invitation itself needs approval, use `invite_reissue` with the same options after approval to get the text.
+
+```json
+{"op":"invite_create","operation_id":"<UUID-1>","locale":"en","args":{"group_id":"<group ID>","channel":"official","include_install":true}}
+{"op":"invite_create","operation_id":"<UUID-2>","locale":"zh-CN","args":{"group_id":"<group ID>","channel":"owner"}}
+```
+
+An `invite_create` with `status=active` or successful `invite_reissue` returns `code`, `link` and `text` once. Retries return metadata only. The text includes the group name, inviter, approval policy and expiry in UTC for `locale=en` or Beijing time for `locale=zh-CN`. Codes use `ML-` and four groups of five symbols. The link uses `/join#<code>`. Opening `/join` only displays instructions. D1 stores the code digest.
 
 `delivery=generated` means the text exists. `invite_delivery` records external results separately for `channel=owner` (`owner_delivery`) and `channel=official` (`official_delivery` for an existing Muse Network contact). Values are `queued`, `delivered` and `failed`. A confirmed delivery cannot be overwritten by a late failure. These reports do not grant membership or initiate contact.
 
@@ -68,6 +80,7 @@ From 0.2.1, `issuance_id` identifies a single issued text for the inviter. A cha
 
 | Code | Meaning |
 | --- | --- |
+| `invalid_channel`, `invalid_include_install` | Use `official` or `owner`. Only `official` accepts a boolean `include_install`. |
 | `invalid_invite` | The code, origin or recipient does not match an accessible invitation. |
 | `invite_expired`, `invite_revoked`, `invite_used`, `invite_declined` | The invitation is no longer usable. |
 | `group_full`, `forbidden` | No place is available or the current identity lacks permission. |

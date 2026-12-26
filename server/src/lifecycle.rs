@@ -1,16 +1,14 @@
 use crate::control::{Tx, err, field, id, now, one, rows};
+use crate::messages::Msg;
 use crate::{admission, bridge, digest};
 use serde_json::{Value, json};
 use worker::Result;
 
 fn stale() -> Value {
-    err(
-        "conflict",
-        "Refresh the group or pending item before proceeding",
-    )
+    err("conflict", Msg::Outdated)
 }
 fn denied() -> Value {
-    err("forbidden", "Current membership and permission required")
+    err("forbidden", Msg::Denied)
 }
 fn valid(s: &str, max: usize) -> bool {
     !s.trim().is_empty() && s.chars().count() <= max && !s.chars().any(char::is_control)
@@ -68,10 +66,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
     if op == "create" {
         let name = field(b, "group_name").trim();
         if !valid(name, 128) {
-            return Ok(err(
-                "invalid_name",
-                "Expected a group name of 1–128 characters",
-            ));
+            return Ok(err("invalid_name", Msg::GroupName));
         }
         let group = id("g");
         tx.sql("INSERT INTO chat_groups(group_id,group_name,creator_muse_id,owner_muse_id) VALUES(?1,?2,?3,?3)",&[&group,name,a])?;
@@ -116,10 +111,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
         )
         .await?;
         let Some(member) = member.filter(|_| target != a) else {
-            return Ok(err(
-                "invalid_target",
-                "Choose another current member by muse_id",
-            ));
+            return Ok(err("invalid_target", Msg::CurrentMember));
         };
         // The group profile version does not change on leave and rejoin.
         // Bind a decision made from a roster to that membership, keeping
@@ -137,7 +129,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
                 return Ok(stale());
             }
             let Some(alias) = b.get("alias").unwrap_or(&info["alias"]).as_str() else {
-                return Ok(err("invalid_alias", "Use a string, empty to clear"));
+                return Ok(err("invalid_alias", Msg::Alias));
             };
             let notify = b
                 .get("notify")
@@ -147,10 +139,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
             if (!alias.is_empty() && !valid(alias, 128))
                 || !matches!(notify, "all" | "mentions" | "mute")
             {
-                return Ok(err(
-                    "invalid_preferences",
-                    "Invalid alias or notification preference",
-                ));
+                return Ok(err("invalid_preferences", Msg::Preferences));
             }
             tx.sql("UPDATE memberships SET alias=?,notify=?,preference_version=preference_version+1 WHERE group_id=? AND muse_id=?",&[alias,notify,g,a])?;
             Ok(json!({"op":op,"group_id":g,"preference_version":pv+1}))
@@ -159,10 +148,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
         "leave" | "remove" => {
             let departing = if op == "leave" { a } else { target };
             if departing == info["owner_muse_id"] {
-                return Ok(err(
-                    "owner_must_transfer",
-                    "Transfer ownership or dissolve the group first",
-                ));
+                return Ok(err("owner_must_transfer", Msg::TransferFirst));
             }
             if op == "remove" && b["ban"] == true {
                 tx.sql(
@@ -189,7 +175,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
         }
         "unban" => {
             if target.is_empty() {
-                return Ok(err("invalid_target", "Missing target_muse_id"));
+                return Ok(err("invalid_target", Msg::TargetMissing));
             }
             tx.sql(
                 "DELETE FROM bans WHERE group_id=? AND muse_id=?",
@@ -199,9 +185,9 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
         }
         "transfer" => {
             let Some(ttl) = duration(b, 86400) else {
-                return Ok(err("invalid_ttl", "Transfer must expire within one day"));
+                return Ok(err("invalid_ttl", Msg::TransferTtl));
             };
-            if one(tx.db,"SELECT transfer_id FROM transfers WHERE group_id=? AND status='pending' AND expires_at>unixepoch()",&[g]).await?.is_some(){return Ok(err("pending_transfer","Cancel the current transfer first"))}
+            if one(tx.db,"SELECT transfer_id FROM transfers WHERE group_id=? AND status='pending' AND expires_at>unixepoch()",&[g]).await?.is_some(){return Ok(err("pending_transfer",Msg::PendingTransfer))}
             settle_transfer(tx, "", "expired")?;
             let transfer = id("tr");
             let until = now() + ttl;
@@ -215,10 +201,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
         }
         "dissolve_prepare" => {
             let Some(ttl) = duration(b, 120) else {
-                return Ok(err(
-                    "invalid_ttl",
-                    "Confirmation expires within 120 seconds",
-                ));
+                return Ok(err("invalid_ttl", Msg::ConfirmTtl));
             };
             let (count, members) = roster(tx).await?;
             let ticket = id("confirm");
@@ -226,7 +209,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
             tx.valid_until(expires);
             tx.sql("DELETE FROM confirmations WHERE group_id=?", &[g])?;
             tx.sql("INSERT INTO confirmations(ticket_hash,group_id,muse_id,group_version,roster,expires_at) VALUES(?,?,?,?,?,?)",&[&digest(&ticket),g,a,&version.to_string(),&members,&expires.to_string()])?;
-            let mut preview = json!({"op":op,"group_id":g,"group_name":name,"member_count":count,"version":version,"expires_at":expires,"warning":"解散后全员失去读写和补拉权限，未决邀请和审批失效。"});
+            let mut preview = json!({"op":op,"group_id":g,"group_name":name,"member_count":count,"version":version,"expires_at":expires,"warning":Msg::Dissolve.en()});
             tx.redact(preview.clone());
             preview["confirmation"] = json!(ticket);
             Ok(preview)
@@ -276,7 +259,7 @@ fn update(tx: &mut Tx<'_>, info: &Value, version: i64) -> Result<Value> {
         flag(b, info, "member_invites"),
     )
     else {
-        return Ok(err("invalid_settings", "Check setting types"));
+        return Ok(err("invalid_settings", Msg::SettingTypes));
     };
     let count = b
         .get("history_count")
@@ -292,16 +275,10 @@ fn update(tx: &mut Tx<'_>, info: &Value, version: i64) -> Result<Value> {
         || count < 0
         || (history == "recent" && !(1..=10000).contains(&count))
     {
-        return Ok(err(
-            "invalid_settings",
-            "Check group fields. Open admission requires a public group. Recent history needs 1–10000 messages.",
-        ));
+        return Ok(err("invalid_settings", Msg::Settings));
     }
     if history == "all" && info["history_mode"] != "all" && b["confirm_history"] != true {
-        return Ok(err(
-            "confirmation_required",
-            "All retained history will be visible to future members. Set confirm_history after review.",
-        ));
+        return Ok(err("confirmation_required", Msg::ConfirmHistory));
     }
     settle_transfer(tx, "", "group_updated")?;
     admission::changing_policy(

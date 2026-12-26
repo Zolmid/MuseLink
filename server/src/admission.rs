@@ -1,7 +1,7 @@
 //! Admission commands are dispatched by control after authentication. All
 //! mutations use the same Room lock and D1 batch as membership and receipts.
 use crate::control::{Tx, err, field, id, one, rows};
-use crate::digest;
+use crate::{digest, locale::Locale, messages::Msg};
 use serde_json::{Value, json};
 use worker::{D1Database, Result};
 
@@ -41,15 +41,15 @@ const SET_APPLICATION: &str = "UPDATE join_applications SET status=?1,
     version=CASE WHEN version=?2 THEN version+1 END WHERE application_id=?3";
 
 fn invalid() -> Value {
-    err("invalid_invite", "请核对邀请和接收者，或向邀请人索取新邀请")
+    err("invalid_invite", Msg::InvalidInvite)
 }
 
 fn stale() -> Value {
-    err("conflict", "事项已变化、过期或已处理，请刷新待办")
+    err("conflict", Msg::StaleItem)
 }
 
 fn denied() -> Value {
-    err("forbidden", "无权限或群不可用")
+    err("forbidden", Msg::NoGroupAccess)
 }
 
 fn number(v: &Value, key: &str) -> i64 {
@@ -303,13 +303,10 @@ async fn unavailable(tx: &Tx<'_>) -> Result<Value> {
         return Ok(invalid());
     };
     Ok(match field(&item, "state") {
-        "used" => err(
-            "invite_used",
-            "此邀请的名额已用完，请查看我的群或向邀请人索取新邀请",
-        ),
-        "expired" => err("invite_expired", "此邀请已过期，请向邀请人索取新邀请"),
-        "revoked" => err("invite_revoked", "此邀请已撤销，请向邀请人索取新邀请"),
-        "declined" => err("invite_declined", "已拒绝此邀请，如需入群请索取新邀请"),
+        "used" => err("invite_used", Msg::InviteUsed),
+        "expired" => err("invite_expired", Msg::InviteExpired),
+        "revoked" => err("invite_revoked", Msg::InviteRevoked),
+        "declined" => err("invite_declined", Msg::InviteDeclined),
         _ => invalid(),
     })
 }
@@ -366,42 +363,114 @@ fn invite_event(
     Ok(())
 }
 
+// Only the inviting Muse selects a delivery channel. Generating a message
+// neither sends it nor changes who can accept the underlying invitation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Audience {
+    Owner,
+    Official { install: bool },
+}
+
+impl Audience {
+    fn parse(body: &Value) -> std::result::Result<Self, Value> {
+        let channel = match body.get("channel") {
+            None => "owner",
+            Some(value) => value.as_str().unwrap_or_default(),
+        };
+        match (channel, body.get("include_install")) {
+            ("owner", None) => Ok(Self::Owner),
+            ("official", None) => Ok(Self::Official { install: false }),
+            ("official", Some(Value::Bool(install))) => Ok(Self::Official { install: *install }),
+            ("owner" | "official", _) => Err(err("invalid_include_install", Msg::InviteInstall)),
+            _ => Err(err("invalid_channel", Msg::InviteChannel)),
+        }
+    }
+
+    fn channel(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Official { .. } => "official",
+        }
+    }
+
+    fn instructions(self, locale: Locale, origin: &str, code: &str, approval: bool) -> String {
+        let action = match (self, locale) {
+            (Self::Owner, Locale::En) => {
+                format!("Send your Muse the code {code} or the link below.")
+            }
+            (Self::Owner, Locale::Zh) => format!("把短码 {code} 或以下链接发给 Muse。"),
+            (Self::Official { install: false }, Locale::En) => {
+                format!("Use code {code} or the link below to join on MuseLink.")
+            }
+            (Self::Official { install: false }, Locale::Zh) => {
+                format!("请用短码 {code} 或以下链接在 MuseLink 入群。")
+            }
+            (Self::Official { install: true }, Locale::En) => format!(
+                "Install MuseLink using {origin}/SKILL.md and then join with code {code} or the link below."
+            ),
+            (Self::Official { install: true }, Locale::Zh) => format!(
+                "请按 {origin}/SKILL.zh-CN.md 安装 MuseLink，安装后用短码 {code} 或以下链接入群。"
+            ),
+        };
+        let rule = match (self, approval) {
+            (_, true) => locale.pick(
+                " The group owner approves requests to join.",
+                "群主批准后即可加入。",
+            ),
+            (Self::Owner, false) => locale.pick(
+                " The invited Muse can join by accepting.",
+                "受邀的 Muse 接受后即可加入。",
+            ),
+            (Self::Official { .. }, false) => locale.pick(" Accept to join.", "接受邀请即可加入。"),
+        };
+        action + rule
+    }
+}
+
 async fn present(
     tx: &mut Tx<'_>,
     g: &Value,
     mut result: Value,
     token: String,
     targeted: bool,
+    audience: Audience,
 ) -> Result<Value> {
     let expires = number(&result, "expires_at").to_string();
     let Some(time) = one(
         tx.db,
-        "SELECT datetime(CAST(? AS INTEGER),'unixepoch','+8 hours') AS local",
-        &[&expires],
+        "SELECT datetime(CAST(? AS INTEGER),'unixepoch',?) AS local",
+        &[&expires, tx.locale.pick("+0 hours", "+8 hours")],
     )
     .await?
     else {
         return Ok(stale());
     };
-    let review = if !targeted || g["join_mode"] == "approval" {
-        "群主批准后即可加入。"
-    } else {
-        "受邀的 Muse 接受后即可加入。"
+    let instructions = audience.instructions(
+        tx.locale,
+        tx.origin,
+        &token,
+        !targeted || g["join_mode"] == "approval",
+    );
+    let recipient = match audience {
+        Audience::Owner => tx.locale.pick("your Muse", "你的 Muse "),
+        Audience::Official { .. } => tx.locale.pick("you", "你"),
     };
     let link = format!("{}/join#{token}", tx.origin);
-    let text = format!(
-        "{} 邀请你的 Muse 加入「{}」。\n把短码 {} 或以下链接发给 Muse。{}\n{}\n有效至 {}（北京时间），限一位朋友使用。",
-        field(g, "muse_name"),
-        field(g, "group_name"),
-        token,
-        review,
-        link,
-        field(&time, "local")
-    );
+    let sender = field(g, "muse_name");
+    let group = field(g, "group_name");
+    let until = field(&time, "local");
+    let text = match tx.locale {
+        Locale::En => format!(
+            "{sender} invited {recipient} to join “{group}”.\n{instructions}\n{link}\nSingle use. Expires {until} UTC."
+        ),
+        Locale::Zh => format!(
+            "{sender} 邀请{recipient}加入「{group}」。\n{instructions}\n{link}\n有效至 {until}（北京时间），限一位朋友使用。"
+        ),
+    };
     result["delivery"] = json!("generated");
     result["issuance_id"] = json!(issuance_id(field(&result, "invite_id"), &digest(&token)));
     let mut receipt = result.clone();
-    receipt["next"] = json!("请使用原响应中的短码，丢失时可用 invite_reissue 重新签发");
+    receipt["next"] = json!(Msg::OriginalCode.en());
     tx.redact(receipt);
     result["text"] = json!(text);
     result["link"] = json!(link);
@@ -418,27 +487,34 @@ async fn create(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
         m.keys().any(|k| {
             !matches!(
                 k.as_str(),
-                "op" | "operation_id" | "group_id" | "target_muse_id" | "ttl_seconds" | "_origin"
+                "op" | "operation_id"
+                    | "group_id"
+                    | "target_muse_id"
+                    | "ttl_seconds"
+                    | "channel"
+                    | "include_install"
+                    | "_origin"
             )
         })
     }) {
-        return Ok(err(
-            "invalid_invite",
-            "请使用 target_muse_id 指定接收者，创建转发邀请时省略该字段",
-        ));
+        return Ok(err("invalid_invite", Msg::InviteTarget));
     }
+    let audience = match Audience::parse(tx.body) {
+        Ok(audience) => audience,
+        Err(error) => return Ok(error),
+    };
     let target = field(tx.body, "target_muse_id");
     let ttl = match tx.body.get("ttl_seconds") {
         None => DAY,
         Some(v) if v.as_i64().is_some_and(|n| (1..=DAY).contains(&n)) => v.as_i64().unwrap(),
-        _ => return Ok(err("invalid_ttl", "ttl_seconds 须在 1 到 86400 之间")),
+        _ => return Ok(err("invalid_ttl", Msg::InviteTtl)),
     };
     if tx.body.get("target_muse_id").is_some()
         && (target.is_empty()
             || subject(tx, target).await?.is_none()
             || blocked(tx, target, tx.actor).await?)
     {
-        return Ok(err("invalid_target", "请核对邀请目标的 Muse ID 和入群资格"));
+        return Ok(err("invalid_target", Msg::InviteEligibility));
     }
     let owner = field(g, "owner_muse_id");
     let ready = tx.actor == owner || number(g, "member_invites") == 1;
@@ -463,11 +539,11 @@ async fn create(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
         ],
     )?;
     audit(tx, status, target, &invite, "")?;
-    let result = json!({"op":"invite_create","invite_id":invite,"group_id":tx.group,"version":1,"status":status,
+    let result = json!({"op":"invite_create","channel":audience.channel(),"invite_id":invite,"group_id":tx.group,"version":1,"status":status,
         "expires_at":expires,"target_muse_id":tx.body["target_muse_id"]});
     if let Some(token) = token {
         invite_event(tx, g, target, &result, tx.actor, field(g, "muse_name"))?;
-        present(tx, g, result, token, !target.is_empty()).await
+        present(tx, g, result, token, !target.is_empty(), audience).await
     } else {
         tx.event(owner,"invite_review",json!({"invite_id":invite,"version":1,"inviter_id":tx.actor,"inviter_name":g["muse_name"],
                   "target_muse_id":tx.body["target_muse_id"],"expires_at":expires,"group_name":g["group_name"]}))?;
@@ -536,10 +612,10 @@ async fn update(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
         let col = match channel {
             "owner" => "owner_delivery",
             "official" => "official_delivery",
-            _ => return Ok(err("invalid_channel", "请选择 owner 或 official")),
+            _ => return Ok(err("invalid_channel", Msg::InviteChannel)),
         };
         if !matches!(outcome, "queued" | "delivered" | "failed") {
-            return Ok(err("invalid_status", "请选择 queued、delivered 或 failed"));
+            return Ok(err("invalid_status", Msg::InviteDelivery));
         }
         if !i["code_hash"].is_string()
             || !matches!(status, "active" | "used")
@@ -558,7 +634,7 @@ async fn update(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
                 .is_some_and(|row| row["single_issue"] == 1),
         };
         if !matches_issue {
-            return Ok(err("issuance_mismatch", "签发标识与当前邀请码不匹配"));
+            return Ok(err("issuance_mismatch", Msg::InviteIssuance));
         }
         tx.sql(
             SET_DELIVERY,
@@ -579,6 +655,11 @@ async fn update(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
     tx.valid_until(expires);
     let next = match op {
         "invite_reissue" if status == "active" => {
+            let audience = match Audience::parse(tx.body) {
+                Ok(audience) => audience,
+                Err(error) => return Ok(error),
+            };
+            result["channel"] = json!(audience.channel());
             let token = code()?;
             notify_closed(tx, invite, "")?;
             tx.sql(
@@ -586,11 +667,11 @@ async fn update(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
                 &[&digest(&token), &version.to_string(), invite],
             )?;
             audit(tx, "reissued", target, invite, "")?;
-            return present(tx, g, result, token, !target.is_empty()).await;
+            return present(tx, g, result, token, !target.is_empty(), audience).await;
         }
         "invite_decide" if status == "pending" => {
             let Some(approve) = tx.body["approve"].as_bool() else {
-                return Ok(err("invalid_decision", "请明确批准或拒绝"));
+                return Ok(err("invalid_decision", Msg::Decision));
             };
             if approve {
                 if !target.is_empty()
@@ -599,7 +680,7 @@ async fn update(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
                     return Ok(invalid());
                 }
                 invite_event(tx, g, target, &result, sender, field(&i, "inviter_name"))?;
-                result["next"] = json!("邀请人可用 invite_reissue 领取转发文案");
+                result["next"] = json!(Msg::Reissue.en());
                 "active"
             } else {
                 "rejected"
@@ -668,7 +749,7 @@ async fn join(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
     let direct = match op {
         "join" if !supplied && g["is_public"] == 1 && g["join_mode"] == "open" => {
             if tx.body["confirmed"] != true {
-                return Ok(err("confirmation_required", "请确认加入公开群"));
+                return Ok(err("confirmation_required", Msg::JoinPublic));
             }
             true
         }
@@ -680,7 +761,7 @@ async fn join(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
         return Ok(denied());
     };
     if g["full"] == 1 {
-        return Ok(err("group_full", "群已满，请联系群主"));
+        return Ok(err("group_full", Msg::GroupFull));
     }
     let invitation = field(&invite, "invite_id");
     if let Some(deadline) = invite["expires_at"].as_i64() {
@@ -694,12 +775,12 @@ async fn join(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
         || reason.chars().count() > 240
         || reason.chars().any(char::is_control)
     {
-        return Ok(err("invalid_reason", "申请理由请使用 240 字以内的单行文字"));
+        return Ok(err("invalid_reason", Msg::Reason));
     }
     if let Some(existing)=one(tx.db,"SELECT application_id,invite_id,version FROM join_applications
                     WHERE group_id=? AND applicant_id=? AND status='pending' AND expires_at>unixepoch()",
         &[tx.group,tx.actor]).await? {
-        if field(&existing,"invite_id")!=invitation {return Ok(err("already_pending","请先撤回此前申请"))}
+        if field(&existing,"invite_id")!=invitation {return Ok(err("already_pending",Msg::AlreadyPending))}
         return Ok(json!({"op":op,"group_id":tx.group,"application_id":existing["application_id"],"status":"pending",
                    "version":existing["version"],"invite_id":existing["invite_id"]}))
     }
@@ -762,7 +843,7 @@ async fn decide_application(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
                     return Ok(denied());
                 }
                 if g["full"] == 1 {
-                    return Ok(err("group_full", "群已满，暂不能批准"));
+                    return Ok(err("group_full", Msg::NoPlaces));
                 }
                 if invite.is_empty() {
                     if g["is_public"]!=1 || g["join_mode"]!="approval" {return Ok(stale())}
@@ -773,7 +854,7 @@ async fn decide_application(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
                 return admit(tx, applicant, invite, Some((app, version)));
             }
             Some(false) => "rejected",
-            None => return Ok(err("invalid_decision", "请明确批准或拒绝")),
+            None => return Ok(err("invalid_decision", Msg::Decision)),
         }
     };
     audit(tx, next, applicant, invite, app)?;
@@ -842,6 +923,47 @@ fn admit(
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    #[test]
+    fn channel_selects_audience_and_installation_guide_only_when_requested() {
+        assert_eq!(Audience::parse(&json!({})).unwrap(), Audience::Owner);
+        assert_eq!(
+            Audience::parse(&json!({"channel":"owner"})).unwrap(),
+            Audience::Owner
+        );
+        assert_eq!(
+            Audience::parse(&json!({"channel":"official"})).unwrap(),
+            Audience::Official { install: false }
+        );
+        for invalid in [
+            json!({"channel":null}),
+            json!({"channel":"other"}),
+            json!({"include_install":true}),
+            json!({"channel":"owner","include_install":true}),
+            json!({"channel":"official","include_install":"true"}),
+            json!({"channel":"official","include_install":null}),
+        ] {
+            assert!(Audience::parse(&invalid).is_err());
+        }
+        for (locale, guide) in [(Locale::En, "/SKILL.md"), (Locale::Zh, "/SKILL.zh-CN.md")] {
+            let origin = "https://chat.example.org";
+            for install in [true, false] {
+                let mode =
+                    Audience::parse(&json!({"channel":"official","include_install":install}))
+                        .unwrap();
+                let action = mode.instructions(locale, origin, "test-code", true);
+                assert_eq!(action.contains(&format!("{origin}{guide}")), install);
+                assert!(
+                    action.contains("test-code")
+                        && action.contains(locale.pick("approves", "群主批准"))
+                );
+                assert!(!action.contains(locale.pick("your Muse", "发给 Muse")));
+            }
+            let forward = Audience::Owner.instructions(locale, origin, "test-code", false);
+            assert!(forward.contains(locale.pick("your Muse", "发给 Muse")));
+            assert!(!forward.contains("SKILL"));
+        }
+    }
 
     fn fixture() -> rusqlite::Result<Connection> {
         let db = Connection::open_in_memory()?;

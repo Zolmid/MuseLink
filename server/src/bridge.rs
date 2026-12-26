@@ -1,6 +1,7 @@
 //! The Muse runtime owns the official tools. A notification never carries
 //! a pairing URL. Only the selected recipient may retrieve the private handoff.
 use crate::control::{Tx, err, field, id, now, one, rows};
+use crate::messages::Msg;
 use serde_json::{Value, json};
 use worker::{Result, Url};
 
@@ -9,7 +10,7 @@ pub fn cleanup(tx: &mut Tx<'_>, departing: Option<&str>) -> Result<()> {
     tx.sql("UPDATE connections SET status='cancelled',link=NULL,version=version+1 WHERE group_id=?1 AND status='pending' AND (?2='' OR initiator=?2 OR target_muse_id=?2)",&[tx.group,departing.unwrap_or_default()])
 }
 fn forbidden() -> Value {
-    err("forbidden", "Private request unavailable")
+    err("forbidden", Msg::PrivateRequest)
 }
 // A request has exactly one initial notice. The server-generated request ID
 // lets both sides query its ACK even after the recipient's payload is cleared.
@@ -62,20 +63,20 @@ fn view(row: &Value, actor: &str) -> Value {
     let mut value = json!({"request_id":row["request_id"],"group_id":row["group_id"],"version":row["version"],"status":status,
         "method":row["method"],"side":if initiator{"initiator"}else{"recipient"},
         "peer_muse_id":row[if initiator{"target_muse_id"}else{"initiator"}],"expires_at":row["expires_at"],
-        "official_status":"unverified","message":"建联状态待确认"});
+        "official_status":"unverified","message":Msg::Unconfirmed.en()});
     value["my_report"] = row[if initiator { "a_state" } else { "c_state" }].clone();
     if status == "official" {
         value["next_tool"] = json!("connection.list");
         value["handoff_closed"] = json!(row["handoff_closed"] == 1);
         if row["method"] == "name" && row["handoff_closed"] == 0 {
             value["message"] = if initiator {
-                json!("已同意按姓名邀请，等待发起方提交。")
+                json!(Msg::NameReady.en())
             } else {
-                json!("等待对方发出官方邀请。")
+                json!(Msg::NamePending.en())
             };
         }
         if value["my_report"] == "pending" {
-            value["message"] = json!("上次查询时官方邀请仍在等待。");
+            value["message"] = json!(Msg::OfficialPending.en());
         }
     }
     if status == "verified" {
@@ -86,7 +87,7 @@ fn view(row: &Value, actor: &str) -> Value {
             "c_official_id"
         }]
         .clone();
-        value["message"] = json!("双方已确认建联。");
+        value["message"] = json!(Msg::Connected.en());
     }
     value
 }
@@ -100,10 +101,7 @@ pub async fn history(tx: &Tx<'_>) -> Result<Value> {
             .get(*k)
             .is_some_and(|v| !v.as_str().is_some_and(crate::valid_group))
     }) {
-        return Ok(err(
-            "invalid_query",
-            "Expected stable non-empty identifiers",
-        ));
+        return Ok(err("invalid_query", Msg::Identifiers));
     }
     let mut items = rows(
         tx.db,
@@ -126,7 +124,7 @@ pub async fn history(tx: &Tx<'_>) -> Result<Value> {
     Ok(
         json!({"op":"connect_history","items":items,"next_after_id":next,
         "requires_official_recheck":true, "next_tool":"connection.list",
-        "message":"已确认的建联历史。"}),
+        "message":Msg::ConnectionHistory.en()}),
     )
 }
 
@@ -152,13 +150,10 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
                 return Ok(forbidden());
             };
             if epoch != &member["epoch"] {
-                return Ok(err(
-                    "conflict",
-                    "Refresh the group roster and confirm the target",
-                ));
+                return Ok(err("conflict", Msg::RefreshRoster));
             }
         }
-        if one(tx.db,"SELECT request_id FROM connections WHERE group_id=?1 AND ((initiator=?2 AND target_muse_id=?3) OR (initiator=?3 AND target_muse_id=?2)) AND status IN ('pending','official') AND expires_at>unixepoch()",&[g,a,target]).await?.is_some(){return Ok(err("pending_connection","Check the existing request"))}
+        if one(tx.db,"SELECT request_id FROM connections WHERE group_id=?1 AND ((initiator=?2 AND target_muse_id=?3) OR (initiator=?3 AND target_muse_id=?2)) AND status IN ('pending','official') AND expires_at>unixepoch()",&[g,a,target]).await?.is_some(){return Ok(err("pending_connection",Msg::PendingConnection))}
         let rid = id("connect");
         let until = now() + 86400;
         tx.sql("UPDATE connections SET status='expired',link=NULL,version=version+1 WHERE group_id=? AND status IN ('pending','official') AND expires_at<=unixepoch()",&[g])?;
@@ -206,7 +201,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
     if result["version"] != b["version"]
         || !matches!(field(&result, "status"), "pending" | "official")
     {
-        return Ok(err("conflict", "Refresh connect_status"));
+        return Ok(err("conflict", Msg::RefreshStatus));
     }
     let next = row["version"].as_i64().unwrap_or_default() + 1;
     tx.valid_until(row["expires_at"].as_i64().unwrap_or_default());
@@ -222,7 +217,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
                         result["retrieve_with"] = json!("connect_link");
                     } else {
                         result["next_tool"] = json!("connection.list");
-                        result["message"] = json!("已同意对接，等待官方邀请。");
+                        result["message"] = json!(Msg::Accepted.en());
                     }
                     "official"
                 }
@@ -244,7 +239,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
                     true
                 }
                 "pending" | "unknown" => false,
-                _ => return Ok(err("unverified", "建联状态待确认")),
+                _ => return Ok(err("unverified", Msg::Unconfirmed)),
             };
             let own = if sender {
                 "a_official_id"
@@ -266,9 +261,9 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
             )?;
             result["my_report"] = json!(reported);
             result["message"] = if reported == "pending" {
-                json!("上次查询时官方邀请仍在等待。")
+                json!(Msg::OfficialPending.en())
             } else {
-                json!("建联状态待确认")
+                json!(Msg::Unconfirmed.en())
             };
             if established && row[their].is_string() {
                 "verified"
@@ -289,7 +284,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
     if status == "verified" {
         result["official_status"] = json!("both_reported_connected");
         result["next_tool"] = json!("connection.get");
-        result["message"] = json!("双方已核对，使用 connect_status 读取自己的连接 ID");
+        result["message"] = json!(Msg::ConnectionId.en());
     }
     Ok(result)
 }

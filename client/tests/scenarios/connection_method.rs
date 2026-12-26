@@ -90,6 +90,12 @@ async fn v2_private_named_handoff_and_membership_lifetime() -> Result<()> {
         "owner_authorized":true,"version":1});
     ensure!(command(port, &b, write_op(decision.clone())).await?["op"] == "error");
     let offered = matrix.verify(&c, decision).await?;
+    let mut query = check();
+    query["locale"] = json!("zh-CN");
+    let zh = command(port, &a, query).await?;
+    assert_eq!(zh["message"], "已同意按姓名邀请，等待发起方提交。");
+    assert_eq!(zh["method"], "name");
+    assert_eq!(zh["next_tool"], "connection.list");
     ensure!(
         offered["official_status"] == "unverified"
             && offered["next_tool"] == "connection.list"

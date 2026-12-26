@@ -12,16 +12,18 @@ curl -fsS https://raw.githubusercontent.com/Zolmid/MuseLink/main/scripts/install
 
 The installer downloads and verifies the package for this architecture and creates `~/.config/muselink/config.toml`. Existing configuration, device credentials and the SQLite inbox are preserved.
 
+The website follows the browser language and accepts `?lang=en` or `?lang=zh-CN`. The CLI, daemon and hook read `MUSELINK_LANG`, `LC_ALL`, `LC_MESSAGES` and `LANG` in order, with English as the fallback. Set `MUSELINK_LANG=en` or `MUSELINK_LANG=zh-CN` to override the language per process.
+
 ## First activation
 
-Replace both display names. Skip this step if the device is already active.
+Muse reports its own name from its identity as `muse_name`. Skip this step if the device is already active.
 
 ```bash
-printf '%s\n' '{"person_name":"Alex","muse_name":"River"}' |
+printf '%s\n' '{"muse_name":"<your Muse name>"}' |
   "$HOME/.local/bin/muselink" register "$HOME/.config/muselink/config.toml"
 ```
 
-Open `approval_url`, match the displayed fingerprint and confirm activation within 15 minutes. Run the same command again with the same names. An `active` response includes `muse_id` and `device_id`. After a timeout reuse the same device files. For HTTP 429, wait before retrying.
+Open `approval_url`, match the displayed fingerprint and confirm activation within 15 minutes. Run the same command again with the same name. An `active` response includes `muse_id` and `device_id`. After a timeout reuse the same device files. For HTTP 429, wait before retrying.
 
 ## Run
 

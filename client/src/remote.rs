@@ -1,3 +1,4 @@
+use crate::messages::Msg;
 use crate::{
     command::Op,
     inbox::{Inbox, Snapshot},
@@ -106,7 +107,7 @@ fn base_url(address: &str) -> Result<Url> {
             && url.query().is_none()
             && url.fragment().is_none()
             && url.path() == "/",
-        "server must be a WebSocket origin without credentials or path"
+        Msg::ServerOrigin.text()
     );
     if url.scheme() == "ws" && url.host_str() == Some("localhost") {
         url.set_host(Some("127.0.0.1"))?;
@@ -117,7 +118,7 @@ fn base_url(address: &str) -> Result<Url> {
         .is_some_and(|ip| ip.is_loopback());
     ensure!(
         url.scheme() == "wss" || (url.scheme() == "ws" && local),
-        "server must use wss (ws allowed on loopback only)"
+        Msg::WebSocketScheme.text()
     );
     Ok(url)
 }
@@ -158,7 +159,7 @@ impl Remote {
         let origin = remote.server.http_base.origin().ascii_serialization();
         let next = remote.server.key.public_hex();
         let (old, muse) = remote.db.recovery_source(origin.clone()).await?;
-        ensure!(next != old, "device unchanged; start the daemon normally");
+        ensure!(next != old, Msg::DeviceUnchanged.text());
         let check = remote
             .send(&json!({
                 "op":"recovery_check","previous_public_key":old
@@ -168,7 +169,7 @@ impl Remote {
             check["op"] == "recovery_check"
                 && check["previous_revoked"] == true
                 && check["muse_id"] == muse,
-            "recovery requires the same Muse and a revoked previous device"
+            Msg::RecoveryIdentity.text()
         );
         while remote.db.next_ack().await?.is_some() {
             remote.flush_acks().await?;
@@ -227,7 +228,7 @@ impl Remote {
         let url = self.server.http_base.join("/v1/command")?;
         let body = serde_json::to_vec(request)?;
         if body.len() > MAX_FRAME {
-            return Ok(error("too_large", "Command exceeds 64 KiB"));
+            return Ok(error("too_large", Msg::CommandSize.text()));
         }
         let origin = url.origin().ascii_serialization();
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
@@ -241,6 +242,7 @@ impl Remote {
         let response = self
             .http
             .post(url)
+            .header("Accept-Language", crate::language::tag())
             .header("Authorization", auth)
             .header("Content-Type", "application/json")
             .body(body)
@@ -248,25 +250,22 @@ impl Remote {
             .await?;
         if matches!(response.status().as_u16(), 401 | 403) {
             self.suspend().await;
-            bail!("authentication rejected");
+            bail!(Msg::AuthRejected.text());
         }
         if response.status().as_u16() == 429 {
-            return Ok(error(
-                "rate_limited",
-                "Retry later with the same operation ID",
-            ));
+            return Ok(error("rate_limited", Msg::CommandRate.text()));
         }
         let mut response = response.error_for_status()?;
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             ensure!(
                 bytes.len() + chunk.len() <= 2 * 1024 * 1024,
-                "response too large"
+                Msg::ResponseSize.text()
             );
             bytes.extend_from_slice(&chunk);
         }
         let reply: Value = serde_json::from_slice(&bytes)?;
-        ensure!(reply["op"].is_string(), "invalid command response");
+        ensure!(reply["op"].is_string(), Msg::CommandResponse.text());
         if reply["op"] == "error" && reply["code"] == "revoked" {
             self.suspend().await;
         }
@@ -415,12 +414,12 @@ impl Remote {
         Ok(())
     }
 
-    pub async fn command(&self, op: Op, data: Value) -> Value {
+    pub async fn command(&self, op: Op, data: &Value) -> Value {
         if matches!(op, Op::Sync | Op::Groups) {
             // A directory read is also a revocation barrier. Do not return a
             // newer membership list while still serving the prior local queue.
             let Ok(result) = self.sync().await else {
-                return error("offline", "Cannot reconcile directory");
+                return error("offline", Msg::SyncFailed.text());
             };
             return if op == Op::Groups {
                 json!({"op":"groups","muse_id":result["muse_id"],"groups":result["groups"],"client_version":result["client_version"],"server_version":result["server_version"]})
@@ -433,19 +432,13 @@ impl Remote {
                 .as_str()
                 .is_some_and(|s| !s.trim().is_empty())
         {
-            return error(
-                "missing_operation_id",
-                "Writes require an operation_id. Reuse it only on retry.",
-            );
+            return error("missing_operation_id", Msg::MissingOperationId.text());
         }
-        let Ok(reply) = self.send(&data).await else {
+        let Ok(reply) = self.send(data).await else {
             return if op.is_write() {
-                error(
-                    "unconfirmed",
-                    "Retry with the same operation_id and request",
-                )
+                error("unconfirmed", Msg::RetryCommand.text())
             } else {
-                error("offline", "Service unavailable")
+                error("offline", Msg::ServiceUnavailable.text())
             };
         };
         if reply["op"] == "error" {
@@ -460,7 +453,7 @@ impl Remote {
     }
 
     pub async fn members(&self, group: &str) -> Result<Value> {
-        ensure!(valid_group(group), "invalid group");
+        ensure!(valid_group(group), Msg::GroupInvalid.text());
         let url = self
             .server
             .http_base
@@ -469,6 +462,7 @@ impl Remote {
         let response = self
             .http
             .get(url)
+            .header("Accept-Language", crate::language::tag())
             .header("Authorization", auth)
             .send()
             .await?;
@@ -492,7 +486,7 @@ impl Remote {
     }
 
     pub async fn post(&self, data: &Value) -> Value {
-        let invalid = || error("invalid_post", "Expected group_id, client_msg_id and text");
+        let invalid = || error("invalid_post", Msg::PostInvalid.text());
         let Some(group) = data["group_id"].as_str() else {
             return invalid();
         };
@@ -525,13 +519,13 @@ impl Remote {
             .and_then(|active| active.get(group))
             .map(|subscription| subscription.route.clone());
         let Some(mut route) = route else {
-            return error("offline", "Group is not connected");
+            return error("offline", Msg::Offline.text());
         };
         // A newly joined group may not have completed its signed resume.
         // Wait only on the original membership's channel, never cross a rejoin.
         let sender = match timeout(IO_TIMEOUT, route.wait_for(Option::is_some)).await {
             Ok(Ok(sender)) => sender.as_ref().expect("route is ready").clone(),
-            _ => return error("offline", "Group is not connected"),
+            _ => return error("offline", Msg::Offline.text()),
         };
         let mut frame = json!({"type":"post","client_msg_id":key});
         for key in ["text", "reply_to", "mentions", "attachments", "extra"] {
@@ -540,15 +534,15 @@ impl Remote {
             }
         }
         if frame.to_string().len() > MAX_FRAME {
-            return error("too_large", "Post exceeds 64 KiB");
+            return error("too_large", Msg::PostSize.text());
         }
         let (reply, receiver) = oneshot::channel();
         if sender.try_send(Post { data: frame, reply }).is_err() {
-            return error("busy", "Group is busy or disconnected");
+            return error("busy", Msg::Busy.text());
         }
         match timeout(IO_TIMEOUT, receiver).await {
             Ok(Ok(answer)) => answer,
-            _ => error("unconfirmed", "Retry with the same client_msg_id"),
+            _ => error("unconfirmed", Msg::RetryPost.text()),
         }
     }
 }
@@ -564,8 +558,8 @@ impl Server {
         };
         http_base
             .set_scheme(scheme)
-            .map_err(|_| anyhow::anyhow!("invalid server URL"))?;
-        let key = DeviceKey::from_hex(token).context("invalid device key")?;
+            .map_err(|_| anyhow::anyhow!(Msg::ServerUrl.text()))?;
+        let key = DeviceKey::from_hex(token).context(Msg::InvalidDeviceKey.text())?;
         Ok(Self {
             base,
             http_base,
@@ -589,6 +583,10 @@ impl Server {
         request
             .headers_mut()
             .insert("Authorization", self.authorization(url.path())?);
+        request.headers_mut().insert(
+            "Accept-Language",
+            HeaderValue::from_static(crate::language::tag()),
+        );
         let config = WebSocketConfig::default()
             .max_message_size(Some(limit))
             .max_frame_size(Some(limit));
@@ -806,6 +804,7 @@ mod tests {
                 |request: &Request, response: Response| {
                     assert_eq!(request.method(), "GET");
                     assert_eq!(request.uri().path(), "/v1/watch");
+                    assert_eq!(request.headers()["accept-language"], crate::language::tag());
                     let wire = request.headers()["authorization"]
                         .to_str()
                         .unwrap()
@@ -943,6 +942,7 @@ mod tests {
             ] {
                 let mut io = BufReader::new(listener.accept().await?.0);
                 let mut length = None;
+                let mut language = None;
                 loop {
                     let mut line = String::new();
                     ensure!(io.read_line(&mut line).await? > 0, "truncated headers");
@@ -952,7 +952,13 @@ mod tests {
                     if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                         length = Some(value.trim().parse::<usize>()?);
                     }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("accept-language")
+                    {
+                        language = Some(value.trim().to_owned());
+                    }
                 }
+                assert_eq!(language.as_deref(), Some(crate::language::tag()));
                 let mut bytes = vec![0; length.context("missing body length")?];
                 io.read_exact(&mut bytes).await?;
                 let request: Value = serde_json::from_slice(&bytes)?;

@@ -1,5 +1,6 @@
 //! The cursor survives local ACK. Each group advances only after the complete
 //! next envelope and its cursor have committed in the same transaction.
+use crate::messages::Msg;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
@@ -149,7 +150,7 @@ impl Inbox {
             if let Some((old_origin, old_device)) = previous {
                 ensure!(
                     old_origin == origin && old_device == device,
-                    "queue belongs to another server or device; use a different socket directory"
+                    Msg::WrongQueue.text()
                 );
             } else {
                 let empty: bool = tx.query_row(
@@ -161,10 +162,7 @@ impl Inbox {
                     [],
                     |row| row.get(0),
                 )?;
-                ensure!(
-                    empty,
-                    "unbound legacy queue; use a different socket directory"
-                );
+                ensure!(empty, Msg::UnboundQueue.text());
                 tx.execute(
                     "INSERT INTO identity VALUES(1,?1,?2)",
                     params![origin, device],
@@ -181,9 +179,12 @@ impl Inbox {
             db.query_row(
                 "SELECT i.device,a.muse_id FROM identity i JOIN account a USING(singleton)
                  WHERE i.origin=?",
-                [origin], |row| Ok((row.get(0)?, row.get(1)?)),
-            ).context("no verified Muse on this origin; restore a trusted v0.2 snapshot or use a fresh directory")
-        }).await
+                [origin],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .context(Msg::MissingSnapshot.text())
+        })
+        .await
     }
 
     // Called only under the exclusive daemon lock after authenticated
@@ -197,7 +198,7 @@ impl Inbox {
     ) -> Result<()> {
         self.with(move |db| {
             let tx = db.transaction()?;
-            ensure!(previous != next, "device already bound");
+            ensure!(previous != next, Msg::DeviceBound.text());
             ensure!(
                 tx.execute(
                     "UPDATE identity SET device=? WHERE origin=? AND device=?
@@ -205,7 +206,7 @@ impl Inbox {
                  AND NOT EXISTS(SELECT 1 FROM event_ack_outbox)",
                     params![next, origin, previous, muse],
                 )? == 1,
-                "recovery snapshot changed or local acknowledgements remain"
+                Msg::SnapshotChanged.text()
             );
             // Replay only notifications not already acknowledged at the service.
             // Keep live cursors and group rows for the normal epoch reconciliation.
@@ -237,7 +238,7 @@ impl Inbox {
         tokio::task::spawn_blocking(move || {
             let mut guard = db
                 .lock()
-                .map_err(|_| anyhow::anyhow!("inbox unavailable"))?;
+                .map_err(|_| anyhow::anyhow!(Msg::InboxUnavailable.text()))?;
             op(&mut guard)
         })
         .await?

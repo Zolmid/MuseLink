@@ -693,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "muselink-bootstrap"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "ed25519-dalek",

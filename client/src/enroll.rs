@@ -1,5 +1,6 @@
 //! Device registration and local bindings for repeat requests.
 use crate::daemon::{read_config, read_token};
+use crate::messages::Msg;
 use anyhow::{Context, Result, bail, ensure};
 use muselink_auth::DeviceKey;
 use reqwest::{Client, Url};
@@ -23,18 +24,18 @@ fn now() -> Result<i64> {
 }
 
 fn origin(server: &str) -> Result<String> {
-    let url = Url::parse(server).context("invalid service origin")?;
+    let url = Url::parse(server).context(Msg::InvalidOrigin.text())?;
     let base = url.origin().ascii_serialization();
     ensure!(
         server == base || server == format!("{base}/"),
-        "expected a canonical WebSocket origin without credentials, path or query"
+        Msg::OriginFormat.text()
     );
     match url.scheme() {
         "wss" => Ok(base.replacen("wss:", "https:", 1)),
         "ws" if url.host_str() == Some("127.0.0.1") && url.port().is_some() => {
             Ok(base.replacen("ws:", "http:", 1))
         }
-        _ => bail!("expected wss://HOST or local ws://127.0.0.1:PORT"),
+        _ => bail!(Msg::LocalOrigin.text()),
     }
 }
 
@@ -42,31 +43,30 @@ fn digest(data: impl AsRef<[u8]>) -> String {
     hex::encode(Sha256::digest(data))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Profile {
-    person_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    person_name: Option<String>,
     muse_name: String,
 }
 
 fn profile(input: impl BufRead) -> Result<Value> {
     let mut line = Vec::new();
     input.take(4097).read_until(b'\n', &mut line)?;
-    ensure!(line.len() <= 4096, "registration input too long");
-    let profile: Profile = serde_json::from_slice(&line)
-        .map_err(|_| anyhow::anyhow!("expected one JSON line with person_name and muse_name"))?;
-    for name in [&profile.person_name, &profile.muse_name] {
+    ensure!(line.len() <= 4096, Msg::ProfileSize.text());
+    let mut profile: Profile =
+        serde_json::from_slice(&line).map_err(|_| anyhow::anyhow!(Msg::ProfileFormat.text()))?;
+    for name in std::iter::once(&mut profile.muse_name).chain(profile.person_name.as_mut()) {
         ensure!(
             !name.trim().is_empty()
                 && name.chars().count() <= 64
                 && !name.chars().any(char::is_control),
-            "each display name must contain 1 to 64 non-control characters"
+            Msg::NameFormat.text()
         );
+        *name = name.trim().to_owned();
     }
-    Ok(json!({
-        "person_name":profile.person_name.trim(),
-        "muse_name":profile.muse_name.trim()
-    }))
+    Ok(serde_json::to_value(profile)?)
 }
 
 fn legacy_body(profile: &Value) -> Result<Vec<u8>> {
@@ -97,18 +97,18 @@ fn binding(path: &Path) -> Result<Option<Binding>> {
     };
     ensure!(
         meta.is_file() && meta.permissions().mode() & 0o777 == 0o600 && meta.len() <= 4096,
-        "expected a private enrollment record (0600)"
+        Msg::BindingPermissions.text()
     );
     let record = serde_json::from_slice(&fs::read(path)?)
-        .map_err(|_| anyhow::anyhow!("invalid enrollment record"))?;
+        .map_err(|_| anyhow::anyhow!(Msg::BindingInvalid.text()))?;
     Ok(Some(record))
 }
 
 fn verify_bound_key(record: &Binding, origin: &str, token: &str) -> Result<DeviceKey> {
-    let key = DeviceKey::from_hex(token).context("invalid local device key")?;
+    let key = DeviceKey::from_hex(token).context(Msg::InvalidDeviceKey.text())?;
     ensure!(
         record.origin == origin && record.public_key_digest == digest(key.public_hex()),
-        "device belongs to a different service or enrollment record"
+        Msg::BindingMismatch.text()
     );
     Ok(key)
 }
@@ -128,19 +128,15 @@ fn write_new(dir: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
         .set_permissions(fs::Permissions::from_mode(0o600))?;
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
-    temp.persist_noclobber(path).map_err(|_| {
-        anyhow::anyhow!("cannot create private enrollment files without overwriting existing data")
-    })?;
+    temp.persist_noclobber(path)
+        .map_err(|_| anyhow::anyhow!(Msg::BindingWrite.text()))?;
     File::open(dir)?.sync_all()?;
     Ok(())
 }
 
 fn device(token: &Path, origin: &str, profile: &Value) -> Result<DeviceKey> {
-    ensure!(
-        token.is_absolute(),
-        "token_file must be absolute or start with ~/"
-    );
-    let dir = token.parent().context("missing device key directory")?;
+    ensure!(token.is_absolute(), Msg::TokenAbsolute.text());
+    let dir = token.parent().context(Msg::MissingKeyDirectory.text())?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -148,7 +144,7 @@ fn device(token: &Path, origin: &str, profile: &Value) -> Result<DeviceKey> {
     let meta = fs::symlink_metadata(dir)?;
     ensure!(
         meta.is_dir() && meta.permissions().mode() & 0o777 == 0o700,
-        "device key directory must be private (0700)"
+        Msg::KeyDirectoryPermissions.text()
     );
     let path = binding_path(token);
     let profile_digest = digest(serde_json::to_vec(profile)?);
@@ -157,21 +153,19 @@ fn device(token: &Path, origin: &str, profile: &Value) -> Result<DeviceKey> {
         ensure!(
             record.profile_digest == profile_digest
                 || record.profile_digest == digest(legacy_body(profile)?),
-            "retry with the original names or choose a separate device directory"
+            Msg::ProfileMismatch.text()
         );
-        let seed = Zeroizing::new(read_token(token).context(
-            "enrollment key unavailable; restore the matching files or choose a fresh directory",
-        )?);
+        let seed = Zeroizing::new(read_token(token).context(Msg::KeyUnavailable.text())?);
         return verify_bound_key(&record, origin, &seed);
     }
     ensure!(
         matches!(fs::symlink_metadata(token), Err(e) if e.kind()==io::ErrorKind::NotFound),
-        "refusing to enroll an existing key without a matching registration record"
+        Msg::UnboundKey.text()
     );
     let mut bytes = Zeroizing::new([0u8; 32]);
-    getrandom::fill(&mut *bytes).map_err(|_| anyhow::anyhow!("device key generation failed"))?;
+    getrandom::fill(&mut *bytes).map_err(|_| anyhow::anyhow!(Msg::KeyGeneration.text()))?;
     let seed = Zeroizing::new(hex::encode(*bytes));
-    let key = DeviceKey::from_hex(&seed).context("device key generation failed")?;
+    let key = DeviceKey::from_hex(&seed).context(Msg::KeyGeneration.text())?;
     let record = Binding {
         origin: origin.to_owned(),
         profile_digest,
@@ -188,16 +182,16 @@ fn validate(reply: Value, origin: &str, key: &DeviceKey) -> Result<Value> {
     let fingerprint = &digest(key.public_hex())[..16];
     ensure!(
         reply["op"] == "enroll" && reply["fingerprint"] == fingerprint,
-        "registration fingerprint or operation mismatch"
+        Msg::FingerprintMismatch.text()
     );
     match reply["status"].as_str() {
         Some("pending") => {
             let link = reply["approval_url"]
                 .as_str()
-                .context("missing approval URL")?;
+                .context(Msg::MissingActivationLink.text())?;
             let expires = reply["expires_at"]
                 .as_i64()
-                .context("missing approval deadline")?;
+                .context(Msg::MissingExpiry.text())?;
             ensure!(
                 expires > now()?
                     && link
@@ -206,10 +200,10 @@ fn validate(reply: Value, origin: &str, key: &DeviceKey) -> Result<Value> {
                             && id
                                 .bytes()
                                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
-                "expired or invalid approval URL"
+                Msg::InvalidActivationLink.text()
             );
             Ok(
-                json!({"op":"enroll","status":"pending","fingerprint":fingerprint,"approval_url":link,"expires_at":expires}),
+                json!({"op":"enroll","status":"pending","message":Msg::Pending.text(),"fingerprint":fingerprint,"approval_url":link,"expires_at":expires}),
             )
         }
         Some("active") => {
@@ -221,14 +215,14 @@ fn validate(reply: Value, origin: &str, key: &DeviceKey) -> Result<Value> {
                             && id
                                 .bytes()
                                 .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))),
-                    "invalid registration identifiers"
+                    Msg::InvalidIds.text()
                 );
             }
             Ok(
-                json!({"op":"enroll","status":"active","fingerprint":fingerprint,"muse_id":reply["muse_id"],"device_id":reply["device_id"]}),
+                json!({"op":"enroll","status":"active","message":Msg::Activated.text(),"fingerprint":fingerprint,"muse_id":reply["muse_id"],"device_id":reply["device_id"]}),
             )
         }
-        _ => bail!("registration did not return pending or active status"),
+        _ => bail!(Msg::InvalidStatus.text()),
     }
 }
 
@@ -255,29 +249,29 @@ pub async fn run(path: &str, legacy_approval: bool) -> Result<()> {
         .timeout(Duration::from_secs(20))
         .build()?
         .post(format!("{origin}{ENDPOINT}"))
+        .header("Accept-Language", crate::language::tag())
         .header("Authorization", format!("MuseLink {proof}"))
         .header("Content-Type", "application/json")
         .body(request)
         .send()
         .await
-        .map_err(|_| {
-            anyhow::anyhow!("registration unavailable; retry with the same configuration and names")
-        })?;
+        .map_err(|_| anyhow::anyhow!(Msg::Unavailable.text()))?;
     ensure!(
         response.status() == reqwest::StatusCode::OK,
-        "registration failed (HTTP {}); keep your existing local key",
+        "{} (HTTP {})",
+        Msg::EnrollmentFailed.text(),
         response.status().as_u16()
     );
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         ensure!(
             bytes.len() + chunk.len() <= 8192,
-            "oversized registration response"
+            Msg::EnrollmentSize.text()
         );
         bytes.extend_from_slice(&chunk);
     }
     let reply = serde_json::from_slice(&bytes)
-        .map_err(|_| anyhow::anyhow!("invalid registration response"))?;
+        .map_err(|_| anyhow::anyhow!(Msg::EnrollmentResponse.text()))?;
     println!("{}", validate(reply, &origin, &key)?);
     Ok(())
 }

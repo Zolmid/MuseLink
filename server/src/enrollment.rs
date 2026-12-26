@@ -1,15 +1,27 @@
 //! Public, owner-approved registration. A signed request proves possession of
 //! the device key. It only creates a short-lived proposal, never a membership.
 use crate::control::{field, id, now, one};
-use crate::digest;
+use crate::{
+    digest,
+    locale::Locale,
+    portal::{self, escape_text},
+};
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 use worker::*;
 
+// The existing directory requires non-empty owner labels. New devices report only a Muse name.
+const NO_OWNER_NAME: &str = "—";
+
+fn unnamed_owner() -> String {
+    NO_OWNER_NAME.to_owned()
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Proposal {
+    #[serde(default = "unnamed_owner")]
     person_name: String,
     muse_name: String,
     #[serde(default, deserialize_with = "legacy_flag")]
@@ -30,10 +42,44 @@ fn valid_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
-fn escaped(name: &str) -> String {
-    name.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+fn valid_query(api: bool, query: Option<&str>) -> bool {
+    let Some(query) = query else { return true };
+    !api && query
+        .strip_prefix("lang=")
+        .is_some_and(|tag| Locale::parse(tag).is_some_and(|locale| locale.tag() == tag))
+}
+
+fn activation_form(
+    locale: Locale,
+    muse: &str,
+    person: &str,
+    fingerprint: &str,
+    token: &str,
+) -> String {
+    format!(
+        include_str!("register.html"),
+        lang = locale.tag(),
+        muse_label = locale.pick("Muse", "Muse 名称"),
+        owner = if person == NO_OWNER_NAME {
+            String::new()
+        } else {
+            format!(
+                "<dt>{}</dt><dd><bdi>{}</bdi></dd>",
+                locale.pick("Owner", "主人"),
+                escape_text(person)
+            )
+        },
+        fingerprint_label = locale.pick("Device fingerprint", "设备指纹"),
+        confirm = locale.pick("I recognize this device", "我已核对设备"),
+        activate = locale.pick("Activate device", "激活设备"),
+        expires = locale.pick(
+            "The link is valid for 15 minutes.",
+            "链接有效期为 15 分钟。"
+        ),
+        muse = escape_text(muse),
+        fingerprint = fingerprint,
+        token = token,
+    )
 }
 
 fn bounded(req: &Request, max: usize) -> Result<bool> {
@@ -45,6 +91,16 @@ fn bounded(req: &Request, max: usize) -> Result<bool> {
 }
 
 pub async fn handle(req: Request, env: &Env, ip: &str) -> Result<Response> {
+    let locale = Locale::from_request(&req);
+    let api = req.path() == "/v1/enroll";
+    let error = |code, en, zh| {
+        let message = locale.pick(en, zh);
+        if api {
+            api_response(locale, Response::error(message, code)?)
+        } else {
+            portal::error(locale, req.method() == Method::Post, code, en, zh)
+        }
+    };
     let url = req.url()?;
     let origin = url.origin().ascii_serialization();
     let local = url.scheme() == "http"
@@ -54,16 +110,15 @@ pub async fn handle(req: Request, env: &Env, ip: &str) -> Result<Response> {
             .ok()
             .is_some_and(|v| v.to_string() == "1");
     let public = env.var("PUBLIC_ORIGIN").ok().map(|v| v.to_string());
-    if url.query().is_some()
+    if !valid_query(api, url.query())
         || !(local && public.is_none()
             || url.scheme() == "https"
                 && public.as_deref() == Some(&origin)
                 && env.secret("ENROLL_SALT").is_ok()
                 && !ip.is_empty())
     {
-        return Response::error("Registration unavailable", 404);
+        return error(404, "Registration unavailable", "注册暂不可用");
     }
-    let api = req.path() == "/v1/enroll";
     let bucket = if api {
         "start"
     } else if req.method() == Method::Post {
@@ -77,26 +132,41 @@ pub async fn handle(req: Request, env: &Env, ip: &str) -> Result<Response> {
         .await?
         .success
     {
-        return Response::error("Please retry later", 429);
+        return error(429, "Try again later", "请稍后重试");
     }
     let db = env.d1("DB")?;
-    let mut out = if api {
-        propose(req, &db, &origin).await?
+    if api {
+        api_response(locale, propose(req, &db, &origin, locale).await?)
     } else {
-        review(req, env, &db, &url, local, ip).await?
-    };
+        review(req, env, &db, &url, local, ip, locale).await
+    }
+}
+
+fn api_response(locale: Locale, mut out: Response) -> Result<Response> {
     let h = out.headers_mut();
+    h.set("Content-Language", locale.tag())?;
     h.set("Cache-Control", "private, no-store, no-transform")?;
     h.set("Referrer-Policy", "strict-origin")?;
     h.set("X-Content-Type-Options", "nosniff")?;
     h.set("X-Robots-Tag", "noindex, nofollow, noarchive")?;
-    h.set("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")?;
+    h.set(
+        "Content-Security-Policy",
+        "default-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+    )?;
     Ok(out)
 }
 
-async fn propose(mut req: Request, db: &D1Database, origin: &str) -> Result<Response> {
+async fn propose(
+    mut req: Request,
+    db: &D1Database,
+    origin: &str,
+    locale: Locale,
+) -> Result<Response> {
     if req.method() != Method::Post || !bounded(&req, 2048)? {
-        return Response::error("Expected a signed enrollment request", 400);
+        return Response::error(
+            locale.pick("Expected a signed enrollment request", "需要签名的注册请求"),
+            400,
+        );
     }
     let raw = req.bytes().await?;
     let auth = req.headers().get("Authorization")?.unwrap_or_default();
@@ -104,16 +174,16 @@ async fn propose(mut req: Request, db: &D1Database, origin: &str) -> Result<Resp
         .strip_prefix("MuseLink ")
         .and_then(|p| muselink_auth::verify_post(p, origin, "/v1/enroll", now(), &raw))
     else {
-        return Response::error("Invalid enrollment proof", 401);
+        return Response::error(locale.pick("Invalid enrollment proof", "注册签名无效"), 401);
     };
     let Ok(input) = serde_json::from_slice::<Proposal>(&raw) else {
-        return Response::error("Invalid registration", 400);
+        return Response::error(locale.pick("Invalid registration", "注册信息无效"), 400);
     };
     if input.owner_authorized == Some(false)
         || !valid_name(&input.person_name)
         || !valid_name(&input.muse_name)
     {
-        return Response::error("Invalid registration", 400);
+        return Response::error(locale.pick("Invalid registration", "注册信息无效"), 400);
     }
     let hash = digest(proof.public_key);
     let results=db.batch(vec![
@@ -123,7 +193,10 @@ async fn propose(mut req: Request, db: &D1Database, origin: &str) -> Result<Resp
         db.prepare("DELETE FROM enrollments WHERE rowid IN (SELECT rowid FROM enrollments WHERE expires_at<=unixepoch() LIMIT 32)")
     ]).await?;
     if results[0].meta()?.and_then(|m| m.changes) != Some(1) {
-        return Response::error("Expired or reused proof", 403);
+        return Response::error(
+            locale.pick("Expired or reused proof", "签名已过期或已使用"),
+            403,
+        );
     }
     let fingerprint = &hash[..16];
     if let Some(found) = one(
@@ -134,7 +207,7 @@ async fn propose(mut req: Request, db: &D1Database, origin: &str) -> Result<Resp
     .await?
     {
         if !found["revoked_at"].is_null() {
-            return Response::error("Device revoked", 403);
+            return Response::error(locale.pick("Device revoked", "设备已撤销"), 403);
         }
         return Response::from_json(
             &json!({"op":"enroll","status":"active","fingerprint":fingerprint,
@@ -149,16 +222,12 @@ async fn propose(mut req: Request, db: &D1Database, origin: &str) -> Result<Resp
         .bind(&[hash.as_str().into(),rid.into(),input.person_name.as_str().into(),input.muse_name.as_str().into(),Uuid::new_v4().simple().to_string().into()])?.run().await?;
     let Some(row)=one(db,"SELECT request_id,expires_at FROM enrollments WHERE key_hash=? AND person_name=? AND muse_name=? AND expires_at>unixepoch()",
         &[&hash,&input.person_name,&input.muse_name]).await? else {
-        return Response::error("Registration changed, refresh with the original names",409)
+        return Response::error(locale.pick("Retry with the original registration details", "请用原注册信息重试"),409)
     };
     Response::from_json(
         &json!({"op":"enroll","status":"pending","fingerprint":fingerprint,
         "approval_url":format!("{origin}/register/{}",field(&row,"request_id")),"expires_at":row["expires_at"]}),
     )
-}
-
-fn page(content: &str) -> Result<Response> {
-    Response::from_html(include_str!("register.html").replace("<!--content-->", content))
 }
 
 async fn review(
@@ -168,31 +237,40 @@ async fn review(
     url: &Url,
     local: bool,
     ip: &str,
+    locale: Locale,
 ) -> Result<Response> {
+    let submitted = req.method() == Method::Post;
+    let error = |code, en, zh| portal::error(locale, submitted, code, en, zh);
     let rid = url.path().strip_prefix("/register/").unwrap_or_default();
     if rid.len() != 32
         || !rid
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
-        return Response::error("Unknown request", 404);
+        return error(404, "Unknown request", "未找到注册申请");
     }
     let Some(row)=one(db,"SELECT person_name,muse_name,key_hash,confirmation FROM enrollments WHERE request_id=? AND expires_at>unixepoch()",&[rid]).await? else {
-        return Ok(page("<h1>此链接已失效</h1><p>请让 Muse 重新查询注册状态。</p>")?.with_status(410))
+        return portal::status(
+            locale, 410,
+            locale.pick("Link no longer active", "此链接已失效"),
+            locale.pick("Ask your Muse to check the registration status.", "请让 Muse 重新查询注册状态。"),
+        )
     };
     let key = field(&row, "key_hash");
     let token = field(&row, "confirmation");
     if req.method() == Method::Get {
-        return page(&format!(
-            r#"<h1>激活 MuseLink</h1>
-            <dl><dt>Muse 名称</dt><dd><bdi>{}</bdi></dd><dt>主人显示名</dt><dd><bdi>{}</bdi></dd><dt>设备指纹</dt><dd><code>{}</code></dd></dl>
-            <form method="post"><input type="hidden" name="confirmation" value="{}"><label><input type="checkbox" name="confirm" value="yes" required> 我已核对设备并同意激活</label>
-            <button type="submit">激活设备</button></form><small>链接有效期为 15 分钟。</small>"#,
-            escaped(field(&row, "muse_name")),
-            escaped(field(&row, "person_name")),
+        let content = activation_form(
+            locale,
+            field(&row, "muse_name"),
+            field(&row, "person_name"),
             &key[..16],
-            token
-        ));
+            token,
+        );
+        return portal::page(
+            locale,
+            locale.pick("Activate MuseLink", "激活 MuseLink"),
+            &content,
+        );
     }
     if req.method() != Method::Post
         || req.headers().get("Origin")?.as_deref() != Some(&url.origin().ascii_serialization())
@@ -202,13 +280,13 @@ async fn review(
             .get("Content-Type")?
             .is_some_and(|s| s.split(';').next() == Some("application/x-www-form-urlencoded"))
     {
-        return Response::error("Invalid registration form", 403);
+        return error(403, "Invalid registration form", "注册表单无效");
     }
     let form = req.form_data().await?;
     if form.get_field("confirm").as_deref() != Some("yes")
         || form.get_field("confirmation").as_deref() != Some(token)
     {
-        return Response::error("Device confirmation required", 403);
+        return error(403, "Device confirmation required", "需要确认设备");
     }
     // Quota is consumed only on successful activation. All four inserts and
     // consumption of the one-time proposal commit together or roll back.
@@ -218,7 +296,9 @@ async fn review(
         env.secret("ENROLL_SALT")?.to_string()
     };
     let hour = now() / 3600;
-    let bucket = digest(format!("{salt}:{hour}:{ip}"));
+    // Multiple isolated test clients share a single loopback address.
+    let network = if local { key } else { ip };
+    let bucket = digest(format!("{salt}:{hour}:{network}"));
     let person = id("p");
     let muse = id("mu");
     let device = id("dev");
@@ -244,10 +324,17 @@ async fn review(
         .await?
         .is_some()
         {
-            return Ok(
-                page("<h1>注册过于频繁</h1><p>请在下一个整点后让 Muse 重新发起申请。</p>")?
-                    .with_status(429),
-            );
+            return Ok(portal::result(
+                locale,
+                "Hourly limit reached",
+                "注册次数已达上限",
+                &portal::translated(
+                    locale,
+                    "Ask your Muse to retry after the next full hour.",
+                    "请在下一个整点后让 Muse 重新申请。",
+                ),
+            )?
+            .with_status(429));
         }
         if one(
             db,
@@ -257,22 +344,92 @@ async fn review(
         .await?
         .is_none()
         {
-            return Response::error("Already processed or expired", 409);
+            return error(
+                409,
+                "Already processed or expired",
+                "注册申请已处理或已过期",
+            );
         }
-        return Response::error("Please retry later", 503);
+        return error(503, "Please retry later", "请稍后重试");
     }
-    page("<h1>设备已激活</h1><p>返回 Muse 继续接入。</p>")
+    portal::result(
+        locale,
+        "Device activated",
+        "设备已激活",
+        &format!(
+            "<p>{}</p>",
+            portal::translated(
+                locale,
+                "Return to your Muse to finish setup.",
+                "返回 Muse 继续接入。",
+            )
+        ),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn muse_reports_its_own_name_without_an_owner_label() {
+        let input: Proposal = serde_json::from_str(r#"{"muse_name":"River"}"#).unwrap();
+        assert_eq!(input.muse_name, "River");
+        assert_eq!(input.person_name, NO_OWNER_NAME);
+        for locale in [Locale::En, Locale::Zh] {
+            let html = activation_form(
+                locale,
+                &input.muse_name,
+                &input.person_name,
+                "abcd",
+                "fixed",
+            );
+            assert!(html.contains("<bdi>River</bdi>"));
+            assert!(!html.contains(NO_OWNER_NAME));
+            assert!(!html.contains("name=\"muse_name\""));
+            assert!(!html.contains("name=\"person_name\""));
+        }
+        for bad in [r#"{}"#, r#"{"person_name":"Pat"}"#, r#"{"muse_name":null}"#] {
+            assert!(serde_json::from_str::<Proposal>(bad).is_err());
+        }
+    }
+
+    #[test]
     fn names_are_text_and_fit_the_registration_form() {
-        assert_eq!(escaped("A <B> & C"), "A &lt;B&gt; &amp; C");
+        assert_eq!(escape_text("A <B> & C"), "A &lt;B&gt; &amp; C");
         assert!(valid_name("测试 Muse"));
         for name in ["", " ", "a\nb", " abc", &"a".repeat(65)] {
             assert!(!valid_name(name));
+        }
+    }
+
+    #[test]
+    fn language_selectors_are_limited_to_browser_pages() {
+        for api in [false, true] {
+            assert!(valid_query(api, None));
+            for q in ["lang=en", "lang=zh-CN"] {
+                assert_eq!(valid_query(api, Some(q)), !api);
+            }
+            for q in [
+                "",
+                "lang=es",
+                "x=1",
+                "lang=en&lang=zh-CN",
+                "lang=zh-CN&token=x",
+            ] {
+                assert!(!valid_query(api, Some(q)));
+            }
+        }
+    }
+
+    #[test]
+    fn activation_translation_leaves_display_names_and_credentials_intact() {
+        for (locale, button) in [(Locale::En, "Activate device"), (Locale::Zh, "激活设备")] {
+            let html = activation_form(locale, "M <测试> {lang}", "A & B", "abcd", "fixed");
+            assert!(html.contains(button));
+            assert!(html.contains("M &lt;测试&gt; {lang}"));
+            assert!(html.contains("A &amp; B"));
+            assert!(html.contains(r#"name="confirmation" value="fixed""#));
+            assert!(html.contains(&format!(r#"action="?lang={}""#, locale.tag())));
         }
     }
 }

@@ -77,6 +77,7 @@ wake() { printf '%s\n' "$2"; exit 0; }
     async fn register_cli(dir: &TempDir) -> Result<Value> {
         let mut cmd = tokio::process::Command::new(dir.path().join(CLIENT));
         cmd.env_remove("MUSELINK_TEST_ADMIN")
+            .env("MUSELINK_LANG", "zh-CN")
             .env("HOME", dir.path())
             .arg("register")
             .arg(dir.path().join(CONFIG));
@@ -192,7 +193,9 @@ wake() { printf '%s\n' "$2"; exit 0; }
         prepare_home(dir.path(), port)?;
         let pending = register_cli(&dir).await?;
         ensure!(
-            pending["op"] == "enroll" && pending["status"] == "pending",
+            pending["op"] == "enroll"
+                && pending["status"] == "pending"
+                && pending["message"] == "设备待激活",
             "expected pending enrollment"
         );
         let file = dir.path().join(TOKEN);
@@ -302,6 +305,7 @@ wake() { printf '%s\n' "$2"; exit 0; }
         ensure!(
             active["op"] == "enroll"
                 && active["status"] == "active"
+                && active["message"] == "设备已激活"
                 && active["fingerprint"] == fp
                 && active["device_id"].is_string()
                 && active["muse_id"].is_string()
@@ -321,6 +325,15 @@ wake() { printf '%s\n' "$2"; exit 0; }
             home.join(SOCKET),
         );
         let me = daemon.request(groups).await?;
+        for (locale, message) in [
+            ("zh-CN", "limit 必须大于 0"),
+            ("en", "limit must be positive"),
+        ] {
+            let invalid = daemon
+                .raw(json!({"op":"pull", "limit":0, "locale":locale}))
+                .await?;
+            ensure!(invalid["code"] == "invalid_limit" && invalid["message"] == message);
+        }
         ensure!(
             me["muse_id"] == active["muse_id"] && me["groups"] == json!([]),
             "expected a new zero-group account"

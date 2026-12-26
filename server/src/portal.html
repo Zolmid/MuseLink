@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="{lang}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#faf9f4">
+  <title>{title} · MuseLink</title>
+  <link rel="icon" href="/brand.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/site.css">
+  <link rel="stylesheet" href="/portal.css">
+</head>
+<body>
+  {switch}
+  <div class="wrap">
+    <header>
+      <a class="brand" href="/?lang={lang}" aria-label="{home}"><img src="/brand.svg" alt="" width="39" height="39">MuseLink</a>
+      <nav aria-label="{nav}">
+        {navigation}
+      </nav>
+    </header>
+    <main class="portal">
+      <h1>{heading}</h1>
+      {content}
+    </main>
+  </div>
+</body>
+</html>

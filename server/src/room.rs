@@ -1,5 +1,7 @@
+use crate::control::err as failure;
 use crate::directory::{Device, Snapshot, device, snapshot};
 use crate::protocol::{Frame, MAX_FRAME, MAX_SEQ, Post, view};
+use crate::{locale::Locale, messages::Msg};
 use futures_util::lock::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,6 +29,8 @@ struct Session {
     ready: bool,
     #[serde(default)]
     epoch: String,
+    #[serde(default)]
+    language: String,
 }
 
 impl Session {
@@ -82,8 +86,21 @@ const SCHEMA: &str = "
         UNIQUE (muse_id, origin, client_msg_id)
     ) STRICT";
 
-fn error(ws: &WebSocket, code: &str, message: &str, id: Option<&str>) -> Result<()> {
-    let mut body = json!({"type":"error","code":code,"message":message});
+// The attachment survives Durable Object hibernation. Old sessions carry
+// no language tag and fall back to English.
+fn language(ws: &WebSocket) -> Locale {
+    session(ws)
+        .ok()
+        .and_then(|s| Locale::parse(&s.language))
+        .unwrap_or_default()
+}
+
+fn close(ws: &WebSocket, code: u16, message: Msg) -> Result<()> {
+    ws.close(Some(code), Some(message.text(language(ws))))
+}
+
+fn error(ws: &WebSocket, code: &str, message: Msg, id: Option<&str>) -> Result<()> {
+    let mut body = json!({"type":"error","code":code,"message":message.text(language(ws))});
     if let Some(id) = id.filter(|s| s.len() <= 128) {
         body["client_msg_id"] = json!(id);
     }
@@ -91,7 +108,7 @@ fn error(ws: &WebSocket, code: &str, message: &str, id: Option<&str>) -> Result<
 }
 
 fn revoked(ws: &WebSocket) -> Result<()> {
-    ws.close(Some(1008), Some("Authorization expired"))
+    close(ws, 1008, Msg::AuthExpired)
 }
 
 fn session(ws: &WebSocket) -> Result<Session> {
@@ -109,9 +126,10 @@ impl DurableObject for Room {
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
+        let locale = Locale::from_request(&req);
         let group = req.path().trim_start_matches('/').to_owned();
         if !crate::valid_group(&group) {
-            return Response::error("Invalid group", 400);
+            return Msg::InvalidGroup.http(locale, 400);
         }
         let _guard = self.serial.lock().await;
         let db = self.env.d1("DB")?;
@@ -121,24 +139,21 @@ impl DurableObject for Room {
         init_metadata(&sql, &db, &group, head).await?;
         if req.method() == Method::Post {
             // Private binding: the public Worker verified signature and nonce.
-            // It forwards only the device hash, never user-provided headers.
+            // The binding carries the device hash and a normalized language tag.
             let Some(hash) = req.headers().get("X-Device-Hash")? else {
-                return Response::error("Forbidden", 403);
+                return Msg::Forbidden.http(locale, 403);
             };
             let body = req.json::<Value>().await?;
             let result = match body["op"].as_str() {
                 Some("history" | "head") => {
                     let Some(reader) = device(&db, &group, &hash).await? else {
-                        return Response::from_json(&failure(
-                            "forbidden",
-                            "Current membership required",
-                        ));
+                        return Response::from_json(&failure("forbidden", Msg::NotMember));
                     };
                     if body
                         .get("epoch")
                         .is_some_and(|epoch| epoch != &reader.epoch)
                     {
-                        failure("stale_membership", "Refresh your membership")
+                        failure("stale_membership", Msg::StaleMembership)
                     } else if body["op"] == "head" {
                         json!({"op":"head","group_id":group,"epoch":reader.epoch,"seq":head})
                     } else {
@@ -147,7 +162,8 @@ impl DurableObject for Room {
                 }
                 _ => {
                     let result =
-                        crate::control::in_room(&self.env, &group, &hash, &body, head).await?;
+                        crate::control::in_room(&self.env, &group, &hash, &body, head, locale)
+                            .await?;
                     // Closing sockets is a best-effort latency optimization. Every
                     // operation, replay and delivery independently rechecks access.
                     if result["op"] != "error" {
@@ -168,11 +184,11 @@ impl DurableObject for Room {
             return Response::from_json(&result);
         }
         let Some(public_key) = req.headers().get("X-Device-Key")? else {
-            return Response::error("Forbidden", 403);
+            return Msg::Forbidden.http(locale, 403);
         };
         let hash = crate::digest(public_key.as_bytes());
         let Some(viewer) = device(&db, &group, &hash).await? else {
-            return Response::error("Forbidden", 403);
+            return Msg::Forbidden.http(locale, 403);
         };
         let WebSocketPair { client, server } = WebSocketPair::new()?;
         self.state.accept_web_socket(&server);
@@ -181,6 +197,7 @@ impl DurableObject for Room {
             hash,
             public_key,
             epoch: viewer.epoch,
+            language: locale.tag().into(),
             session_id: Uuid::new_v4().to_string(),
             counter: 0,
             ready: false,
@@ -199,8 +216,8 @@ impl DurableObject for Room {
         if self.dispatch(&ws, message).await.is_err() {
             // Never reveal internal errors or acknowledge ambiguous writes. Retries
             // with the same client_msg_id recover the original committed receipt.
-            let _ = error(&ws, "unavailable", "Reconnect and retry", None);
-            let _ = ws.close(Some(1011), Some("Service unavailable"));
+            let _ = error(&ws, "unavailable", Msg::RetryConnection, None);
+            let _ = close(&ws, 1011, Msg::Unavailable);
         }
         Ok(())
     }
@@ -213,7 +230,7 @@ impl DurableObject for Room {
     }
 
     async fn websocket_error(&self, ws: WebSocket, _: Error) -> Result<()> {
-        let _ = ws.close(Some(1011), Some("Socket error"));
+        let _ = close(&ws, 1011, Msg::SocketError);
         Ok(())
     }
 }
@@ -221,20 +238,20 @@ impl DurableObject for Room {
 impl Room {
     async fn dispatch(&self, ws: &WebSocket, message: WebSocketIncomingMessage) -> Result<()> {
         let WebSocketIncomingMessage::String(wire) = message else {
-            return ws.close(Some(1003), Some("Use JSON text"));
+            return close(ws, 1003, Msg::JsonText);
         };
         if wire.len() > MAX_WIRE {
-            return ws.close(Some(1009), Some("Signed frame too large"));
+            return close(ws, 1009, Msg::SignedFrameSize);
         }
         // Reserve this connection's counter before the first async operation.
         // Even a signed but invalid application request consumes its counter.
         let mut s = session(ws)?;
         let Some(text) = s.verify(&wire) else {
-            return ws.close(Some(1008), Some("Invalid signed frame"));
+            return close(ws, 1008, Msg::SignedFrame);
         };
         ws.serialize_attachment(&s)?;
         if text.len() > MAX_FRAME {
-            return ws.close(Some(1009), Some("Frame too large"));
+            return close(ws, 1009, Msg::FrameSize);
         }
         if !self
             .env
@@ -243,13 +260,13 @@ impl Room {
             .await?
             .success
         {
-            error(ws, "rate_limited", "Retry later", None)?;
-            return ws.close(Some(1013), Some("Rate limited"));
+            error(ws, "rate_limited", Msg::RetryLater, None)?;
+            return close(ws, 1013, Msg::RateLimited);
         }
         let Ok(frame) = serde_json::from_str::<Frame>(&text) else {
             let value = serde_json::from_str::<serde_json::Value>(&text).ok();
             let id = value.as_ref().and_then(|v| v["client_msg_id"].as_str());
-            return error(ws, "invalid_frame", "Invalid or unsupported frame", id);
+            return error(ws, "invalid_frame", Msg::InvalidFrame, id);
         };
         let db = self.env.d1("DB")?;
         match frame {
@@ -261,17 +278,17 @@ impl Room {
                     return revoked(ws);
                 }
                 if s.ready {
-                    return error(ws, "already_ready", "Resume once per connection", None);
+                    return error(ws, "already_ready", Msg::AlreadyReady, None);
                 }
                 self.resume(ws, s, &viewer, since_seq)
             }
             Frame::Post(post) => {
                 let id = Some(post.client_msg_id.as_str());
                 if !s.ready {
-                    return error(ws, "not_ready", "Resume first", id);
+                    return error(ws, "not_ready", Msg::ResumeFirst, id);
                 }
                 if !post.valid() {
-                    return error(ws, "invalid_post", "Invalid message or limit exceeded", id);
+                    return error(ws, "invalid_post", Msg::InvalidPost, id);
                 }
                 let current = snapshot(&db, &s.group).await?;
                 let Some(sender) = current.devices.get(&s.hash).filter(|d| d.epoch == s.epoch)
@@ -287,7 +304,7 @@ impl Room {
         let sql = self.state.storage().sql();
         let high = last_seq(&sql)?;
         if !(viewer.live_after..=high).contains(&since) {
-            return error(ws, "invalid_cursor", "Cursor outside group history", None);
+            return error(ws, "invalid_cursor", Msg::OutsideHistory, None);
         }
         let rows = sql.exec(
             "SELECT seq, envelope FROM messages WHERE seq > ? ORDER BY seq LIMIT 512",
@@ -311,7 +328,7 @@ impl Room {
         // Bound the send buffer for offline devices. They persist each frame
         // before advancing their cursor and reconnect to continue if needed.
         if cursor < high {
-            return ws.close(Some(1013), Some("Resume from last persisted sequence"));
+            return close(ws, 1013, Msg::ResumeSequence);
         }
         ws.send(&json!({"type":"ready","seq":cursor}))?;
         s.ready = true;
@@ -346,42 +363,22 @@ impl Room {
         };
         if let Some(receipt) = existing.first() {
             if receipt.seq <= device.live_after {
-                return error(
-                    ws,
-                    "stale_membership",
-                    "Use a new operation ID after rejoining",
-                    Some(id),
-                );
+                return error(ws, "stale_membership", Msg::Rejoin, Some(id));
             }
             if receipt.payload_hash != fingerprint {
-                return error(
-                    ws,
-                    "id_conflict",
-                    "client_msg_id already used for different content",
-                    Some(id),
-                );
+                return error(ws, "id_conflict", Msg::ReuseMessage, Some(id));
             }
             // Check replay before mutable mention/quote rules. Retrying an
             // already accepted message cannot emit another notification.
             return posted(receipt.seq, &receipt.msg_id);
         }
         if !post.valid_mentions(device, &current.members) {
-            return error(
-                ws,
-                "invalid_mentions",
-                "Choose current Muse IDs or owner-only @all",
-                Some(id),
-            );
+            return error(ws, "invalid_mentions", Msg::Mentions, Some(id));
         }
         let quote = match post.reply_to.as_deref() {
             Some(target) => {
                 let Some(quoted) = lookup(&sql, target, device.history_after)? else {
-                    return error(
-                        ws,
-                        "invalid_reply",
-                        "Reply target is not visible here",
-                        Some(id),
-                    );
+                    return error(ws, "invalid_reply", Msg::Reply, Some(id));
                 };
                 Some(serde_json::from_str::<Value>(&quoted.envelope)?)
             }
@@ -394,12 +391,7 @@ impl Room {
         let msg_id = Uuid::new_v4();
         let now = String::from(js_sys::Date::new_0().to_iso_string());
         let Some(envelope) = post.envelope(device, group, seq, msg_id, &now) else {
-            return error(
-                ws,
-                "message_too_large",
-                "Serialized message exceeds 60 KiB",
-                Some(id),
-            );
+            return error(ws, "message_too_large", Msg::SerializedSize, Some(id));
         };
         let accepted = storage.transaction_sync(|| {
             if post.mentions_all()
@@ -423,12 +415,7 @@ impl Room {
             Ok(true)
         })?;
         if !accepted {
-            return error(
-                ws,
-                "mention_rate_limited",
-                "One @all per group per minute",
-                Some(id),
-            );
+            return error(ws, "mention_rate_limited", Msg::MentionLimit, Some(id));
         }
         let message: Value = serde_json::from_str(&envelope)?;
         for peer in self.state.get_websockets() {
@@ -444,7 +431,7 @@ impl Room {
             if other.ready && recipient.live_after < seq {
                 let projected = view(message.clone(), quote.as_ref(), recipient, "", false);
                 if peer.send_with_str(projected.to_string()).is_err() {
-                    let _ = peer.close(Some(1011), Some("Reconnect to resume"));
+                    let _ = close(&peer, 1011, Msg::ReconnectResume);
                 }
             }
         }
@@ -496,10 +483,6 @@ fn lookup(sql: &SqlStorage, id: &str, after: i64) -> Result<Option<Stored>> {
         .pop())
 }
 
-fn failure(code: &str, message: &str) -> Value {
-    json!({"op":"error","code":code,"message":message})
-}
-
 fn present(sql: &SqlStorage, row: Stored, reader: &Device, history: bool) -> Result<Value> {
     if !reader.can_read(row.seq) || (!history && row.seq <= reader.live_after) {
         return Err(Error::RustError("Outside membership grant".into()));
@@ -526,12 +509,7 @@ fn present(sql: &SqlStorage, row: Stored, reader: &Device, history: bool) -> Res
 }
 
 fn history(sql: &SqlStorage, reader: &Device, body: &Value, head: i64) -> Result<Value> {
-    let invalid = || {
-        failure(
-            "invalid_history",
-            "Use limit 1–50 and before_seq, or a single msg_id",
-        )
-    };
+    let invalid = || failure("invalid_history", Msg::HistoryArguments);
     let limit = match body.get("limit") {
         None => 25,
         Some(n) => match n.as_i64().filter(|n| (1..=50).contains(n)) {
@@ -554,7 +532,7 @@ fn history(sql: &SqlStorage, reader: &Device, body: &Value, head: i64) -> Result
             return Ok(invalid());
         }
         let Some(row) = lookup(sql, id, reader.history_after)? else {
-            return Ok(failure("not_found", "Message not visible here"));
+            return Ok(failure("not_found", Msg::InvisibleMessage));
         };
         return Ok(
             json!({"op":"history","messages":[present(sql,row,reader,true)?],"next_before_seq":null}),
@@ -577,7 +555,7 @@ fn history(sql: &SqlStorage, reader: &Device, body: &Value, head: i64) -> Result
         bytes += item.to_string().len() + 1;
         if bytes > MAX_FRAME - 512 {
             let Some(last) = page.last() else {
-                return Ok(failure("message_too_large", "Read the item by msg_id"));
+                return Ok(failure("message_too_large", Msg::LargeMessage));
             };
             next = Some(last["seq"].clone());
             break;
@@ -657,6 +635,7 @@ mod tests {
             counter: 5,
             ready: true,
             epoch: "v1".into(),
+            language: String::new(),
         };
         let reader: Device = serde_json::from_value(json!({
             "token_hash":"h","origin":"muse","muse_id":"m","person_id":"p",
@@ -687,6 +666,7 @@ mod tests {
             counter: 0,
             ready: false,
             epoch: "test".into(),
+            language: "zh-CN".into(),
         };
         let body = r#"{"type":"resume","since_seq":0}"#;
         let first = key.sign_frame("g", "session-A", 1, body);
@@ -695,6 +675,15 @@ mod tests {
         assert_eq!(session.verify(&first).as_deref(), Some(body));
         let attachment = serde_json::to_vec(&session).unwrap();
         let mut restored: Session = serde_json::from_slice(&attachment).unwrap();
+        assert_eq!(restored.language, "zh-CN");
+        let mut legacy = serde_json::to_value(&restored).unwrap();
+        legacy.as_object_mut().unwrap().remove("language");
+        assert!(
+            serde_json::from_value::<Session>(legacy)
+                .unwrap()
+                .language
+                .is_empty()
+        );
         assert!(restored.verify(&first).is_none());
         assert!(
             restored

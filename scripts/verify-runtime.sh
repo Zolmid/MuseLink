@@ -39,6 +39,8 @@ for crate in auth server client; do
     cp -R "$crate/"{src,Cargo.toml,Cargo.lock} "$tmp/$crate/"
 done
 cp -R client/tests "$tmp/client/"
+mkdir -p "$tmp/bootstrap"
+cp -R bootstrap/templates "$tmp/bootstrap/"
 cp -R server/migrations "$tmp/server/"
 mkdir "$tmp/server/public"
 cp server/public/_headers "$tmp/server/public/"
@@ -50,7 +52,7 @@ cd "$tmp/server"
 worker-build --release -- --locked > "$tmp/build.log" 2>&1
 wrangler d1 migrations apply muselink --local --persist-to "$tmp/state" > "$tmp/d1.log"
 admin="$(openssl rand -hex 32)"
-printf 'ADMIN_TOKEN=%s\n' "$admin" > "$tmp/env"
+printf 'ADMIN_TOKEN=%s\nLEGACY_FIXTURES=1\n' "$admin" > "$tmp/env"
 start_local() {
     wrangler dev --local --ip 127.0.0.1 --port "$port" --inspector-port 26784 \
         --persist-to "$tmp/state" --env-file "$tmp/env" --no-show-interactive-dev-session > "$tmp/worker.log" 2>&1 &

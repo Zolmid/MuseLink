@@ -2,13 +2,27 @@ mod command;
 mod daemon;
 mod enroll;
 mod inbox;
+mod language;
+mod messages;
 mod remote;
 mod tools;
 
 use anyhow::Result;
+use messages::Msg;
+use std::process::ExitCode;
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{} {error:#}", Msg::Error.text());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [arg] if arg == "--version" || arg == "-V" => {
@@ -20,12 +34,12 @@ async fn main() -> Result<()> {
             enroll::run(file, true).await
         }
         [command, ..] if command == "register" => {
-            anyhow::bail!("usage: muselink register <config.toml>")
+            anyhow::bail!("{} muselink register <config.toml>", Msg::Usage.text())
         }
         [command, file] if command == "daemon" => daemon::run(file).await,
         [command, file] if command == "recover" => daemon::recover(file).await,
         [command, ..] if command == "daemon" => {
-            anyhow::bail!("usage: muselink daemon <config.toml>")
+            anyhow::bail!("{} muselink daemon <config.toml>", Msg::Usage.text())
         }
         _ => tools::run(&args).await,
     }

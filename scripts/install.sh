@@ -11,15 +11,21 @@ set -euo pipefail
 umask 077
 service=https://muselink.zolmid.com
 pub=5c69c142a7bf2aec22aacb546adf5d1f86104bbf5a8178125e39cba6f8d57559
-fail() { printf 'MuseLink: %s\n' "$*" >&2; exit 1; }
+language="${MUSELINK_LANG:-${LC_ALL:-${LC_MESSAGES:-${LANG:-en}}}}"
+fail() {
+    local message="$1"
+    case "$language" in [Zz][Hh]|[Zz][Hh][-_.]*) message="$2" ;; esac
+    printf 'MuseLink: %s\n' "$message" >&2
+    exit 1
+}
 action=${1:-install}
-[[ $# -le 1 && ( "$action" == install || "$action" == --check ) ]] || fail "Usage: install.sh [--check]"
-[[ "$(uname -s)" == Linux ]] || fail "Linux required"
+[[ $# -le 1 && ( "$action" == install || "$action" == --check ) ]] || fail "Usage: install.sh [--check]" "用法 install.sh [--check]"
+[[ "$(uname -s)" == Linux ]] || fail "Linux required" "需要 Linux 环境"
 arch="$(uname -m)"
-case "$arch" in x86_64|aarch64) ;; *) fail "Unsupported architecture $arch" ;; esac
-[[ "$HOME" == /* && "$HOME" != / ]] || fail "Invalid HOME"
+case "$arch" in x86_64|aarch64) ;; *) fail "Unsupported architecture $arch" "不支持此架构 $arch" ;; esac
+[[ "$HOME" == /* && "$HOME" != / ]] || fail "Invalid HOME" "HOME 路径无效"
 for cmd in curl jq openssl xxd tar awk cmp; do
-    command -v "$cmd" >/dev/null || fail "Missing $cmd"
+    command -v "$cmd" >/dev/null || fail "Missing $cmd" "缺少 $cmd"
 done
 self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 work="$(mktemp -d)"
@@ -34,14 +40,14 @@ fetch() {
     local status
     status="$(curl -q --proto '=https' --silent --show-error --fail --connect-timeout 15 --max-time 180 --retry 2 --retry-max-time 240 \
         --max-filesize "$3" --output "$2" --write-out '%{http_code}' "$service$1")"
-    [[ "$status" == 200 ]] || fail "HTTP $status for $1"
+    [[ "$status" == 200 ]] || fail "HTTP $status for $1" "下载 $1 返回 HTTP $status"
 }
 digest() { openssl dgst -sha256 -r "$1" | awk '{print $1}'; }
 fetch /.well-known/muselink.json manifest.json 65536
 fetch /.well-known/muselink.json.sig manifest.sig 64
 printf '%s' "302a300506032b6570032100$pub" | xxd -r -p > key.der
 openssl pkeyutl -verify -pubin -keyform DER -inkey key.der -rawin \
-    -in manifest.json -sigfile manifest.sig >/dev/null || fail "Invalid release signature"
+    -in manifest.json -sigfile manifest.sig >/dev/null || fail "Invalid release signature" "发行签名无效"
 fp="$(printf '%s' "$pub" | xxd -r -p | openssl dgst -sha256 -r | awk '{print $1}')"
 version="$(jq -er --arg origin "$service" --arg fp "$fp" '
     def semver: select(type=="string" and test("^(0|[1-9][0-9]{0,7})(\\.(0|[1-9][0-9]{0,7})){2}$")) | split(".") | map(tonumber);
@@ -54,18 +60,18 @@ version="$(jq -er --arg origin "$service" --arg fp "$fp" '
         .issued_at<=now and now<.expires_at and (.expires_at-.issued_at)<=2592000 and
         (.capabilities | contains(["groups","personal_inbox","receipt_ack","owner_approved_enrollment"])) and
         .guide==("/releases/"+$v+"/bootstrap.md") and (.files|length)==7) | $v
-' manifest.json)" || fail "Expired or incompatible release"
+' manifest.json)" || fail "Expired or incompatible release" "发行版本已过期或不兼容"
 root="$HOME/.local/lib/muselink"
 bin="$HOME/.local/bin"
 conf="$HOME/.config/muselink"
 current=""
 if [[ -L "$root/current" ]]; then
     current="$(readlink "$root/current")"
-    [[ "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Invalid local version"
+    [[ "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Invalid local version" "本地版本号无效"
     jq -en --arg a "$current" --arg b "$version" \
-        '($a|split(".")|map(tonumber)) <= ($b|split(".")|map(tonumber))' >/dev/null || fail "Older release $version"
+        '($a|split(".")|map(tonumber)) <= ($b|split(".")|map(tonumber))' >/dev/null || fail "Older release $version" "发行版本 $version 低于当前版本"
 elif [[ -e "$root/current" ]]; then
-    fail "Unexpected path $root/current"
+    fail "Unexpected path $root/current" "当前安装路径异常 $root/current"
 fi
 report() {
     jq -cn --arg status "$1" --arg installed "$2" --arg available "$version" \
@@ -83,27 +89,27 @@ path="/releases/$version/$archive"
 item="$(jq -ec --arg n "$archive" --arg p "$path" --arg t "linux-$arch" '
     .files[] | select(.name==$n and .path==$p and .target==$t)' manifest.json)"
 size="$(jq -er '.bytes' <<<"$item")"
-[[ "$size" =~ ^[1-9][0-9]{0,7}$ ]] && (( size <= 25165824 )) || fail "Invalid archive size"
+[[ "$size" =~ ^[1-9][0-9]{0,7}$ ]] && (( size <= 25165824 )) || fail "Invalid archive size" "安装包大小无效"
 fetch "$path" "$archive" "$size"
 [[ "$(wc -c < "$archive" | tr -d ' ')" == "$size" && "$(digest "$archive")" == "$(jq -er .sha256 <<<"$item")" ]] ||
-    fail "Digest mismatch for $archive"
+    fail "Digest mismatch for $archive" "安装包 $archive 摘要不匹配"
 tar -tzf "$archive" | awk -v base="$bundle" -F/ '
     NF!=2 || $1!=base || $2!~/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/ || seen[$2]++ { exit 1 }
-' || fail "Invalid release paths"
-tar -tvzf "$archive" | awk 'substr($0,1,1)!="-" {exit 1}' || fail "Unexpected archive entry"
+' || fail "Invalid release paths" "安装包路径无效"
+tar -tvzf "$archive" | awk 'substr($0,1,1)!="-" {exit 1}' || fail "Unexpected archive entry" "安装包文件类型异常"
 tar -xzf "$archive" --no-same-owner
 (
     cd "$bundle"
     awk 'NF!=2 || $2!~/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/ {exit 1}' SHA256SUMS
     # The archive already contains the guide and templates covered by its digest.
     for f in bootstrap.md daemon.toml mcp.json hook.sh muselink.service; do
-        [[ -f "$f" ]] || fail "Missing $f"
+        [[ -f "$f" ]] || fail "Missing $f" "缺少 $f"
     done
-    [[ -x muselink ]] || fail "Missing executable"
+    [[ -x muselink ]] || fail "Missing executable" "未找到可执行文件"
     header="$(xxd -p -l 20 muselink)"
-    case "$arch:$header" in x86_64:7f454c460201*3e00|aarch64:7f454c460201*b700) ;; *) fail "Wrong client architecture" ;; esac
+    case "$arch:$header" in x86_64:7f454c460201*3e00|aarch64:7f454c460201*b700) ;; *) fail "Wrong client architecture" "客户端架构不匹配" ;; esac
 )
-jq -e 'now < .expires_at' manifest.json >/dev/null || fail "Expired release"
+jq -e 'now < .expires_at' manifest.json >/dev/null || fail "Expired release" "发行版本已过期"
 mkdir -p "$root" "$bin" "$conf" "$HOME/.local/share/muselink"
 chmod 700 "$conf" "$HOME/.local/share/muselink"
 stage="$(mktemp -d "$root/.install.XXXXXXXX")"
@@ -113,7 +119,7 @@ jq --arg home "$HOME" '.mcpServers.muselink |=
 chmod 755 "$stage/release/hook.sh"
 if [[ -e "$root/$version" || -L "$root/$version" ]]; then
     [[ ! -L "$root/$version" ]] && cmp "$root/$version/SHA256SUMS" "$stage/release/SHA256SUMS" >/dev/null ||
-        fail "Conflicting local release $version"
+        fail "Conflicting local release $version" "本机同版本文件冲突 $version"
     (cd "$root/$version"; if command -v sha256sum >/dev/null; then sha256sum -c SHA256SUMS >/dev/null
      else shasum -a 256 -c SHA256SUMS >/dev/null; fi)
 else
@@ -124,10 +130,10 @@ if [[ ! -e "$conf/config.toml" && ! -L "$conf/config.toml" ]]; then
     install -m 600 "$stage/config.toml" "$conf/config.toml"
 fi
 if [[ -e "$bin/muselink" && ! -L "$bin/muselink" ]]; then
-    [[ -f "$bin/muselink" && ! -e "$root/previous-client" ]] || fail "Existing unmanaged client"
+    [[ -f "$bin/muselink" && ! -e "$root/previous-client" ]] || fail "Existing unmanaged client" "已存在手动安装的客户端"
     cp -p "$bin/muselink" "$root/previous-client"
 elif [[ -L "$bin/muselink" && "$(readlink "$bin/muselink")" != "$root/current/muselink" ]]; then
-    fail "Unexpected client symlink"
+    fail "Unexpected client symlink" "客户端符号链接指向异常"
 fi
 ln -s "$version" "$stage/current"
 ln -s "$root/current/muselink" "$stage/muselink"

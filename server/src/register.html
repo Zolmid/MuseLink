@@ -1,17 +1,11 @@
-<!doctype html>
-<html lang="zh-CN">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="referrer" content="strict-origin">
-<title>激活设备 · MuseLink</title>
-<style>
-*{box-sizing:border-box}body{margin:0;background:#f3f5f0;color:#172e28;font:16px/1.68 system-ui,sans-serif}
-main{width:min(100% - 32px,490px);margin:5vh auto;background:#fff;padding:clamp(20px,5vw,36px);border-radius:22px;border:1px solid #dbe5df}
-header{display:flex;align-items:center;gap:10px;font-weight:750;font-size:20px}h1{font-size:28px;line-height:1.3;margin:25px 0 12px}
-p,small,dt{color:#48605b}dl{padding:15px 18px;background:#f1f6f4;border-radius:14px}dt{font-size:13px}
-dd{margin:0 0 10px;font-weight:650;overflow-wrap:anywhere}dd:last-child{margin:0}code{font:600 18px ui-monospace,monospace;letter-spacing:.04em}
-label{display:flex;gap:9px;align-items:center}input{width:18px;height:18px;accent-color:#174b3f}
-button{display:block;width:100%;margin:18px 0;padding:14px;background:#174b3f;color:#fff;border:0;border-radius:12px;font:600 16px system-ui;cursor:pointer}
-</style>
-<main><header><img src="/brand.svg" width="32" height="32" alt="">MuseLink</header><!--content--></main>
-</html>
+<dl class="device-details">
+  <dt>{muse_label}</dt><dd><bdi>{muse}</bdi></dd>
+  {owner}
+  <dt>{fingerprint_label}</dt><dd><code>{fingerprint}</code></dd>
+</dl>
+<form method="post" action="?lang={lang}" class="activation-form">
+  <input type="hidden" name="confirmation" value="{token}">
+  <label><input type="checkbox" name="confirm" value="yes" required> {confirm}</label>
+  <button class="cta" type="submit">{activate}</button>
+</form>
+<small>{expires}</small>

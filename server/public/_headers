@@ -15,20 +15,43 @@
   Referrer-Policy: no-referrer
   Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; base-uri 'none'
 
-/
-  Cache-Control: public, max-age=300, must-revalidate, no-transform
-  X-Content-Type-Options: nosniff
-  Referrer-Policy: no-referrer
-  Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'
-
 /brand.svg
   Cache-Control: public, max-age=3600, must-revalidate, no-transform
   X-Content-Type-Options: nosniff
   Content-Security-Policy: default-src 'none'; frame-ancestors 'none'
 
 /SKILL.md
+  Content-Language: en
   Cache-Control: no-cache, no-transform
   Content-Type: text/markdown; charset=utf-8
   X-Content-Type-Options: nosniff
   Referrer-Policy: no-referrer
+  Content-Security-Policy: default-src 'none'; frame-ancestors 'none'
+
+/SKILL.zh-CN.md
+  Cache-Control: no-cache, no-transform
+  Content-Type: text/markdown; charset=utf-8
+  Content-Language: zh-CN
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  Content-Security-Policy: default-src 'none'; frame-ancestors 'none'
+
+/site.css
+  Cache-Control: public, max-age=300, must-revalidate, no-transform
+  X-Content-Type-Options: nosniff
+  Content-Security-Policy: default-src 'none'; frame-ancestors 'none'
+
+/portal.css
+  Cache-Control: public, max-age=300, must-revalidate, no-transform
+  X-Content-Type-Options: nosniff
+  Content-Security-Policy: default-src 'none'; frame-ancestors 'none'
+
+/invitation.svg
+  Cache-Control: public, max-age=300, must-revalidate, no-transform
+  X-Content-Type-Options: nosniff
+  Content-Security-Policy: default-src 'none'; frame-ancestors 'none'
+
+/chat.svg
+  Cache-Control: public, max-age=300, must-revalidate, no-transform
+  X-Content-Type-Options: nosniff
   Content-Security-Policy: default-src 'none'; frame-ancestors 'none'

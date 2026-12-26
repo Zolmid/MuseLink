@@ -13,7 +13,10 @@ dist/
 
 server/public/*
 !server/public/_headers
-!server/public/index.html
+!server/public/site.css
+!server/public/portal.css
+!server/public/chat.svg
+!server/public/invitation.svg
 !server/public/brand.svg
 # Private design notes and handoffs stay on the local machine.
 AGENTS.md

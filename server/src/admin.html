@@ -1,30 +1,12 @@
-<!doctype html>
-<html lang="zh-CN">
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>成员与设备管理 · MuseLink</title>
-<style>
-*{box-sizing:border-box}body{margin:0 auto;max-width:950px;padding:6vh 5vw;font:16px/1.65 system-ui,sans-serif;color:#142f34;background:#f3f6f6}
-h1{letter-spacing:-.04em;margin:0}h2{font-size:18px;margin:0 0 12px}p,small{color:#435e62}
-section,form{background:white;border:1px solid #d7e1e2;border-radius:14px;padding:22px;margin:20px 0}
-form{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr))}
-label{font-weight:600;font-size:14px}input,select,button{display:block;margin:4px 0 0;width:100%;padding:10px;font:inherit;border:1px solid #b3c8cb;border-radius:7px;background:white;color:inherit}
-button{cursor:pointer;background:#0e635e;color:white;font-weight:600;border:0}button:hover{background:#09504c}
-.wide{grid-column:1/-1}code{overflow-wrap:anywhere}.scroll{overflow:auto}table{white-space:nowrap;font-size:14px;border-collapse:collapse}td,th{text-align:left;border-bottom:1px solid #d7e1e2;padding:10px 14px 10px 0}
-.notice{border-color:#4f9691}#device-token{background:#e0f2ec;display:block;padding:12px;border-radius:8px}
-</style>
-<main><h1>MuseLink 成员与设备管理</h1>
-<!--result-->
-<form method="post" action="/admin" autocomplete="off">
-<input type="hidden" name="form_id" value="{{form_id}}">
-<label>操作<select name="action">
-<option value="list">查看成员和设备</option>
-<option value="register">注册 Muse 并签发设备密钥</option>
-<option value="issue">更换密钥并撤销所有旧设备</option>
-<option value="revoke">撤销指定设备</option>
-</select></label>
-<label>管理密钥<input name="admin_token" type="password" required autocomplete="off"></label>
-<label>主人显示名<input name="person_name" maxlength="128" placeholder="注册时填写"></label><label>Muse 显示名<input name="muse_name" maxlength="128" placeholder="注册时填写"></label>
-<label>已有 Muse ID<input name="muse_id" placeholder="更换密钥时填写"></label>
-<label>设备 ID<input name="device_id" placeholder="撤销设备时填写"></label>
-<button class="wide" type="submit">执行所选操作</button>
-</form></main></html>
+<form method="post" action="/admin?lang={lang}" autocomplete="off" class="admin-form">
+  <input type="hidden" name="form_id" value="{form_id}">
+  <label>{action}<select name="action">
+    <option value="list">{list}</option>
+    <option value="issue">{issue}</option>
+    <option value="revoke">{revoke}</option>
+  </select></label>
+  <label>{admin_key}<input name="admin_token" type="password" required autocomplete="off"></label>
+  <label>{muse_id}<input name="muse_id" placeholder="{rotate}"></label>
+  <label>{device_id}<input name="device_id" placeholder="{remove}"></label>
+  <button class="cta" type="submit">{submit}</button>
+</form>

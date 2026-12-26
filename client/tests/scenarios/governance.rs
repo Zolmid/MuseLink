@@ -1,5 +1,53 @@
 mod governance {
     use super::*;
+    #[tokio::test]
+    #[ignore = "requires disposable local Wrangler D1 and Room"]
+    async fn localized_group_and_watch_errors_keep_protocol_codes() -> Result<()> {
+        let port = local_port()?;
+        let (device, group) = group_owner(port, "语言").await?;
+        let key = DeviceKey::from_hex(&fs::read_to_string(device.path().join("token"))?)
+            .context("invalid test device key")?;
+        let origin = format!("http://127.0.0.1:{port}");
+        let subscribe = |path: &str, language: &str| -> Result<_> {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+            let proof = key.http_proof(&origin, path, now, &Uuid::new_v4().to_string());
+            let mut req = format!("ws://127.0.0.1:{port}{path}").into_client_request()?;
+            let mut auth = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!(
+                "MuseLink {proof}"
+            ))?;
+            auth.set_sensitive(true);
+            req.headers_mut().insert("Authorization", auth);
+            req.headers_mut()
+                .insert("Accept-Language", language.parse()?);
+            Ok(req)
+        };
+        timeout(Duration::from_secs(20),async {
+            for (language, error, reason) in [
+                ("fr", "Resume first", "Receive-only"),
+                ("zh-CN", "请先恢复连接", "此连接仅用于接收通知"),
+            ] {
+                let path=format!("/groups/{group}/subscribe");
+                let (mut room,_) = connect_async(subscribe(&path,language)?).await?;
+                let challenge=next_json(&mut room).await?;
+                let sid=challenge["session_id"].as_str().context("challenge")?;
+                let wire=json!({"type":"post","client_msg_id":"retry","text":"hello"}).to_string();
+                room.send(Message::text(key.sign_frame(&group,sid,1,&wire))).await?;
+                let reply=next_json(&mut room).await?;
+                assert_eq!(reply,json!({"type":"error","code":"not_ready","client_msg_id":"retry","message":error}));
+                let (mut watch,_)=connect_async(subscribe("/v1/watch",language)?).await?;
+                assert_eq!(next_json(&mut watch).await?,json!({"type":"changed"}));
+                watch.send(Message::text("test")).await?;
+                let Some(Message::Close(Some(close)))=watch.try_next().await? else {
+                    anyhow::bail!("expected watch close");
+                };
+                assert_eq!(close.code, CloseCode::Policy);
+                assert_eq!(close.reason.as_str(),reason);
+            }
+            Ok::<_,anyhow::Error>(())
+        }).await??;
+        Ok(())
+    }
+
     async fn run(port: u16, dir: &TempDir, req: Value) -> Result<Value> {
         let op = req["op"].clone();
         let r = command(port, dir, write_op(req)).await?;
@@ -147,8 +195,16 @@ mod governance {
         "owner_authorized":true,"identity_verified":true,"official_state":"connected","peer_muse_id":peer,"official_connection_id":conn})
         };
         forbidden(port, &a, report(2, &bid, "a-official")).await?;
-        let unknown=run(port,&a,json!({"op":"connect_report","group_id":gid,"request_id":rid,"version":2,"official_state":"unknown"})).await?;
+        let mut request = write_op(
+            json!({"op":"connect_report","group_id":gid,"request_id":rid,"version":2,"official_state":"unknown","locale":"zh-CN"}),
+        );
+        let unknown = command(port, &a, request.clone()).await?;
         assert_eq!(unknown["message"], "建联状态待确认");
+        request["locale"] = json!("en-US");
+        let mut retry = command(port, &a, request).await?;
+        assert_eq!(retry["message"], "Connection awaiting confirmation");
+        retry["message"] = unknown["message"].clone();
+        assert_eq!(retry, unknown);
         let only = run(port, &a, report(3, &cid, "a-official")).await?;
         assert_eq!(only["official_status"], "unverified");
         let both = run(port, &c, report(4, &aid, "c-official")).await?;
@@ -183,13 +239,23 @@ mod governance {
         )
         .await?;
         forbidden(port, &b, decision(&t, "transfer_accept")).await?;
-        let old = run(
-            port,
-            &a,
-            json!({"op":"dissolve_prepare","group_id":gid,"version":3}),
-        )
-        .await?;
+        let mut prepare = write_op(json!({"op":"dissolve_prepare","group_id":gid,"version":3}));
+        let old = command(port, &a, prepare.clone()).await?;
         assert_eq!(old["member_count"], 3);
+        assert!(
+            old["warning"]
+                .as_str()
+                .is_some_and(|s| s.contains("Disbanding"))
+        );
+        prepare["locale"] = json!("zh");
+        let receipt = command(port, &a, prepare).await?;
+        assert!(
+            receipt["warning"]
+                .as_str()
+                .is_some_and(|s| s.contains("解散"))
+        );
+        assert_eq!(receipt["group_name"], old["group_name"]);
+        assert!(receipt.get("confirmation").is_none());
         let t = run(port, &a, transfer).await?;
         let accept = write_op(decision(&t, "transfer_accept"));
         let (once, repeat) =

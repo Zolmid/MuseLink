@@ -18,6 +18,7 @@ use tokio::{
 };
 
 const NAMES: &str = r#"{"person_name":"Test owner","muse_name":"阿一"}"#;
+const MUSE_ONLY: &str = r#"{"muse_name":"阿一"}"#;
 const CLIENT: &str = env!("CARGO_BIN_EXE_muselink");
 
 struct Session(TempDir);
@@ -37,9 +38,14 @@ impl Session {
         Ok(())
     }
     async fn run(&self, args: &[&str], input: &str) -> Result<Output> {
+        self.localized(args, input, "en").await
+    }
+    async fn localized(&self, args: &[&str], input: &str, language: &str) -> Result<Output> {
         let mut child = Command::new(CLIENT)
             .current_dir(self.0.path())
             .env("HOME", self.0.path())
+            .env("MUSELINK_LANG", language)
+            .env("LC_ALL", "C")
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -81,6 +87,9 @@ async fn invalid_arguments_profile_and_origin_leave_no_state() -> Result<()> {
     )?;
     failed(s.register("").await?)?;
     for input in [
+        r#"{"person_name":"Test owner"}"#,
+        r#"{"muse_name":"   "}"#,
+        r#"{"muse_name":"C\n"}"#,
         r#"{"person_name":"  ","muse_name":"C"}"#,
         r#"{"person_name":"Owner","muse_name":"C\n"}"#,
         r#"{"person_name":"Owner","muse_name":"C","owner_authorized":true}"#,
@@ -132,6 +141,7 @@ async fn serve(listener: &TcpListener, origin: &str, case: &str) -> Result<Strin
     ensure!(lines.trim_end() == "POST /v1/enroll HTTP/1.1");
     let mut content_length = 0;
     let mut proof = String::new();
+    let mut language = String::new();
     loop {
         lines.clear();
         ensure!(conn.read_line(&mut lines).await? != 0);
@@ -142,16 +152,23 @@ async fn serve(listener: &TcpListener, origin: &str, case: &str) -> Result<Strin
         match key.to_ascii_lowercase().as_str() {
             "authorization" => proof = value.strip_prefix("MuseLink ").context("auth")?.to_string(),
             "content-length" => content_length = value.parse()?,
+            "accept-language" => language = value.to_owned(),
             _ => {}
         }
     }
     ensure!((1..4096).contains(&content_length));
+    ensure!(language == if case == "chinese" { "zh-CN" } else { "en" });
     let mut data = vec![0; content_length];
     conn.read_exact(&mut data).await?;
     let verified =
         verify_post(&proof, origin, "/v1/enroll", now()?, &data).context("proof invalid")?;
     let request: Value = serde_json::from_slice(&data)?;
-    let mut expected: Value = serde_json::from_str(NAMES)?;
+    let mut expected: Value =
+        serde_json::from_str(if matches!(case, "muse_pending" | "muse_active") {
+            MUSE_ONLY
+        } else {
+            NAMES
+        })?;
     if case == "legacy" {
         expected["owner_authorized"] = json!(true);
     }
@@ -164,8 +181,8 @@ async fn serve(listener: &TcpListener, origin: &str, case: &str) -> Result<Strin
     });
     let mut status = "200 OK";
     match case {
-        "pending" | "legacy" => {}
-        "active" => {
+        "pending" | "legacy" | "chinese" | "muse_pending" => {}
+        "active" | "muse_active" => {
             response["status"] = json!("active");
             response["muse_id"] = json!("mu_test");
             response["device_id"] = json!("d_test");
@@ -195,6 +212,50 @@ async fn serve(listener: &TcpListener, origin: &str, case: &str) -> Result<Strin
 }
 
 #[tokio::test]
+async fn muse_enrolls_and_retries_with_its_own_name_alone() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let s = Session::new(&format!("ws://{}", listener.local_addr()?))?;
+    let (pending, _) = tokio::try_join!(
+        s.register(r#"{"muse_name":" 阿一 "}"#),
+        serve(&listener, &origin, "muse_pending")
+    )?;
+    let before: Value = serde_json::from_slice(&pending.stdout)?;
+    ensure!(pending.status.success() && before["status"] == "pending");
+    failed(s.register(r#"{"muse_name":"Changed"}"#).await?)?;
+    let (active, _) = tokio::try_join!(
+        s.register(MUSE_ONLY),
+        serve(&listener, &origin, "muse_active")
+    )?;
+    let after: Value = serde_json::from_slice(&active.stdout)?;
+    ensure!(active.status.success() && after["status"] == "active");
+    ensure!(after["fingerprint"] == before["fingerprint"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn localized_cli_keeps_the_signed_profile_and_status_fields() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let s = Session::new(&format!("ws://{}", listener.local_addr()?))?;
+    let args = ["register", "config.toml"];
+    let (out, _) = tokio::try_join!(
+        s.localized(&args, NAMES, "zh_CN.UTF-8"),
+        serve(&listener, &origin, "chinese")
+    )?;
+    let result: Value = serde_json::from_slice(&out.stdout)?;
+    ensure!(
+        out.status.success() && result["status"] == "pending" && result["message"] == "设备待激活"
+    );
+    for (locale, usage) in [("zh-CN", "用法"), ("en", "Usage"), ("fr", "Usage")] {
+        let error = s.localized(&["register"], "", locale).await?;
+        ensure!(String::from_utf8_lossy(&error.stderr).contains(usage));
+        failed(error)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn upgraded_cli_reuses_legacy_profile_without_resending_approval() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let origin = format!("http://{}", listener.local_addr()?);
@@ -210,6 +271,7 @@ async fn upgraded_cli_reuses_legacy_profile_without_resending_approval() -> Resu
     let prior = json!({"person_name":"Test owner","muse_name":"阿一","owner_authorized":true});
     record["profile_digest"] = json!(hex::encode(Sha256::digest(serde_json::to_vec(&prior)?)));
     fs::write(&binding, serde_json::to_vec(&record)?)?;
+    failed(s.register(MUSE_ONLY).await?)?;
     failed(
         s.register(r#"{"person_name":"Other","muse_name":"阿一"}"#)
             .await?,
@@ -259,6 +321,14 @@ async fn signed_retry_preserves_device_and_accepts_only_bound_approval() -> Resu
             ensure!(out.status.success(), "expected a valid response");
             let reply: Value = serde_json::from_slice(&out.stdout)?;
             assert_eq!(reply["status"], case);
+            assert_eq!(
+                reply["message"],
+                if case == "pending" {
+                    "Awaiting device activation"
+                } else {
+                    "Device activated"
+                }
+            );
             assert_eq!(reply.get("approval_url").is_some(), case == "pending");
         } else {
             failed(out)?

@@ -41,7 +41,36 @@ async fn v2_invite_target_offline_replay_and_member_permissions() -> Result<()> 
         .await?;
     assert!(invite["status"] == "active" && invite["code"].is_string());
     assert_eq!(first.send().await?.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(invite["channel"], "owner");
+    let english = invite["text"].as_str().context("targeted invitation")?;
+    assert!(!english.contains("SKILL"));
+    assert!(
+        ["定向试验", "invited your Muse", "UTC", "accepting"]
+            .iter()
+            .all(|s| english.contains(s))
+    );
+    let mut localized = request.clone();
+    localized["locale"] = json!("zh-Hans");
+    let retry = signed(port, &a, &localized)?
+        .header("Accept-Language", "en")
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(retry.headers()["Content-Language"], "zh-CN");
+    let mut translated = retry.json::<Value>().await?;
     let cached = command(port, &a, request).await?;
+    assert!(
+        translated["next"]
+            .as_str()
+            .is_some_and(|s| s.contains("短码"))
+    );
+    assert!(
+        cached["next"]
+            .as_str()
+            .is_some_and(|s| s.contains("original code"))
+    );
+    translated["next"] = cached["next"].clone();
+    assert!(translated == cached);
     assert_eq!(cached["invite_id"], invite["invite_id"]);
     assert!(invite["issuance_id"].is_string() && cached["issuance_id"] == invite["issuance_id"]);
     assert!(
@@ -156,8 +185,16 @@ async fn v2_invite_target_offline_replay_and_member_permissions() -> Result<()> 
                 && e["status"] == "invalid")
     );
 
-    let proposed = admission_write(port, &b, ask.clone()).await?;
-    assert!(proposed["status"] == "pending" && proposed.get("code").is_none());
+    let mut direct = ask.clone();
+    direct["channel"] = json!("official");
+    let proposed = admission_write(port, &b, direct).await?;
+    assert!(
+        proposed["status"] == "pending"
+            && proposed["channel"] == "official"
+            && ["code", "link", "text", "delivery", "issuance_id"]
+                .iter()
+                .all(|k| proposed.get(k).is_none())
+    );
     assert!(command(port, &c, json!({"op":"pending"})).await?["items"] == json!([]));
     let approve = json!({"op":"invite_decide","group_id":gid,"invite_id":proposed["invite_id"],"approve":true,"version":1});
     assert_eq!(
@@ -167,8 +204,37 @@ async fn v2_invite_target_offline_replay_and_member_permissions() -> Result<()> 
     let issued = admission_write(port, &a, approve.clone()).await?;
     assert!(issued["status"] == "active" && issued.get("code").is_none());
     assert_eq!(command(port, &a, write_op(approve)).await?["op"], "error");
-    let forward=admission_write(port,&b,json!({"op":"invite_reissue","group_id":gid,"invite_id":issued["invite_id"],"version":issued["version"]})).await?;
-    assert!(forward["code"].is_string());
+    let forward=admission_write(port,&b,json!({"op":"invite_reissue","group_id":gid,"invite_id":issued["invite_id"],"version":issued["version"],"channel":"official"})).await?;
+    assert!(
+        forward["code"].is_string()
+            && forward["channel"] == "official"
+            && forward["delivery"] == "generated"
+    );
+    let text = forward["text"].as_str().context("direct invitation")?;
+    assert!(
+        text.contains("invited you to join")
+            && !text.contains("SKILL")
+            && !text.contains("your Muse")
+    );
+    let recipient = command(port, &c, json!({"op":"sync"})).await?;
+    let notice = recipient["events"]
+        .as_array()
+        .context("target inbox")?
+        .iter()
+        .find(|item| item["subtype"] == "group_invite" && item["invite_id"] == issued["invite_id"])
+        .context("target notice")?;
+    assert!(
+        [
+            "channel",
+            "include_install",
+            "code",
+            "text",
+            "link",
+            "issuance_id"
+        ]
+        .iter()
+        .all(|k| notice.get(k).is_none())
+    );
     // A block is global for the recipient/sender pair. Race it against
     // approval in a different Room. Either ordering must end in revocation.
     let other = admission_write(port, &a, json!({"op":"create","group_name":"跨群审批"})).await?;
@@ -237,7 +303,15 @@ async fn v2_invite_forward_preview_decisions_and_one_place() -> Result<()> {
     let group = admission_write(port, &a, json!({"op":"create","group_name":"周末出行"})).await?;
     let gid = &group["group_id"];
     let create = json!({"op":"invite_create","group_id":gid});
-    let i = admission_write(port, &a, create.clone()).await?;
+    let request = write_op(create.clone());
+    let response = signed(port, &a, &request)?
+        .header("Accept-Language", "fr, en;q=0.3, zh-CN;q=0.9")
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(response.headers()["Content-Language"], "zh-CN");
+    let i = response.json::<Value>().await?;
+    assert_eq!(i["op"], "invite_create");
     let code = i["code"].as_str().context("new code")?;
     let link = i["link"].as_str().context("new link")?;
     let text = i["text"].as_str().context("forwardable text")?;
@@ -530,7 +604,48 @@ async fn v2_invite_delivery_tracks_the_text_sent_before_refresh() -> Result<()> 
     let b = register(port, "", "Recipient").await?;
     let group = admission_write(port, &a, json!({"op":"create","group_name":"Delivery"})).await?;
     let g = &group["group_id"];
-    let first = admission_write(port, &a, json!({"op":"invite_create","group_id":g})).await?;
+    // An official contact may have no MuseLink ID yet. The generated
+    // invitation still requires a membership decision by the group owner.
+    let mut create = write_op(
+        json!({"op":"invite_create","group_id":g,"channel":"official","include_install":true}),
+    );
+    let first = command(port, &a, create.clone()).await?;
+    assert!(
+        first["channel"] == "official"
+            && first["delivery"] == "generated"
+            && first["target_muse_id"].is_null()
+    );
+    let text = first["text"]
+        .as_str()
+        .context("direct installation invitation")?;
+    let guide = format!("http://127.0.0.1:{port}/SKILL.md");
+    assert!(
+        [
+            "Sender",
+            "Delivery",
+            "invited you to join",
+            "group owner",
+            guide.as_str(),
+            first["code"].as_str().context("code")?,
+            first["link"].as_str().context("group link")?
+        ]
+        .iter()
+        .all(|part| text.contains(part))
+    );
+    assert_eq!(
+        command(port, &b, json!({"op":"pending"})).await?["items"],
+        json!([])
+    );
+    let cached = command(port, &a, create.clone()).await?;
+    assert!(
+        cached["channel"] == "official"
+            && cached["issuance_id"] == first["issuance_id"]
+            && ["code", "link", "text"]
+                .iter()
+                .all(|k| cached.get(k).is_none())
+    );
+    create["include_install"] = json!(false);
+    assert_eq!(command(port, &a, create).await?["code"], "id_conflict");
     let invite = &first["invite_id"];
     let inspect = || json!({"op":"invite_preview","invite_id":invite});
     let report = |issue: &Value, version: &Value, channel: &str, status: &str| {
@@ -544,13 +659,39 @@ async fn v2_invite_delivery_tracks_the_text_sent_before_refresh() -> Result<()> 
         report(original, &first["version"], "official", "queued"),
     )
     .await?;
-    let second = admission_write(
-        port,
-        &a,
-        json!({"op":"invite_reissue","group_id":g,
-        "invite_id":invite,"version":queued["version"]}),
-    )
-    .await?;
+    let mut reissue = write_op(json!({"op":"invite_reissue","group_id":g,
+        "invite_id":invite,"version":queued["version"],"locale":"zh-CN",
+        "channel":"owner","include_install":true}));
+    assert_eq!(
+        command(port, &a, reissue.clone()).await?["code"],
+        "invalid_include_install"
+    );
+    reissue["channel"] = json!("official");
+    let second = command(port, &a, reissue.clone()).await?;
+    assert!(second["channel"] == "official" && second["delivery"] == "generated");
+    let guide = format!("http://127.0.0.1:{port}/SKILL.zh-CN.md");
+    let text = second["text"]
+        .as_str()
+        .context("Chinese installation invitation")?;
+    assert!(
+        [
+            "邀请你加入",
+            "安装后",
+            guide.as_str(),
+            "群主批准",
+            "北京时间"
+        ]
+        .iter()
+        .all(|part| text.contains(part))
+    );
+    let retry = command(port, &a, reissue).await?;
+    assert!(
+        retry["channel"] == "official"
+            && retry["issuance_id"] == second["issuance_id"]
+            && ["code", "link", "text"]
+                .iter()
+                .all(|k| retry.get(k).is_none())
+    );
     let replacement = &second["issuance_id"];
     assert!(original.is_string() && replacement.is_string() && original != replacement);
     let current = command(port, &a, inspect()).await?;
@@ -568,6 +709,8 @@ async fn v2_invite_delivery_tracks_the_text_sent_before_refresh() -> Result<()> 
     .await?;
     assert!(
         other["op"] == "invite_preview"
+            && other["approval_required"] == true
+            && other.get("channel").is_none()
             && other.get("issuance_id").is_none()
             && other.get("code_hash").is_none()
     );
@@ -611,5 +754,16 @@ async fn v2_invite_delivery_tracks_the_text_sent_before_refresh() -> Result<()> 
     )
     .await?;
     assert!(delivered["delivery"] == "delivered" && delivered["issuance_id"] == *replacement);
+    let apply = admission_write(
+        port,
+        &b,
+        json!({"op":"invite_accept","group_id":g,"code":second["link"]}),
+    )
+    .await?;
+    assert_eq!(apply["status"], "pending");
+    assert_eq!(
+        command(port, &b, json!({"op":"groups"})).await?["groups"],
+        json!([])
+    );
     Ok(())
 }

@@ -5,8 +5,12 @@ mod control;
 mod directory;
 mod enrollment;
 mod lifecycle;
+pub(crate) mod locale;
+mod messages;
+mod portal;
 mod protocol;
 mod room;
+mod site;
 mod watch;
 pub use watch::Watch;
 
@@ -29,14 +33,18 @@ fn valid_group(id: &str) -> bool {
 
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _: Context) -> Result<Response> {
-    match route(req, env).await {
+    let locale = locale::Locale::from_request(&req);
+    match route(req, env, locale).await {
         Ok(response) => Ok(response),
-        Err(_) => Response::error("Service unavailable", 503),
+        Err(_) => Response::error(locale.pick("Service unavailable", "服务暂不可用"), 503),
     }
 }
 
-async fn route(req: Request, env: Env) -> Result<Response> {
+async fn route(req: Request, env: Env, locale: locale::Locale) -> Result<Response> {
     let path = req.path();
+    if path == "/" && matches!(req.method(), Method::Get | Method::Head) {
+        return site::page(locale, false, req.method() == Method::Head);
+    }
     if path == "/health" && req.method() == Method::Get {
         return Response::from_json(
             &json!({"service":"muselink","status":"ok","version":env!("CARGO_PKG_VERSION")}),
@@ -60,7 +68,7 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         .await?
         .success
     {
-        return Response::error("Too many requests", 429);
+        return Response::error(locale.pick("Too many requests", "请求过于频繁"), 429);
     }
     if path == "/v1/enroll" || path.starts_with("/register/") {
         return enrollment::handle(req, &env, &ip).await;
@@ -75,19 +83,12 @@ async fn route(req: Request, env: Env) -> Result<Response> {
     if path == "/v1/command" {
         return control::command(req, &env).await;
     }
-    if path == "/join" && req.method() == Method::Get {
-        return Response::builder()
-            .with_header("Cache-Control", "no-store, no-transform")?
-            .with_header("Referrer-Policy", "no-referrer")?
-            .with_header(
-                "Content-Security-Policy",
-                "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
-            )?
-            .from_html(include_str!("join.html"));
+    if path == "/join" && matches!(req.method(), Method::Get | Method::Head) {
+        return site::page(locale, true, req.method() == Method::Head);
     }
     let parts: Vec<_> = path.split('/').collect();
     let ["", "groups", group, endpoint @ ("subscribe" | "members")] = parts.as_slice() else {
-        return Response::error("Not found", 404);
+        return Response::error(locale.pick("Not found", "页面不存在"), 404);
     };
     let url = req.url()?;
     let local_http = url.scheme() == "http"
@@ -102,7 +103,7 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         || url.query().is_some()
         || !(url.scheme() == "https" || local_http)
     {
-        return Response::error("Invalid request", 400);
+        return Response::error(locale.pick("Invalid request", "请求无效"), 400);
     }
     if *endpoint == "subscribe"
         && !req
@@ -110,7 +111,10 @@ async fn route(req: Request, env: Env) -> Result<Response> {
             .get("Upgrade")?
             .is_some_and(|s| s.eq_ignore_ascii_case("websocket"))
     {
-        return Response::error("WebSocket upgrade required", 426);
+        return Response::error(
+            locale.pick("WebSocket upgrade required", "此接口需要 WebSocket 连接"),
+            426,
+        );
     }
     let auth = req.headers().get("Authorization")?.unwrap_or_default();
     let origin = url.origin().ascii_serialization();
@@ -119,12 +123,18 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         .strip_prefix("MuseLink ")
         .and_then(|wire| muselink_auth::verify_http(wire, &origin, &path, now))
     else {
-        return Response::error("Valid MuseLink proof required", 401);
+        return Response::error(
+            locale.pick(
+                "Valid MuseLink proof required",
+                "需要有效的 MuseLink 请求签名",
+            ),
+            401,
+        );
     };
     let hash = digest(proof.public_key.as_bytes());
     let db = env.d1("DB")?;
     if !claim_proof(&db, group, &hash, &proof.nonce, proof.expires_at).await? {
-        return Response::error("Forbidden", 403);
+        return Response::error(locale.pick("Forbidden", "无访问权限"), 403);
     }
     if *endpoint == "members" {
         return Response::builder()
@@ -135,6 +145,9 @@ async fn route(req: Request, env: Env) -> Result<Response> {
     // headers, cookies, or reusable proof material are forwarded to the Room.
     let mut upgrade = Request::new(&format!("https://room.internal/{group}"), Method::Get)?;
     upgrade.headers_mut()?.set("Upgrade", "websocket")?;
+    upgrade
+        .headers_mut()?
+        .set("Accept-Language", locale.tag())?;
     upgrade
         .headers_mut()?
         .set("X-Device-Key", &proof.public_key)?;

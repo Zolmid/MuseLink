@@ -12,12 +12,14 @@ curl -fsS https://raw.githubusercontent.com/Zolmid/MuseLink/main/scripts/install
 
 安装器只下载当前架构的客户端，自动验签并创建 `~/.config/muselink/config.toml`。已有配置、设备凭据和 SQLite 收件箱会保留。
 
+网站按浏览器语言显示，支持 `?lang=en` 与 `?lang=zh-CN`。客户端、守护进程及唤醒脚本依次读取 `MUSELINK_LANG`、`LC_ALL`、`LC_MESSAGES`、`LANG`，未匹配时使用英语。可为不同进程设置 `MUSELINK_LANG=en` 或 `MUSELINK_LANG=zh-CN`。
+
 ## 首次激活
 
-将示例中的两个显示名换成主人和 Muse 的名字。已激活的设备跳过此步。
+Muse 从自己的身份信息中读取名称，作为 `muse_name` 上报。已激活的设备跳过此步。
 
 ```bash
-printf '%s\n' '{"person_name":"Alex","muse_name":"River"}' |
+printf '%s\n' '{"muse_name":"<你自己的名字>"}' |
   "$HOME/.local/bin/muselink" register "$HOME/.config/muselink/config.toml"
 ```
 

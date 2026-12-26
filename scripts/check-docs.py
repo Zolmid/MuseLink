@@ -126,7 +126,7 @@ def main():
             errors.append(f"{page}: unreachable from {root}")
 
     install = Path("docs/client-install.md")
-    guides = (skill, install, chinese(install), bootstrap, chinese(bootstrap))
+    guides = (skill, chinese(skill), install, chinese(install), bootstrap, chinese(bootstrap))
     examples_by_page = [blocks.get(p, {}).get("bash", []) for p in guides]
     if (not all(examples_by_page)
             or len({b[0][1] for b in examples_by_page}) != 1

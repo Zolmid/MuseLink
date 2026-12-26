@@ -190,7 +190,10 @@ fn fresh_runtime_verifies_every_asset_and_never_installs() -> Result<()> {
         assert_eq!(report["target"], target);
         assert_eq!(
             report["package"],
-            format!("/releases/0.2.1/MuseLink-0.2.1-{target}.tar.gz")
+            format!(
+                "/releases/{0}/MuseLink-{0}-{target}.tar.gz",
+                env!("CARGO_PKG_VERSION")
+            )
         );
         assert_eq!(report["verified_files"].as_array().unwrap().len(), 7);
         assert_eq!(report["actions_performed"], json!([]));
@@ -263,7 +266,10 @@ fn missing_or_wrong_architecture_cannot_be_signed() -> Result<()> {
             );
             Ok(())
         };
-        let archive = root.join(format!("dist/MuseLink-0.2.1-{target}.tar.gz"));
+        let archive = root.join(format!(
+            "dist/MuseLink-{}-{target}.tar.gz",
+            env!("CARGO_PKG_VERSION")
+        ));
         fs::remove_file(archive)?;
         reject()?;
         package_fixture(root, target, machine)?;
@@ -402,7 +408,7 @@ fn even_valid_signatures_cannot_override_origin_lifetime_or_compatibility() -> R
         ("/expires_at", json!(1)),
         ("/issued_at", json!(u64::MAX)),
         ("/client_min", json!("1.0.0")),
-        ("/client_max_exclusive", json!("0.2.1")),
+        ("/client_max_exclusive", json!(env!("CARGO_PKG_VERSION"))),
         ("/socket_protocol", json!("0.3")),
         ("/version", json!("0.2.0")),
         ("/guide", json!("/other/guide.md")),
@@ -412,10 +418,7 @@ fn even_valid_signatures_cannot_override_origin_lifetime_or_compatibility() -> R
         ("/files/1/path", json!("/../outside")),
         ("/files/5/target", json!("macos-arm64")),
         ("/files/6/target", json!("linux-x86_64")),
-        (
-            "/files/6/path",
-            json!("/releases/0.2.1/MuseLink-0.2.1-linux-x86_64.tar.gz"),
-        ),
+        ("/files/6/path", original["files"][5]["path"].clone()),
         ("/capabilities/0", json!("unsupported")),
         ("/mode", json!("release")),
     ] {
@@ -508,7 +511,7 @@ fn offline_installer() -> Result<String> {
     case "$1" in
         /.well-known/muselink.json|/.well-known/muselink.json.sig|/releases/*-linux-"$ARCH".tar.gz)
             cp "$RELEASE$1" "$2" ;;
-        *) fail "Unexpected download $1" ;;
+        *) fail "Unexpected download $1" "Unexpected download $1" ;;
     esac
 }
 "#,
@@ -560,6 +563,7 @@ fn installer_checks_signed_updates_and_preserves_existing_state() -> Result<()> 
                 .args(args)
                 .env("HOME", &home)
                 .env("TMPDIR", f.project.path())
+                .env("MUSELINK_LANG", "en")
                 .env("RELEASE", source)
                 .env("PIN", pin.trim())
                 .env("ARCH", arch)
@@ -667,7 +671,7 @@ fn hook_silences_empty_batches_and_preserves_wake_receipt() -> Result<()> {
     let runtime = f.project.path().join("runtime");
     fs::write(
         &runtime,
-        "silent() { echo silent; exit 0; }\nwake() { printf '%s' \"$2\"; exit 0; }\n",
+        "silent() { echo silent; exit 0; }\nwake() { printf '%s\\n%s' \"$1\" \"$2\"; exit 0; }\n",
     )?;
     let daemon = f.home.join(".local/bin/muselink");
     fs::create_dir_all(daemon.parent().unwrap())?;
@@ -680,15 +684,22 @@ printf '%s\n' "$FIXTURE"
 "#,
     )?;
     fs::set_permissions(&daemon, fs::Permissions::from_mode(0o700))?;
-    for payload in [
-        r#"{"messages":[],"count":0}"#,
-        r#"{"op":"error","code":"offline"}"#,
-        r#"{"messages":[{}],"count":1}"#,
-        r#"{"messages":[{"msg_id":"event","kind":"system","text":"中文"}],"count":1,"receipt":"batch"}"#,
+    let one = r#"{"messages":[{"msg_id":"event","kind":"system","text":"中文"}],"count":1,"receipt":"batch"}"#;
+    let two = r#"{"messages":[{"msg_id":"a"},{"msg_id":"b"}],"count":2,"receipt":"pair"}"#;
+    for (locale, payload, title) in [
+        ("en", r#"{"messages":[],"count":0}"#, None),
+        ("zh-CN", r#"{"op":"error","code":"offline"}"#, None),
+        ("en", r#"{"messages":[{}],"count":1}"#, None),
+        ("en", one, Some("MuseLink · 1 new message")),
+        ("fr", two, Some("MuseLink · 2 new messages")),
+        ("zh_CN.UTF-8", one, Some("MuseLink 共有 1 条新消息")),
+        ("zh-Hans", two, Some("MuseLink 共有 2 条新消息")),
     ] {
         let cmd = Command::new("bash")
             .arg(f.project.path().join("bootstrap/templates/hook.sh"))
             .env("HATCH_HOOK_RUNTIME", &runtime)
+            .env("MUSELINK_LANG", locale)
+            .env("LC_ALL", "C")
             .env("HOME", &f.home)
             .env("FIXTURE", payload)
             .output()?;
@@ -699,11 +710,9 @@ printf '%s\n' "$FIXTURE"
         );
         assert_eq!(
             String::from_utf8(cmd.stdout)?.trim(),
-            if payload.contains("batch") {
-                payload
-            } else {
-                "silent"
-            }
+            title
+                .map(|text| format!("{text}\n{payload}"))
+                .unwrap_or_else(|| "silent".into())
         );
     }
     Ok(())

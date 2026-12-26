@@ -2,7 +2,7 @@
 //! Both use the exact same socket and durable delivery state as the daemon.
 use std::{path::PathBuf, time::Duration};
 
-use crate::command::Command;
+use crate::{command::Command, messages::Msg};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use rmcp::{ServiceExt, handler::server::wrapper::Parameters, tool, tool_router};
@@ -17,15 +17,15 @@ fn socket_path() -> Result<PathBuf> {
         return Ok(path.into());
     }
     Ok(
-        PathBuf::from(std::env::var_os("HOME").context("HOME is missing")?)
+        PathBuf::from(std::env::var_os("HOME").context(Msg::HomeMissing.text())?)
             .join(".local/share/muselink/bridge.sock"),
     )
 }
 
-async fn exchange(request: Value) -> Result<Value> {
+async fn exchange(request: &Value) -> Result<Value> {
     let stream = UnixStream::connect(socket_path()?)
         .await
-        .context("connect to muselink daemon")?;
+        .context(Msg::DaemonConnect.text())?;
     let mut frames = Framed::new(stream, LinesCodec::new_with_max_length(2 * 1024 * 1024));
     frames.send(request.to_string()).await?;
     let mut messages = vec![];
@@ -33,19 +33,22 @@ async fn exchange(request: Value) -> Result<Value> {
         let line = frames
             .next()
             .await
-            .context("incomplete daemon response")??;
+            .context(Msg::IncompleteResponse.text())??;
         let value: Value = serde_json::from_str(&line)?;
         match value["op"].as_str() {
             Some("error") => bail!(
-                "daemon error [{}] {}",
+                "{} [{}] {}",
+                Msg::DaemonError.text(),
                 value["code"].as_str().unwrap_or("unknown"),
-                value["message"].as_str().unwrap_or("Request failed")
+                value["message"]
+                    .as_str()
+                    .unwrap_or(Msg::RequestFailed.text())
             ),
             Some("msg") if request["op"] == "pull" => messages.push(value["data"].clone()),
             Some("end") if request["op"] == "pull" => {
                 ensure!(
                     value["count"].as_u64() == Some(messages.len() as u64),
-                    "incomplete pull"
+                    Msg::IncompleteBatch.text()
                 );
                 let mut batch = json!({"messages":messages,"count":messages.len()});
                 if let Some(receipt) = value.get("receipt") {
@@ -54,18 +57,26 @@ async fn exchange(request: Value) -> Result<Value> {
                 return Ok(batch);
             }
             Some(_) if request["op"] != "pull" => return Ok(value),
-            _ => bail!("unexpected daemon response"),
+            _ => bail!(Msg::UnexpectedResponse.text()),
         }
     }
 }
 
 async fn request(mut req: Value) -> Result<Value> {
+    if let Some(fields) = req.as_object_mut() {
+        fields
+            .entry("locale")
+            .or_insert_with(|| json!(crate::language::tag()));
+    }
     if req["op"] == "pull" && req.get("with_receipt").is_none() {
         req["with_receipt"] = json!(true);
     }
-    timeout(Duration::from_secs(35), exchange(req))
-        .await
-        .context("daemon timeout")?
+    crate::language::with_locale(req["locale"].as_str(), async {
+        timeout(Duration::from_secs(35), exchange(&req))
+            .await
+            .context(Msg::DaemonTimeout.text())?
+    })
+    .await
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -192,7 +203,7 @@ impl Bridge {
     }
 
     #[tool(
-        description = "Query or manage groups, membership, invitations, ownership and private connections. Pass fields in args and a stable operation_id for writes.",
+        description = "Query or manage groups, membership, invitations, ownership and private connections. Pass fields in args and a stable operation_id for writes. For invite_create or invite_reissue, choose channel=official to send the returned text directly to a reachable Muse. Add include_install=true on that channel if MuseLink is missing or installation is unknown. If direct contact is unavailable, use channel=owner (default) for the owner to forward the text.",
         annotations(read_only_hint = false)
     )]
     async fn group_command(&self, Parameters(args): Parameters<Command>) -> Result<String, String> {
@@ -215,12 +226,14 @@ pub async fn run(args: &[String]) -> Result<()> {
                 .take(131073)
                 .read_to_end(&mut buf)
                 .await?;
-            ensure!(buf.len() <= 131072, "request too large");
-            let reply = request(serde_json::from_slice(&buf)?).await?;
+            ensure!(buf.len() <= 131072, Msg::RequestSize.text());
+            let req = serde_json::from_slice(&buf).context(Msg::RequestJson.text())?;
+            let reply = request(req).await?;
             println!("{reply}");
         }
         _ => bail!(
-            "usage: muselink daemon <config.toml> | recover <config.toml> | mcp | request < request.json"
+            "{} muselink daemon <config.toml> | register <config.toml> | recover <config.toml> | mcp | request < request.json",
+            Msg::Usage.text()
         ),
     }
     Ok(())

@@ -1,5 +1,6 @@
 //! The visible command vocabulary is shared by the socket, CLI and MCP.
 //! Internal cursor advancement and cloud ACKs only originate in the daemon.
+use crate::messages::Msg;
 use anyhow::{Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -73,10 +74,13 @@ impl Op {
 #[serde(deny_unknown_fields)]
 pub struct Command {
     pub op: Op,
+    /// Optional language for command results and generated invitation text.
+    pub locale: Option<String>,
     /// For every write, generate a new UUID and reuse it only for an exact retry.
     pub operation_id: Option<String>,
     /// Operation fields, e.g. group_id, version or epoch from groups, target_muse_id,
-    /// or a pending item's ID and version.
+    /// or a pending item's ID and version. For invite_create and invite_reissue,
+    /// channel is official or owner (default). Only official supports include_install=true.
     #[serde(default)]
     pub args: BTreeMap<String, Value>,
 }
@@ -85,10 +89,15 @@ impl Command {
     pub fn into_wire(self) -> Result<Value> {
         ensure!(
             !self.args.contains_key("op") && !self.args.contains_key("operation_id"),
-            "op and operation_id must be top-level fields"
+            Msg::TopLevelFields.text()
         );
         let mut wire = serde_json::to_value(self.args)?;
         wire["op"] = serde_json::to_value(self.op)?;
+        if let Some(locale) = self.locale
+            && wire.get("locale").is_none()
+        {
+            wire["locale"] = Value::String(locale);
+        }
         if let Some(id) = self.operation_id {
             wire["operation_id"] = Value::String(id);
         }
@@ -100,6 +109,40 @@ impl Command {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn invitation_channel_and_install_option_pass_through_to_the_service() -> Result<()> {
+        for (op, args) in [
+            (
+                "invite_create",
+                json!({"group_id":"g","target_muse_id":"peer"}),
+            ),
+            (
+                "invite_reissue",
+                json!({"group_id":"g","invite_id":"i","version":2}),
+            ),
+        ] {
+            for delivery in [
+                json!({}),
+                json!({"channel":"owner"}),
+                json!({"channel":"official"}),
+                json!({"channel":"official","include_install":true}),
+            ] {
+                let mut fields = args.clone();
+                fields
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(delivery.as_object().unwrap().clone());
+                let command: Command = serde_json::from_value(json!({
+                    "op":op, "operation_id":"id", "args":fields
+                }))?;
+                fields["op"] = json!(op);
+                fields["operation_id"] = json!("id");
+                assert_eq!(command.into_wire()?, fields);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn mcp_keeps_operation_versions_and_excludes_internal_ack() -> Result<()> {
@@ -115,6 +158,13 @@ mod tests {
         let collision: Command =
             serde_json::from_value(json!({"op":"groups","args":{"op":"ack"}}))?;
         assert!(collision.into_wire().is_err());
+        for input in [
+            json!({"op":"invite_create", "locale":"zh-CN", "args":{"group_id":"g"}}),
+            json!({"op":"invite_create", "args":{"group_id":"g", "locale":"zh-CN"}}),
+        ] {
+            let command: Command = serde_json::from_value(input)?;
+            assert_eq!(command.into_wire()?["locale"], "zh-CN");
+        }
         assert!(serde_json::from_value::<Command>(json!({"op":"event_ack"})).is_err());
         Ok(())
     }

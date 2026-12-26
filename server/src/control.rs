@@ -1,14 +1,19 @@
 //! Device authentication is independent of group membership. Each group write
 //! is ordered with Room posts. D1 atomically records effects and their receipt.
-use crate::{admission, bridge, digest, lifecycle, valid_group};
+use crate::{
+    admission, bridge, digest, lifecycle,
+    locale::Locale,
+    messages::{self, Msg},
+    valid_group,
+};
 use serde_json::{Value, json};
 use worker::*;
 
 pub fn field<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or_default()
 }
-pub fn err(code: &str, message: &str) -> Value {
-    json!({"op":"error","code":code,"message":message})
+pub fn err(code: &str, message: Msg) -> Value {
+    json!({"op":"error","code":code,"message":message.en()})
 }
 pub fn id(prefix: &str) -> String {
     format!("{prefix}_{}", uuid::Uuid::new_v4().simple())
@@ -36,6 +41,7 @@ pub struct Tx<'a> {
     pub group: &'a str,
     pub head: i64,
     pub body: &'a Value,
+    pub locale: Locale,
     pub origin: &'a str,
     batch: Vec<D1PreparedStatement>,
     receipt: Option<Value>,
@@ -101,12 +107,22 @@ pub async fn claim(db: &D1Database, hash: &str, nonce: &str, expiry: i64) -> Res
     Ok(result[0].meta()?.and_then(|m| m.changes) == Some(1))
 }
 
+// Signed bytes include the locale. Strip this display preference only after
+// verification, before hashing the business operation for idempotent retries.
+fn command_locale(body: &mut Value, fallback: Locale) -> Locale {
+    body.as_object_mut()
+        .and_then(|object| object.remove("locale"))
+        .and_then(|value| value.as_str().and_then(Locale::parse))
+        .unwrap_or(fallback)
+}
+
 pub async fn command(mut req: Request, env: &Env) -> Result<Response> {
+    let locale = Locale::from_request(&req);
     let url = req.url()?;
     let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
     if req.method() != Method::Post || url.query().is_some() || (url.scheme() != "https" && !local)
     {
-        return Response::error("Invalid command target", 400);
+        return Msg::CommandTarget.http(locale, 400);
     }
     if !req
         .headers()
@@ -114,7 +130,7 @@ pub async fn command(mut req: Request, env: &Env) -> Result<Response> {
         .and_then(|s| s.parse::<usize>().ok())
         .is_some_and(|n| (1..=65536).contains(&n))
     {
-        return Response::error("Expected a bounded request body", 413);
+        return Msg::BodyLength.http(locale, 413);
     }
     let bytes = req.bytes().await?;
     let origin = url.origin().ascii_serialization();
@@ -123,12 +139,12 @@ pub async fn command(mut req: Request, env: &Env) -> Result<Response> {
         .strip_prefix("MuseLink ")
         .and_then(|p| muselink_auth::verify_post(p, &origin, url.path(), now(), &bytes))
     else {
-        return Response::error("Valid POST proof required", 401);
+        return Msg::PostProof.http(locale, 401);
     };
     let hash = digest(proof.public_key);
     let db = env.d1("DB")?;
     if !claim(&db, &hash, &proof.nonce, proof.expires_at).await? {
-        return Response::error("Device or proof inactive", 403);
+        return Msg::Inactive.http(locale, 403);
     }
     if !env
         .rate_limiter("LIMITER")?
@@ -136,21 +152,22 @@ pub async fn command(mut req: Request, env: &Env) -> Result<Response> {
         .await?
         .success
     {
-        return Response::error("Command rate exceeded", 429);
+        return Msg::CommandLimit.http(locale, 429);
     }
     let Ok(mut body) = serde_json::from_slice::<Value>(&bytes) else {
-        return Response::error("Invalid JSON", 400);
+        return Msg::InvalidJson.http(locale, 400);
     };
     if !body.is_object() || body.get("_origin").is_some() {
-        return Response::error("Invalid command", 400);
+        return Msg::InvalidCommand.http(locale, 400);
     }
+    let locale = command_locale(&mut body, locale);
     body["_origin"] = json!(origin);
     let op = field(&body, "op");
     let group = field(&body, "group_id");
-    let answer = match op {
+    let mut answer = match op {
         "recovery_check" | "sync" | "groups" | "pending" | "discover" | "create" | "event_ack"
-        | "connect_history" | "invite_preview" => in_room(env, "", &hash, &body, 0).await?,
-        _ if !valid_group(group) => err("invalid_group", "A stable group_id is required"),
+        | "connect_history" | "invite_preview" => in_room(env, "", &hash, &body, 0, locale).await?,
+        _ if !valid_group(group) => err("invalid_group", Msg::GroupRequired),
         _ => {
             let mut init = RequestInit::new();
             init.with_method(Method::Post)
@@ -158,6 +175,9 @@ pub async fn command(mut req: Request, env: &Env) -> Result<Response> {
             let mut request =
                 Request::new_with_init(&format!("https://room.internal/{group}"), &init)?;
             request.headers_mut()?.set("X-Device-Hash", &hash)?;
+            request
+                .headers_mut()?
+                .set("Accept-Language", locale.tag())?;
             let mut response = env
                 .durable_object("ROOMS")?
                 .get_by_name(group)?
@@ -166,7 +186,9 @@ pub async fn command(mut req: Request, env: &Env) -> Result<Response> {
             response.json::<Value>().await?
         }
     };
+    messages::render(&mut answer, locale);
     Response::builder()
+        .with_header("Content-Language", locale.tag())?
         .with_header("Cache-Control", "private, no-store")?
         .from_json(&answer)
 }
@@ -187,14 +209,18 @@ async fn receipt(
         return Ok(None);
     };
     if row["fingerprint"] != fingerprint {
-        return Ok(Some(err(
-            "id_conflict",
-            "This operation_id was already used for another request",
-        )));
+        return Ok(Some(err("id_conflict", Msg::ReusedOperation)));
     }
     Ok(Some(serde_json::from_str(field(&row, "response"))?))
 }
-pub async fn in_room(env: &Env, group: &str, hash: &str, body: &Value, head: i64) -> Result<Value> {
+pub async fn in_room(
+    env: &Env,
+    group: &str,
+    hash: &str,
+    body: &Value,
+    head: i64,
+    locale: Locale,
+) -> Result<Value> {
     let db = env.d1("DB")?;
     let Some(device) = one(
         &db,
@@ -203,7 +229,7 @@ pub async fn in_room(env: &Env, group: &str, hash: &str, body: &Value, head: i64
     )
     .await?
     else {
-        return Ok(err("revoked", "Device inactive"));
+        return Ok(err("revoked", Msg::Revoked));
     };
     let actor = field(&device, "muse_id");
     let op = field(body, "op");
@@ -213,6 +239,7 @@ pub async fn in_room(env: &Env, group: &str, hash: &str, body: &Value, head: i64
         actor,
         group,
         body,
+        locale,
         head,
         origin: field(body, "_origin"),
         batch: vec![],
@@ -230,10 +257,7 @@ pub async fn in_room(env: &Env, group: &str, hash: &str, body: &Value, head: i64
         || operation.trim().is_empty()
         || operation.chars().any(char::is_control)
     {
-        return Ok(err(
-            "operation_required",
-            "Use a new operation_id for new actions and reuse it for retries",
-        ));
+        return Ok(err("operation_required", Msg::OperationRequired));
     }
     let fingerprint = digest(body.to_string());
     if let Some(previous) = receipt(&db, actor, operation, &fingerprint).await? {
@@ -252,7 +276,7 @@ pub async fn in_room(env: &Env, group: &str, hash: &str, body: &Value, head: i64
         | "invite_block" | "invite_delivery" | "invite_reissue" => {
             admission::handle(&mut tx).await?
         }
-        _ => err("unsupported", "Unknown operation"),
+        _ => err("unsupported", Msg::Unsupported),
     };
     if answer["op"] == "error" {
         return Ok(answer);
@@ -273,10 +297,7 @@ pub async fn in_room(env: &Env, group: &str, hash: &str, body: &Value, head: i64
                 || e.to_string().contains("constraint")
                 || tx.deadline.is_some_and(|v| v <= now())
             {
-                return Ok(err(
-                    "conflict",
-                    "Authorization changed or expired. Refresh and retry.",
-                ));
+                return Ok(err("conflict", Msg::AuthChanged));
             }
             return Err(e);
         }
@@ -301,7 +322,7 @@ fn ack(tx: &mut Tx<'_>) -> Result<Value> {
     let Some(ids) = tx.body["event_ids"].as_array().filter(|v| {
         (1..=50).contains(&v.len()) && v.iter().all(|x| x.as_str().is_some_and(valid_group))
     }) else {
-        return Ok(err("invalid_ids", "Expected 1 to 50 event IDs"));
+        return Ok(err("invalid_ids", Msg::EventIds));
     };
     tx.sql("UPDATE personal SET acked_at=unixepoch(),detail='{}' WHERE recipient=? AND acked_at IS NULL AND event_id IN (SELECT value FROM json_each(?))",&[tx.actor,&json!(ids).to_string()])?;
     Ok(json!({"op":"event_ack"}))
@@ -372,7 +393,7 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
     }
     let after = body.get("after").map_or(Some(0), Value::as_u64);
     let Some(after) = after.filter(|x| *x <= 9_007_199_254_740_991) else {
-        return Ok(err("invalid_cursor", "Expected a non-negative cursor"));
+        return Ok(err("invalid_cursor", Msg::NegativeCursor));
     };
     let events = stmt(
         db,

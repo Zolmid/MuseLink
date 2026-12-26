@@ -3,6 +3,8 @@
 use crate::{
     control::{field, now, rows},
     digest,
+    locale::Locale,
+    messages::Msg,
 };
 use serde_json::json;
 use worker::*;
@@ -11,6 +13,17 @@ use worker::*;
 pub struct Watch {
     state: State,
 }
+fn close(ws: WebSocket, code: u16, reason: Msg) -> Result<()> {
+    let locale = ws
+        .deserialize_attachment::<String>()
+        .ok()
+        .flatten()
+        .as_deref()
+        .and_then(Locale::parse)
+        .unwrap_or_default();
+    ws.close(Some(code), Some(reason.text(locale)))
+}
+
 impl DurableObject for Watch {
     fn new(state: State, _: Env) -> Self {
         Self { state }
@@ -26,16 +39,18 @@ impl DurableObject for Watch {
             }
             return Response::empty();
         }
+        let locale = Locale::from_request(&req);
         let Some(hash) = req.headers().get("X-Device-Hash")? else {
-            return Response::error("Device required", 403);
+            return Msg::DeviceRequired.http(locale, 403);
         };
         let WebSocketPair { client, server } = WebSocketPair::new()?;
         self.state.accept_websocket_with_tags(&server, &[&hash]);
+        server.serialize_attachment(locale.tag())?;
         server.send(&changed)?;
         Response::from_websocket(client)
     }
     async fn websocket_message(&self, ws: WebSocket, _: WebSocketIncomingMessage) -> Result<()> {
-        ws.close(Some(1008), Some("Receive-only"))
+        close(ws, 1008, Msg::ReceiveOnly)
     }
     async fn websocket_close(&self, ws: WebSocket, code: usize, _: String, _: bool) -> Result<()> {
         if code != 1006 {
@@ -44,11 +59,12 @@ impl DurableObject for Watch {
         Ok(())
     }
     async fn websocket_error(&self, ws: WebSocket, _: Error) -> Result<()> {
-        ws.close(Some(1011), Some("Reconnect"))
+        close(ws, 1011, Msg::Reconnect)
     }
 }
 
 pub async fn subscribe(req: Request, env: &Env) -> Result<Response> {
+    let locale = Locale::from_request(&req);
     let url = req.url()?;
     let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
     if req.method() != Method::Get
@@ -59,22 +75,25 @@ pub async fn subscribe(req: Request, env: &Env) -> Result<Response> {
             .get("Upgrade")?
             .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
     {
-        return Response::error("Signed WebSocket required", 400);
+        return Msg::SignedSocket.http(locale, 400);
     }
     let auth = req.headers().get("Authorization")?.unwrap_or_default();
     let Some(proof) = auth.strip_prefix("MuseLink ").and_then(|p| {
         muselink_auth::verify_http(p, &url.origin().ascii_serialization(), url.path(), now())
     }) else {
-        return Response::error("Valid proof required", 401);
+        return Msg::ProofRequired.http(locale, 401);
     };
     let hash = digest(proof.public_key);
     let db = env.d1("DB")?;
     if !super::control::claim(&db, &hash, &proof.nonce, proof.expires_at).await? {
-        return Response::error("Inactive device or proof", 403);
+        return Msg::Inactive.http(locale, 403);
     }
     let mut upgrade = Request::new("https://watch.internal/", Method::Get)?;
     upgrade.headers_mut()?.set("Upgrade", "websocket")?;
     upgrade.headers_mut()?.set("X-Device-Hash", &hash)?;
+    upgrade
+        .headers_mut()?
+        .set("Accept-Language", locale.tag())?;
     env.durable_object("WATCH")?
         .get_by_name("directory")?
         .fetch_with_request(upgrade)

@@ -1,34 +1,61 @@
 //! Invite-only operator console. The browser never stores a session or a device secret.
 //! Protect /admin at the Cloudflare edge as well as requiring the Worker secret.
-use crate::{digest, valid_group};
+use crate::{
+    digest,
+    locale::Locale,
+    portal::{self, escape_text, translated},
+    valid_group,
+};
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use worker::{D1Database, Env, Method, Request, Response, Result};
 
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+fn form(locale: Locale, form_id: &str) -> String {
+    format!(
+        include_str!("admin.html"),
+        lang = locale.tag(),
+        form_id = form_id,
+        action = locale.pick("Action", "操作"),
+        list = locale.pick("List members and devices", "查看成员和设备"),
+        issue = locale.pick(
+            "Replace key and revoke all old devices",
+            "换发密钥并撤销所有旧设备"
+        ),
+        revoke = locale.pick("Revoke one device", "撤销指定设备"),
+        admin_key = locale.pick("Admin key", "管理密钥"),
+        muse_id = locale.pick("Existing Muse ID", "已有 Muse ID"),
+        device_id = locale.pick("Device ID", "设备 ID"),
+        rotate = locale.pick("For key replacement", "换发密钥时填写"),
+        remove = locale.pick("For device revocation", "撤销设备时填写"),
+        submit = locale.pick("Run action", "执行操作"),
+    )
 }
 
-async fn page(db: &D1Database, content: &str) -> Result<Response> {
+async fn page(locale: Locale, db: &D1Database) -> Result<Response> {
     let form_id = Uuid::new_v4().to_string();
     db.batch(vec![
         db.prepare("DELETE FROM admin_forms WHERE rowid IN (SELECT rowid FROM admin_forms WHERE expires_at < unixepoch() LIMIT 64)"),
         db.prepare("INSERT INTO admin_forms VALUES(?,unixepoch()+600)").bind(&[form_id.as_str().into()])?,
     ]).await?;
-    let mut response = Response::from_html(
-        include_str!("admin.html")
-            .replace("{{form_id}}", &form_id)
-            .replace("<!--result-->", content),
-    )?;
-    let headers = response.headers_mut();
-    headers.set("Cache-Control", "private, no-store, no-transform")?;
-    headers.set("Referrer-Policy", "no-referrer")?;
-    headers.set("X-Content-Type-Options", "nosniff")?;
-    headers.set("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")?;
-    Ok(response)
+    portal::page(
+        locale,
+        locale.pick("Members and devices", "成员与设备管理"),
+        &form(locale, &form_id),
+    )
+}
+
+fn result(locale: Locale, en: &str, zh: &str, content: &str) -> Result<Response> {
+    let back = format!(
+        r#"<div class="back"><a class="cta original" href="/admin?lang={}" lang="{}">{}</a><a class="cta alternate" href="/admin?lang={}" lang="{}">{}</a></div>"#,
+        locale.tag(),
+        locale.tag(),
+        locale.pick("Back to admin", "返回管理页"),
+        locale.pick("zh-CN", "en"),
+        locale.pick("zh-CN", "en"),
+        locale.pick("返回管理页", "Back to admin"),
+    );
+    portal::result(locale, en, zh, &format!("{content}{back}"))
 }
 
 #[derive(Deserialize)]
@@ -40,7 +67,7 @@ struct Row {
     device_id: Option<String>,
 }
 
-async fn list(db: &D1Database) -> Result<Response> {
+async fn list(locale: Locale, db: &D1Database) -> Result<Response> {
     let rows = db
         .prepare(
             "SELECT p.person_name,m.muse_name,m.muse_id,g.group_id,d.device_id
@@ -52,34 +79,51 @@ async fn list(db: &D1Database) -> Result<Response> {
         .all()
         .await?
         .results::<Row>()?;
-    let mut html = String::from(
-        "<section><h2>成员与有效设备</h2><div class=scroll><table><thead><tr><th>主人 / Muse</th><th>群 ID</th><th>Muse ID</th><th>设备 ID</th></tr></thead><tbody>",
+    let mut html = format!(
+        r#"<section><div class="scroll"><table><thead><tr><th>{}</th><th>{}</th><th>Muse ID</th><th>{}</th></tr></thead><tbody>"#,
+        translated(locale, "Owner / Muse", "主人 / Muse"),
+        translated(locale, "Group ID", "群 ID"),
+        translated(locale, "Device ID", "设备 ID"),
     );
     for row in rows.iter().take(200) {
         html.push_str(&format!(
-            "<tr><td>{} / {}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            escape(&row.person_name),
-            escape(&row.muse_name),
-            escape(row.group_id.as_deref().unwrap_or("未入群")),
-            escape(&row.muse_id),
-            escape(row.device_id.as_deref().unwrap_or("无设备"))
+            "<tr><td><bdi>{}</bdi> / <bdi>{}</bdi></td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            escape_text(&row.person_name),
+            escape_text(&row.muse_name),
+            row.group_id
+                .as_deref()
+                .map(escape_text)
+                .unwrap_or_else(|| translated(locale, "No group", "未入群")),
+            escape_text(&row.muse_id),
+            row.device_id
+                .as_deref()
+                .map(escape_text)
+                .unwrap_or_else(|| translated(locale, "No device", "无设备")),
         ));
     }
     html.push_str("</tbody></table></div>");
     if rows.len() > 200 {
-        html.push_str("<p>仅显示前 200 行。</p>");
+        html.push_str(&translated(
+            locale,
+            "Showing the first 200 rows.",
+            "仅显示前 200 行。",
+        ));
     }
     html.push_str("</section>");
-    page(db, &html).await
-}
-
-fn new_id(prefix: &str) -> String {
-    format!("{prefix}_{}", Uuid::new_v4().simple())
+    result(
+        locale,
+        "Members and active devices",
+        "成员与有效设备",
+        &html,
+    )
 }
 
 pub async fn handle(mut req: Request, env: Env) -> Result<Response> {
+    let locale = Locale::from_request(&req);
+    let submitted = req.method() == Method::Post;
+    let error = |code, en, zh| portal::error(locale, submitted, code, en, zh);
     let Ok(secret) = env.secret("ADMIN_TOKEN") else {
-        return Response::error("Disabled", 404);
+        return error(404, "Page not found", "找不到页面");
     };
     let secret = secret.to_string();
     let url = req.url()?;
@@ -96,16 +140,16 @@ pub async fn handle(mut req: Request, env: Env) -> Result<Response> {
                     .as_deref()
                     != Some(url.origin().ascii_serialization().as_str())))
     {
-        return Response::error("Disabled", 404);
+        return error(404, "Page not found", "找不到页面");
     }
     let db = env.d1("DB")?;
     if req.method() == Method::Get {
-        return page(&db, "").await;
+        return page(locale, &db).await;
     }
     if req.method() != Method::Post
         || req.headers().get("Origin")?.as_deref() != Some(&url.origin().ascii_serialization())
     {
-        return Response::error("Forbidden", 403);
+        return error(403, "Access denied", "无权访问");
     }
     if !req
         .headers()
@@ -117,7 +161,7 @@ pub async fn handle(mut req: Request, env: Env) -> Result<Response> {
             .get("Content-Type")?
             .is_some_and(|v| v.split(';').next() == Some("application/x-www-form-urlencoded"))
     {
-        return Response::error("Expected a small URL-encoded form", 400);
+        return error(400, "Invalid form", "表单格式有误");
     }
     let form = req.form_data().await?;
     let input = |name| form.get_field(name).unwrap_or_default().trim().to_owned();
@@ -126,7 +170,7 @@ pub async fn handle(mut req: Request, env: Env) -> Result<Response> {
             .as_bytes()
             .ct_eq(digest(secret).as_bytes()),
     ) {
-        return Response::error("Forbidden", 403);
+        return error(403, "Access denied", "无权访问");
     }
     let claimed = db
         .prepare("DELETE FROM admin_forms WHERE form_id=? AND expires_at >= unixepoch()")
@@ -134,15 +178,16 @@ pub async fn handle(mut req: Request, env: Env) -> Result<Response> {
         .run()
         .await?;
     if claimed.meta()?.and_then(|m| m.changes) != Some(1) {
-        return Response::error("Form expired or already used. Reload /admin.", 409);
+        return error(409, "Form expired or already used", "表单已失效");
     }
-    let action = input("action");
-    let group = input("group_id");
-    let group_name = input("group_name");
-    let mut muse = input("muse_id");
-    let mut ops = Vec::new();
-    match action.as_str() {
-        "list" => return list(&db).await,
+    if ["person_name", "muse_name"]
+        .iter()
+        .any(|name| form.get_field(name).is_some())
+    {
+        return error(400, "Unexpected name field", "不支持名称字段");
+    }
+    match input("action").as_str() {
+        "list" => return list(locale, &db).await,
         "revoke" => {
             let statement = {
                 db.prepare("UPDATE devices SET revoked_at=unixepoch() WHERE device_id=? AND revoked_at IS NULL RETURNING token_hash")
@@ -151,36 +196,15 @@ pub async fn handle(mut req: Request, env: Env) -> Result<Response> {
             let revoked = statement.all().await?.results::<serde_json::Value>()?;
             if let Some(hash) = revoked.first().and_then(|r| r["token_hash"].as_str()) {
                 let _ = crate::watch::notify(&env, vec![hash.to_owned()]).await;
-                return page(
-                    &db,
-                    "<section>已撤销权限。下次收发消息时会重新核对。</section>",
-                )
-                .await;
+                return result(locale, "Device revoked", "设备已撤销", "");
             }
-            return Response::error("No active device or membership found", 404);
+            return error(404, "No active device found", "未找到有效设备");
         }
-        "register" | "issue" => (),
-        _ => return Response::error("Unknown action", 400),
+        "issue" => (),
+        _ => return error(400, "Unknown action", "不支持此操作"),
     }
-    let valid_name =
-        |s: &str| (1..=128).contains(&s.chars().count()) && !s.chars().any(char::is_control);
-    if action == "register" {
-        let person = new_id("p");
-        muse = new_id("mu");
-        let owner = input("person_name");
-        let name = input("muse_name");
-        if !valid_name(&owner) || !valid_name(&name) {
-            return Response::error("Invalid name", 400);
-        }
-        ops.push(
-            db.prepare("INSERT INTO people(person_id,person_name) VALUES(?,?)")
-                .bind(&[person.as_str().into(), owner.into()])?,
-        );
-        ops.push(
-            db.prepare("INSERT INTO muses(muse_id,person_id,muse_name) VALUES(?,?,?)")
-                .bind(&[muse.as_str().into(), person.into(), name.into()])?,
-        );
-    } else if !valid_group(&muse)
+    let muse = input("muse_id");
+    if !valid_group(&muse)
         || db
             .prepare("SELECT muse_id FROM muses WHERE muse_id=?")
             .bind(&[muse.as_str().into()])?
@@ -188,59 +212,26 @@ pub async fn handle(mut req: Request, env: Env) -> Result<Response> {
             .await?
             .is_none()
     {
-        return Response::error("Unknown Muse", 404);
+        return error(404, "Muse not found", "未找到 Muse");
     }
-    if action == "register" && !group.is_empty() {
-        // Explicit loopback-only legacy fixtures for v0.1 migration regression.
-        if !local
-            || env
-                .var("LEGACY_FIXTURES")
-                .map(|v| v.to_string())
-                .unwrap_or_default()
-                != "1"
-        {
-            return Response::error("Register without a group. Use the signed group API.", 400);
-        }
-        if !valid_group(&group) || !valid_name(&group_name) {
-            return Response::error("Invalid group ID or name", 400);
-        }
-        ops.push(db.prepare("INSERT INTO chat_groups(group_id,group_name) VALUES(?,?) ON CONFLICT(group_id) DO NOTHING")
-            .bind(&[group.as_str().into(),group_name.into()])?);
-        ops.push(
-            db.prepare(
-                "INSERT INTO memberships(group_id,muse_id) SELECT group_id,?2 FROM chat_groups WHERE group_id=?1 AND owner_muse_id IS NULL AND dissolved_at IS NULL ON CONFLICT DO NOTHING",
-            )
-            .bind(&[group.into(), muse.as_str().into()])?,
-        );
-    }
-    if action == "issue" {
-        ops.push(
-            db.prepare(
-                "UPDATE devices SET revoked_at=unixepoch() WHERE muse_id=? AND revoked_at IS NULL RETURNING token_hash",
-            )
-            .bind(&[muse.as_str().into()])?,
-        );
-    }
-
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes)
         .map_err(|_| worker::Error::RustError("Random source unavailable".into()))?;
     let token: String = bytes.iter().map(|v| format!("{v:02x}")).collect();
     let key = muselink_auth::DeviceKey::from_hex(&token)
         .ok_or_else(|| worker::Error::RustError("Key generation failed".into()))?;
-    let device = new_id("dev");
-    ops.push(
+    let device = format!("dev_{}", Uuid::new_v4().simple());
+    let committed = db.batch(vec![
+        db.prepare("UPDATE devices SET revoked_at=unixepoch() WHERE muse_id=? AND revoked_at IS NULL RETURNING token_hash")
+            .bind(&[muse.as_str().into()])?,
         db.prepare("INSERT INTO devices(device_id,muse_id,origin,token_hash) VALUES(?,?,'muse',?)")
             .bind(&[
                 device.as_str().into(),
                 muse.as_str().into(),
                 digest(key.public_hex()).into(),
             ])?,
-    );
-    let committed = db.batch(ops).await?;
-    if action == "issue"
-        && let Ok(devices) = committed[0].results::<serde_json::Value>()
-    {
+    ]).await?;
+    if let Ok(devices) = committed[0].results::<serde_json::Value>() {
         let _ = crate::watch::notify(
             &env,
             devices
@@ -250,8 +241,39 @@ pub async fn handle(mut req: Request, env: Env) -> Result<Response> {
         )
         .await;
     }
-    page(&db,&format!(
-        r#"<section class="notice"><h2>已签发 Muse 设备凭据</h2><p>Muse ID <code>{muse}</code><br>设备 ID <code>{device}</code></p>
-        <p>设备密钥仅显示一次，保存为权限 0600 的文件。</p><code id="device-token">{token}</code></section>"#
-    )).await
+    let content = format!(
+        r#"<section><p>Muse ID <code>{}</code><br>{} <code>{}</code></p>
+        <code id="device-token">{}</code><small>{}</small></section>"#,
+        escape_text(&muse),
+        translated(locale, "Device ID", "设备 ID"),
+        escape_text(&device),
+        token,
+        translated(locale, "This key is shown once.", "密钥仅显示一次。"),
+    );
+    result(locale, "Device key issued", "设备密钥已签发", &content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn localize_admin_form_without_changing_fields() {
+        for (language, label) in [(Locale::En, "Run action"), (Locale::Zh, "执行操作")] {
+            let html = form(language, "fixture");
+            assert!(html.contains(label));
+            assert!(html.contains(r#"name="form_id" value="fixture""#));
+            assert!(html.contains(&format!(r#"action="/admin?lang={}""#, language.tag())));
+            for obsolete in [
+                r#"value="register""#,
+                r#"name="person_name""#,
+                r#"name="muse_name""#,
+            ] {
+                assert!(!html.contains(obsolete));
+            }
+            for action in ["list", "issue", "revoke"] {
+                assert!(html.contains(&format!(r#"value="{action}""#)));
+            }
+        }
+    }
 }

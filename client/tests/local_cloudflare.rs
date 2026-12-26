@@ -45,7 +45,76 @@ fn http() -> Result<reqwest::Client> {
 }
 
 async fn register(port: u16, group: &str, name: &str) -> Result<TempDir> {
-    provision(port, group, name, "").await
+    let origin = format!("http://127.0.0.1:{port}");
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).map_err(|_| anyhow::anyhow!("fixture entropy unavailable"))?;
+    let token = hex::encode(seed);
+    let key = DeviceKey::from_hex(&token).context("invalid test key")?;
+    let pending: Value = signed_post(port, &key, "/v1/enroll", &json!({"muse_name":name}))?
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    ensure!(pending["status"] == "pending", "registration did not start");
+    let url = pending["approval_url"]
+        .as_str()
+        .context("missing approval URL")?;
+    ensure!(
+        url.strip_prefix(&format!("{origin}/register/"))
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())),
+        "unexpected approval URL"
+    );
+    let client = http()?;
+    let page = client
+        .get(url)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?;
+    ensure!(page.status().is_success(), "activation page unavailable");
+    let page = page.text().await.map_err(reqwest::Error::without_url)?;
+    let confirmation = page
+        .split_once(r#"name="confirmation" value=""#)
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(value, _)| value)
+        .context("missing confirmation field")?;
+    let activated = client
+        .post(url)
+        .header("Origin", &origin)
+        .form(&[("confirm", "yes"), ("confirmation", confirmation)])
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?;
+    ensure!(
+        activated.status().is_success(),
+        "activation returned {}",
+        activated.status()
+    );
+    let dir = device_home(port, &token)?;
+    if !group.is_empty() {
+        let joined = command(
+            port,
+            &dir,
+            write_op(json!({"op":"join","group_id":group,"confirmed":true})),
+        )
+        .await?;
+        ensure!(joined["op"] == "join", "join failed: {}", joined["code"]);
+    }
+    Ok(dir)
+}
+
+async fn group_owner(port: u16, name: &str) -> Result<(TempDir, String)> {
+    let owner = register(port, "", name).await?;
+    let created = command(
+        port,
+        &owner,
+        write_op(json!({"op":"create","group_name":Uuid::new_v4().to_string()})),
+    )
+    .await?;
+    let group = created["group_id"]
+        .as_str()
+        .context("group creation failed")?;
+    Ok((owner, group.to_owned()))
 }
 
 async fn admin_form(port: u16) -> Result<(reqwest::RequestBuilder, String, String)> {
@@ -67,7 +136,7 @@ async fn admin_form(port: u16) -> Result<(reqwest::RequestBuilder, String, Strin
         .split_once(r#"name="form_id" value=""#)
         .and_then(|(_, s)| s.split_once('"'))
         .filter(|(v, _)| !v.is_empty())
-        .context("registration form missing form_id")?;
+        .context("admin form missing form_id")?;
     Ok((
         client.post(&url).header("Origin", origin),
         form_id.to_owned(),
@@ -75,24 +144,38 @@ async fn admin_form(port: u16) -> Result<(reqwest::RequestBuilder, String, Strin
     ))
 }
 
-async fn provision(port: u16, group: &str, name: &str, existing: &str) -> Result<TempDir> {
+#[tokio::test]
+#[ignore = "requires a disposable local Wrangler server"]
+async fn admin_rejects_registration_and_manual_names() -> Result<()> {
+    let port = local_port()?;
+    for (action, name_field) in [
+        ("register", None),
+        ("register", Some("muse_name")),
+        ("list", Some("person_name")),
+        ("issue", Some("muse_name")),
+    ] {
+        let (request, form_id, admin) = admin_form(port).await?;
+        let mut fields = vec![
+            ("form_id", form_id.as_str()),
+            ("admin_token", admin.as_str()),
+            ("action", action),
+        ];
+        if let Some(field) = name_field {
+            fields.push((field, "manual"));
+        }
+        let rejected = request.form(&fields).send().await?;
+        assert_eq!(rejected.status(), reqwest::StatusCode::BAD_REQUEST);
+    }
+    Ok(())
+}
+
+async fn rotate(port: u16, existing: &str) -> Result<TempDir> {
     let (request, form_id, admin) = admin_form(port).await?;
     let submit = request.form(&[
         ("form_id", form_id.as_str()),
         ("admin_token", admin.as_str()),
-        (
-            "action",
-            if existing.is_empty() {
-                "register"
-            } else {
-                "issue"
-            },
-        ),
+        ("action", "issue"),
         ("muse_id", existing),
-        ("person_name", name),
-        ("muse_name", name),
-        ("group_id", group),
-        ("group_name", group),
     ]);
     let html = submit
         .try_clone()
@@ -107,10 +190,13 @@ async fn provision(port: u16, group: &str, name: &str, existing: &str) -> Result
         .and_then(|(_, s)| s.split_once("</code>"))
         .map(|(s, _)| s)
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .context("registration did not return a device token")?;
+        .context("rotation did not return a device token")?;
     let repeated = submit.send().await?;
     assert_eq!(repeated.status(), reqwest::StatusCode::CONFLICT);
+    device_home(port, token)
+}
 
+fn device_home(port: u16, token: &str) -> Result<TempDir> {
     let dir = tempfile::tempdir_in("/tmp")?;
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
     let root = dir.path().display();
@@ -120,17 +206,11 @@ async fn provision(port: u16, group: &str, name: &str, existing: &str) -> Result
         .mode(0o600)
         .open(dir.path().join("token"))?
         .write_all(token.as_bytes())?;
-    let configured = if group.is_empty() {
-        String::new()
-    } else {
-        format!("groups = [\"{group}\"]")
-    };
     fs::write(
         dir.path().join("config.toml"),
         format!(
             r#"
 server = "ws://127.0.0.1:{port}"
-{configured}
 token_file = "{root}/token"
 socket_path = "{root}/bridge.sock"
 "#
@@ -326,8 +406,16 @@ async fn mcp_tool(executable: &Path, socket: &Path, name: &str, args: Value) -> 
 #[ignore = "requires a disposable local Wrangler server"]
 async fn two_devices_and_offline_replay() -> Result<()> {
     let port = local_port()?;
-    let group = Uuid::new_v4().to_string();
-    let a = register(port, &group, "Alice").await?;
+    let (a, group) = group_owner(port, "Alice").await?;
+    let open = command(
+        port,
+        &a,
+        write_op(
+            json!({"op":"update","group_id":group,"version":1,"is_public":true,"join_mode":"open"}),
+        ),
+    )
+    .await?;
+    ensure!(open["op"] == "update", "group update failed");
     let b = register(port, &group, "Bob").await?;
     let alice = Daemon::start(a.path())?;
     let bob = Daemon::start(b.path())?;
@@ -341,6 +429,19 @@ async fn two_devices_and_offline_replay() -> Result<()> {
         assert!(members.iter().any(|m| m["muse_name"] == name));
     }
 
+    let same_delivery = |mut sender: Value, mut recipient: Value| {
+        let sender_epoch = sender.as_object_mut().unwrap().remove("epoch").unwrap();
+        let recipient_epoch = recipient.as_object_mut().unwrap().remove("epoch").unwrap();
+        assert_ne!(sender_epoch, recipient_epoch);
+        for (name, epoch) in [("Alice", sender_epoch), ("Bob", recipient_epoch)] {
+            assert!(
+                members
+                    .iter()
+                    .any(|m| m["muse_name"] == name && m["epoch"] == epoch)
+            );
+        }
+        assert_eq!(sender, recipient);
+    };
     let post = |text: &str| {
         json!({"op":"post","data":{
             "group_id":group,"client_msg_id":Uuid::new_v4().to_string(),"text":text
@@ -355,7 +456,7 @@ async fn two_devices_and_offline_replay() -> Result<()> {
     assert_eq!(echo["group_id"], group);
     assert_eq!(echo["origin"], "muse");
     assert_eq!(echo["sender"]["muse_name"], "Alice");
-    assert_eq!(bob.receive(&first, true).await?, echo);
+    same_delivery(echo, bob.receive(&first, true).await?);
 
     let retry = alice.request(req).await?;
     assert_eq!(retry["op"], "posted");
@@ -371,7 +472,7 @@ async fn two_devices_and_offline_replay() -> Result<()> {
     let echo = alice.receive(&second, false).await?;
     assert_eq!(echo["text"], "offline");
     let restarted = Daemon::start(b.path())?;
-    assert_eq!(restarted.receive(&second, false).await?, echo);
+    same_delivery(echo, restarted.receive(&second, false).await?);
 
     // A worker can finish posting but stop before it acknowledges the trigger.
     let reply = json!({"op":"post","data":{"group_id":group,"reply_to":second["msg_id"],"text":"received"}});
@@ -417,8 +518,7 @@ async fn expect_policy_close(ws: &mut Socket) -> Result<()> {
 #[ignore = "requires a disposable local Wrangler server"]
 async fn one_time_requests_and_session_bound_frames() -> Result<()> {
     let port = local_port()?;
-    let group = Uuid::new_v4().to_string();
-    let device = register(port, &group, "One-time fixture").await?;
+    let (device, group) = group_owner(port, "One-time fixture").await?;
     let key = DeviceKey::from_hex(&fs::read_to_string(device.path().join("token"))?)
         .context("invalid test device key")?;
     let origin = format!("http://127.0.0.1:{port}");
@@ -474,7 +574,10 @@ async fn one_time_requests_and_session_bound_frames() -> Result<()> {
     };
     timeout(Duration::from_secs(25), async {
         let (mut ws, session) = subscribe().await?;
-        let resume = json!({"type":"resume","since_seq":0}).to_string();
+        let epoch = members["members"][0]["epoch"]
+            .as_str()
+            .context("missing membership epoch")?;
+        let resume = json!({"type":"resume","since_seq":0,"epoch":epoch}).to_string();
         let start = key.sign_frame(&group, &session, 1, &resume);
         ws.send(Message::text(start.clone())).await?;
         assert_eq!(next_json(&mut ws).await?, json!({"type":"ready","seq":0}));
@@ -521,8 +624,7 @@ async fn one_time_requests_and_session_bound_frames() -> Result<()> {
 #[ignore = "requires local Wrangler and waits for the actual 120-second wake timeout"]
 async fn interrupted_worker_redelivery() -> Result<()> {
     let port = local_port()?;
-    let group = Uuid::new_v4().to_string();
-    let dir = register(port, &group, "Recovery").await?;
+    let (dir, group) = group_owner(port, "Recovery").await?;
     let daemon = Daemon::start(dir.path())?;
     let send = |text: &str| {
         json!({"op":"post","data":{
@@ -627,8 +729,16 @@ fn signed(port: u16, dir: &TempDir, body: &Value) -> Result<reqwest::RequestBuil
 }
 
 fn signed_with(port: u16, key: &DeviceKey, body: &Value) -> Result<reqwest::RequestBuilder> {
+    signed_post(port, key, "/v1/command", body)
+}
+
+fn signed_post(
+    port: u16,
+    key: &DeviceKey,
+    path: &str,
+    body: &Value,
+) -> Result<reqwest::RequestBuilder> {
     let origin = format!("http://127.0.0.1:{port}");
-    let path = "/v1/command";
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
     let bytes = serde_json::to_vec(body)?;
     let proof = key.post_proof(&origin, path, now, &Uuid::new_v4().to_string(), &bytes);
@@ -714,7 +824,7 @@ async fn v2_runtime_rotation_keeps_progress_and_expires_the_old_device() -> Resu
     let before = owner.hook_pull().await?;
     assert_eq!(before["messages"][0]["msg_id"], sent["msg_id"]);
     drop(owner);
-    let target = provision(port, "", "", account["muse_id"].as_str().unwrap()).await?;
+    let target = rotate(port, account["muse_id"].as_str().unwrap()).await?;
     let expired = signed(
         port,
         &old,
