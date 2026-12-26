@@ -151,6 +151,7 @@ if [[ "$action" == --preview ]]; then
           templates:{daemon_toml:$daemon, mcp:$mcp[0], hook_sh:$hook, systemd_user:$unit},
           planned_actions:["install_client","configure_daemon","prepare_mcp"],
           optional_actions:["pair_device","save_device_key","enable_service","register_hook","connect_mcp"],
+          install_after_owner_approval:("curl -fsS https://raw.githubusercontent.com/Zolmid/MuseLink/main/scripts/install.sh | bash -s -- --owner-approved " + $sha),
           actions_performed:[]}' manifest.json
     exit 0
 fi

@@ -608,10 +608,25 @@ fn installer_checks_signed_updates_and_preserves_existing_state() -> Result<()> 
                 .unwrap()
                 .contains("wss://chat.example.org")
         );
-        let approved = [
-            "--owner-approved",
-            plan["manifest_sha256"].as_str().unwrap(),
-        ];
+        // Older guides invoke the script without arguments. The preview
+        // must supply the exact follow-up even when no script was saved.
+        let approval_args = |preview: &Value| -> Result<Vec<String>> {
+            let command = preview["install_after_owner_approval"]
+                .as_str()
+                .and_then(|cmd| cmd.strip_prefix("curl -fsS https://raw.githubusercontent.com/Zolmid/MuseLink/main/scripts/install.sh | bash -s -- "))
+                .context("missing approved installation command")?;
+            let args: Vec<_> = command.split_whitespace().map(str::to_owned).collect();
+            assert_eq!(
+                args,
+                [
+                    "--owner-approved",
+                    preview["manifest_sha256"].as_str().unwrap()
+                ]
+            );
+            Ok(args)
+        };
+        let args = approval_args(&plan)?;
+        let approved = [args[0].as_str(), args[1].as_str()];
         reject(run(&prior, &installer, &["--owner-approved"])?, "Usage")?;
         reject(run(&release, &installer, &approved)?, "Release changed")?;
         assert!(fs::read_dir(&home)?.next().is_none());
@@ -686,10 +701,8 @@ fn installer_checks_signed_updates_and_preserves_existing_state() -> Result<()> 
         assert_eq!(fs::read(&bin)?, old_binary);
         assert!(!root.join(version).exists());
         reject(run(&release, &update, &approved)?, "Release changed")?;
-        let approved = [
-            "--owner-approved",
-            preview["manifest_sha256"].as_str().unwrap(),
-        ];
+        let args = approval_args(&preview)?;
+        let approved = [args[0].as_str(), args[1].as_str()];
         let upgraded = report(run(&release, &update, &approved)?)?;
         assert_eq!(
             upgraded,
