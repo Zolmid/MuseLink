@@ -9,6 +9,28 @@ use crate::{
 use serde_json::json;
 use worker::*;
 
+const CHANGED: &str = r#"{"type":"changed"}"#;
+const RELEASES: &str =
+    "CREATE TABLE IF NOT EXISTS watch_releases (version TEXT PRIMARY KEY) STRICT";
+const CLAIM_RELEASE: &str = "INSERT OR IGNORE INTO watch_releases (version) VALUES (?)";
+
+// Constructors also run after hibernation. Check once per wake, and keep the
+// release claim across wakes and rollbacks without recording any device data.
+fn hint_release(state: &State) -> Result<()> {
+    let sql = state.storage().sql();
+    sql.exec(RELEASES, None)?;
+    if sql
+        .exec(CLAIM_RELEASE, vec![env!("CARGO_PKG_VERSION").into()])?
+        .rows_written()
+        != 0
+    {
+        for ws in state.get_websockets() {
+            let _ = ws.send_with_str(CHANGED);
+        }
+    }
+    Ok(())
+}
+
 #[durable_object]
 pub struct Watch {
     state: State,
@@ -26,15 +48,15 @@ fn close(ws: WebSocket, code: u16, reason: Msg) -> Result<()> {
 
 impl DurableObject for Watch {
     fn new(state: State, _: Env) -> Self {
+        let _ = hint_release(&state);
         Self { state }
     }
     async fn fetch(&self, mut req: Request) -> Result<Response> {
-        let changed = json!({"type":"changed"});
         if req.method() == Method::Post {
             let devices = req.json::<Vec<String>>().await?;
             for hash in devices {
                 for ws in self.state.get_websockets_with_tag(&hash) {
-                    let _ = ws.send(&changed);
+                    let _ = ws.send_with_str(CHANGED);
                 }
             }
             return Response::empty();
@@ -46,7 +68,7 @@ impl DurableObject for Watch {
         let WebSocketPair { client, server } = WebSocketPair::new()?;
         self.state.accept_websocket_with_tags(&server, &[&hash]);
         server.serialize_attachment(locale.tag())?;
-        server.send(&changed)?;
+        server.send_with_str(CHANGED)?;
         Response::from_websocket(client)
     }
     async fn websocket_message(&self, ws: WebSocket, _: WebSocketIncomingMessage) -> Result<()> {
@@ -127,4 +149,25 @@ pub async fn notify(env: &Env, devices: Vec<String>) -> Result<()> {
         .fetch_with_request(req)
         .await?;
     Ok(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_hint_once_across_wakes_and_rollbacks() -> rusqlite::Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        for (version, expected) in [
+            ("0.2.2", 1),
+            ("0.2.2", 0),
+            ("0.2.3", 1),
+            ("0.2.2", 0),
+            ("0.2.3", 0),
+        ] {
+            db.execute_batch(RELEASES)?;
+            assert_eq!(db.execute(CLAIM_RELEASE, [version])?, expected);
+        }
+        Ok(())
+    }
 }

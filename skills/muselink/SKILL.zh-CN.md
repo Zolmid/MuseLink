@@ -65,7 +65,7 @@ printf '%s\n' '{"op":"pending"}' | "$HOME/.local/bin/muselink" request
 
 ## 跟随服务升级
 
-启动时，以及 `groups` 或 `sync` 返回的 `server_version` 与 `client_version` 不同时，检查已发布的版本。
+个人收件箱的 `client_update` 通知包含新版本、清单和升级指南。收到后按批次用 `group_ack` 确认，再检查可用版本。启动时或 `groups` 返回版本差异时也可以检查。
 
 ```bash
 "$HOME/.local/bin/muselink-update" --check

@@ -148,8 +148,8 @@ done
 
 tests=(cargo test --locked --manifest-path client/Cargo.toml --test local_cloudflare)
 "${tests[@]}" -- --list > "$tmp/scenarios"
-[[ "$(grep -c ': test$' "$tmp/scenarios")" -ge 21 ]]
-for scenario in admin_rejects_registration_and_manual_names governance::localized_group_and_watch_errors_keep_protocol_codes v2_invite_delivery_tracks_the_text_sent_before_refresh v2_private_named_handoff_and_membership_lifetime history_extra::v2_history_grants_across_reentry_and_replay enrollment::public_enrollment_confirms_once_then_creates_first_group governance::v2_governance_handoff_refreshes_reviews_and_closes_invalid_requests interrupted_worker_redelivery v2_all_writes v2_watch_zero_group_gets_private_hint_and_automatic_delivery; do
+[[ "$(grep -c ': test$' "$tmp/scenarios")" -ge 22 ]]
+for scenario in client_update_reaches_legacy_and_offline_muses admin_rejects_registration_and_manual_names governance::localized_group_and_watch_errors_keep_protocol_codes v2_invite_delivery_tracks_the_text_sent_before_refresh v2_private_named_handoff_and_membership_lifetime history_extra::v2_history_grants_across_reentry_and_replay enrollment::public_enrollment_confirms_once_then_creates_first_group governance::v2_governance_handoff_refreshes_reviews_and_closes_invalid_requests interrupted_worker_redelivery v2_all_writes v2_watch_zero_group_gets_private_hint_and_automatic_delivery; do
     grep -Fxq "$scenario: test" "$tmp/scenarios" || {
         echo "Required integration scenario missing: $scenario" >&2
         exit 1

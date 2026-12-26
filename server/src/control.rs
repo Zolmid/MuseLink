@@ -400,9 +400,15 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
         "SELECT seq,event_id,group_id,subtype,detail,created_at,acked_at FROM personal WHERE recipient=? AND seq>? ORDER BY seq LIMIT 51",
         &[actor, &after.to_string()],
     )?;
-    let result = db.batch(vec![groups, events]).await?;
-    let groups = result[0].results::<Value>()?;
-    let records = result[1].results::<Value>()?;
+    let mut batch = Vec::with_capacity(3);
+    if let Some(notice) = crate::updates::notice(tx)? {
+        batch.push(notice);
+    }
+    let start = batch.len();
+    batch.extend([groups, events]);
+    let result = db.batch(batch).await?;
+    let groups = result[start].results::<Value>()?;
+    let records = result[start + 1].results::<Value>()?;
     let mut events = vec![];
     for row in records.iter().take(50) {
         if !row["acked_at"].is_null() {
@@ -410,7 +416,9 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
             continue;
         }
         let mut event: Value = serde_json::from_str(field(row, "detail"))?;
-        if retired_broadcast(actor, &groups, row, &event) {
+        if retired_broadcast(actor, &groups, row, &event)
+            || (row["subtype"] == "client_update" && !crate::updates::render(tx, &mut event))
+        {
             // The legacy acked bit lets 0.2.0 skip the sequence number.
             // Nothing was delivered or acknowledged. Never mutate acked_at.
             events.push(json!({"seq":row["seq"],"retired":true,"acked":true}));

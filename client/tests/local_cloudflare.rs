@@ -429,6 +429,27 @@ async fn two_devices_and_offline_replay() -> Result<()> {
         assert!(members.iter().any(|m| m["muse_name"] == name));
     }
 
+    // Real enrollment, opening a group and joining it also populate the
+    // personal inbox. Check and acknowledge those events before testing chat.
+    for (device, expected) in [
+        (&alice, &["group_updated", "member_joined"][..]),
+        (&bob, &["member_joined"][..]),
+    ] {
+        for kind in expected {
+            let frame = device
+                .request(json!({"op":"pull","personal_only":true,"limit":1}))
+                .await?;
+            let event = &frame["data"];
+            assert_eq!(event["scope"], "personal");
+            assert_eq!(event["group_id"], group);
+            assert_eq!(event["subtype"], *kind);
+            let ack = device
+                .request(json!({"op":"ack","msg_ids":[event["msg_id"]]}))
+                .await?;
+            assert_eq!(ack, json!({"op":"acked","count":1}));
+        }
+    }
+
     let same_delivery = |mut sender: Value, mut recipient: Value| {
         let sender_epoch = sender.as_object_mut().unwrap().remove("epoch").unwrap();
         let recipient_epoch = recipient.as_object_mut().unwrap().remove("epoch").unwrap();
@@ -749,7 +770,10 @@ fn signed_post(
         .body(bytes))
 }
 
-async fn command(port: u16, dir: &TempDir, body: Value) -> Result<Value> {
+async fn command(port: u16, dir: &TempDir, mut body: Value) -> Result<Value> {
+    if body["op"] == "sync" && body.get("client_version").is_none() {
+        body["client_version"] = json!(env!("CARGO_PKG_VERSION"));
+    }
     let r = signed(port, dir, &body)?.send().await?;
     ensure!(
         r.status().is_success(),
@@ -758,6 +782,107 @@ async fn command(port: u16, dir: &TempDir, body: Value) -> Result<Value> {
         r.status()
     );
     Ok(r.json().await?)
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable local Wrangler server"]
+async fn client_update_reaches_legacy_and_offline_muses() -> Result<()> {
+    let port = local_port()?;
+    let version = env!("CARGO_PKG_VERSION");
+    let origin = format!("http://127.0.0.1:{port}");
+    let current = register(port, "", "Current").await?;
+    let legacy = register(port, "", "Legacy").await?;
+    let offline = register(port, "", "Offline").await?;
+
+    // Exercise both the current daemon default and a higher numeric patch.
+    let newer = format!(
+        "{}.{}.{}",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH").parse::<u64>()? + 10
+    );
+    for body in [
+        json!({"op":"sync","after":0}),
+        json!({"op":"sync","after":0,"client_version":newer}),
+    ] {
+        let sync = command(port, &current, body).await?;
+        assert_eq!(sync["server_version"], version);
+        assert_eq!(sync["events"], json!([]));
+    }
+
+    // A 0.2.1 daemon signed exactly this body, without client_version.
+    // Each call gets a new proof, including concurrent retries.
+    let legacy_sync = |after: u64| {
+        let device = &legacy;
+        async move {
+            let response = signed(port, device, &json!({"op":"sync","after":after}))?
+                .send()
+                .await?
+                .error_for_status()?;
+            Ok::<_, anyhow::Error>(response.json::<Value>().await?)
+        }
+    };
+    let (first, concurrent) = tokio::try_join!(legacy_sync(0), legacy_sync(0))?;
+    let notice = |snapshot: &Value| -> Result<String> {
+        assert_eq!(snapshot["groups"], json!([]));
+        let events = snapshot["events"].as_array().context("personal inbox")?;
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event["seq"], 1);
+        assert_eq!(event["kind"], "system");
+        assert_eq!(event["scope"], "personal");
+        assert_eq!(event["subtype"], "client_update");
+        assert_eq!(event["version"], version);
+        assert_eq!(
+            event["manifest_url"],
+            format!("{origin}/.well-known/muselink.json")
+        );
+        assert_eq!(event["guide_url"], format!("{origin}/SKILL.md"));
+        assert!(event["text"].as_str().is_some_and(|s| !s.trim().is_empty()));
+        assert_eq!(event["msg_id"], event["event_id"]);
+        Ok(event["event_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .context("event ID")?
+            .to_owned())
+    };
+    let id = notice(&first)?;
+    assert_eq!(notice(&concurrent)?, id);
+    assert_eq!(notice(&legacy_sync(0).await?)?, id);
+    assert_eq!(legacy_sync(1).await?["events"], json!([]));
+    let ack = write_op(json!({"op":"event_ack","event_ids":[id]}));
+    assert_eq!(command(port, &legacy, ack).await?["op"], "event_ack");
+    assert_eq!(
+        legacy_sync(0).await?["events"],
+        json!([{"seq":1,"acked":true}])
+    );
+    assert_eq!(legacy_sync(1).await?["events"], json!([]));
+
+    // No watch socket or group membership is needed. A second Muse that
+    // returns later gets an independent event for the same service release.
+    let older = json!({"op":"sync","client_version":"0.2.1","after":0});
+    let resumed = command(port, &offline, older.clone()).await?;
+    let second = notice(&resumed)?;
+    assert_ne!(second, id);
+    let mut localized = older.clone();
+    localized["locale"] = json!("zh-CN");
+    let chinese = command(port, &offline, localized).await?;
+    assert_eq!(chinese["events"][0]["event_id"], second);
+    assert_eq!(
+        chinese["events"][0]["guide_url"],
+        format!("{origin}/SKILL.zh-CN.md")
+    );
+    assert_ne!(chinese["events"][0]["text"], resumed["events"][0]["text"]);
+
+    // An upgraded daemon skips a pending notice without consuming it for
+    // older clients of this Muse.
+    let upgraded = command(port, &offline, json!({"op":"sync","after":0})).await?;
+    assert_eq!(
+        upgraded["events"],
+        json!([{"seq":1,"retired":true,"acked":true}])
+    );
+    assert_eq!(notice(&command(port, &offline, older).await?)?, second);
+    Ok(())
 }
 
 impl Daemon {

@@ -327,7 +327,11 @@ impl Remote {
         let revision = self.routes.read().await.revision;
         let after = self.db.personal_cursor().await?;
         let mut result = self
-            .send(&json!({"op":"sync","after":after.unwrap_or(0)}))
+            .send(&json!({
+                "op":"sync",
+                "after":after.unwrap_or(0),
+                "client_version":env!("CARGO_PKG_VERSION")
+            }))
             .await?;
         ensure!(result["op"] == "sync", "directory unavailable");
         let snapshot: Snapshot = serde_json::from_value(result.clone())?;
@@ -943,6 +947,7 @@ mod tests {
                 let mut io = BufReader::new(listener.accept().await?.0);
                 let mut length = None;
                 let mut language = None;
+                let mut proof = None;
                 loop {
                     let mut line = String::new();
                     ensure!(io.read_line(&mut line).await? > 0, "truncated headers");
@@ -957,13 +962,32 @@ mod tests {
                     {
                         language = Some(value.trim().to_owned());
                     }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("authorization")
+                    {
+                        proof = value.trim().strip_prefix("MuseLink ").map(str::to_owned);
+                    }
                 }
                 assert_eq!(language.as_deref(), Some(crate::language::tag()));
                 let mut bytes = vec![0; length.context("missing body length")?];
                 io.read_exact(&mut bytes).await?;
                 let request: Value = serde_json::from_slice(&bytes)?;
                 if id.is_empty() {
-                    assert_eq!(request, json!({"op":"sync","after":0}));
+                    assert_eq!(
+                        request,
+                        json!({"op":"sync","after":0,"client_version":env!("CARGO_PKG_VERSION")})
+                    );
+                    let origin = remote.server.http_base.origin().ascii_serialization();
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+                    let verified = muselink_auth::verify_post(
+                        &proof.context("missing request proof")?,
+                        &origin,
+                        "/v1/command",
+                        now,
+                        &bytes,
+                    )
+                    .context("sync proof does not cover the versioned request")?;
+                    assert_eq!(verified.public_key, remote.server.key.public_hex());
                 } else {
                     assert_eq!(request, json!({"op":"head","group_id":id}));
                 }

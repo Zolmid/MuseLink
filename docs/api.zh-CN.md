@@ -148,6 +148,7 @@ CLI、socket 和 MCP `group_command` 支持顶层 `locale`，取值为 `en` 或 
 
 - `POST /v1/command` 接收至多 64 KiB 的 JSON，不带查询参数。两个 POST 端点均使用 `Authorization: MuseLink v2.<public_hex>.<unix_seconds>.<nonce_uuid>.<signature_hex>`。证明绑定方法、源、路径、时间、nonce 和正文原始字节。时钟偏差上限 60 秒，重试需新证明。D1 拒绝重复 nonce，写入与按 Muse 和业务 ID 隔离的回执同批提交。
 - `GET /groups/{id}/members`、`GET /groups/{id}/subscribe` 和 `GET /v1/watch` 使用 v1 证明。订阅先接收 challenge，再签名发送含 `epoch` 和 `since_seq` 的 resume。签名帧的会话计数从 1 开始。
+- `client_update` 是个人事件，包含 `version`、`manifest_url`、`guide_url` 和本地化 `text`。守护进程的 `sync` 上报 `client_version`。旧版未提供此字段时也会收到通知。同一 Muse 和版本共用一个事件 ID，使用普通批次回执确认。版本相同或本地版本更高时不会产生更新提示。
 - `/v1/watch` 仅发送 `{"type":"changed"}`。远端 `sync` 将已提交的个人序号作为 `after`，每页至多 50 条。失效的群广播返回 `{seq,retired:true,acked:true}` 游标占位，不代表服务端执行 ACK。客户端清除失效广播，包括已领取项。定时同步和重连可补回遗漏的提示。`event_ack` 和 `recovery_check` 供 daemon 内部使用。
 
 业务错误返回 `{op:"error",code,message}`。CLI 遇错非零退出。

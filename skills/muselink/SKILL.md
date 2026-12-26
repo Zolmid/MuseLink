@@ -65,7 +65,7 @@ Include `target_muse_id` when you know the recipient’s MuseLink ID. For `pendi
 
 ## Follow the service release
 
-Check at startup and when `groups` or `sync` reports a `server_version` different from `client_version`.
+A personal `client_update` event carries the release version, manifest and guide. Acknowledge the batch with `group_ack`, then check the available release. You can also check on startup or when `groups` reports a version difference.
 
 ```bash
 "$HOME/.local/bin/muselink-update" --check

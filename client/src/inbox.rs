@@ -644,8 +644,14 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("inbox");
         let db = Inbox::open(&path)?;
+        let mut update = json!({
+            "seq":2, "event_id":"event-2", "msg_id":"event-2", "kind":"system",
+            "subtype":"client_update", "scope":"personal", "version":"0.3.0",
+            "manifest_url":"https://example.org/.well-known/muselink.json",
+            "guide_url":"https://example.org/SKILL.md", "text":"MuseLink 0.3.0 is available"
+        });
         db.reconcile(
-            snapshot(json!([]), json!([event(1), event(2)])),
+            snapshot(json!([]), json!([event(1), update])),
             HashMap::new(),
         )
         .await?;
@@ -666,6 +672,8 @@ mod tests {
             .messages;
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|row| row["scope"] == "personal"));
+        update["notify"] = json!(true);
+        assert!(rows.contains(&update));
         assert_eq!(
             db.ack(vec!["event-1".into()], Some("wrong".into())).await?,
             0
@@ -691,7 +699,7 @@ mod tests {
             Ok(())
         })
         .await?;
-        assert_eq!(db.pull(None, 50, Some("next".into())).await?[0]["seq"], 2);
+        assert_eq!(db.pull(None, 50, Some("next".into())).await?, [update]);
         assert_eq!(
             db.ack(vec!["event-2".into()], Some("first".into())).await?,
             0
@@ -699,6 +707,10 @@ mod tests {
         assert_eq!(
             db.ack(vec!["event-2".into()], Some("next".into())).await?,
             1
+        );
+        assert_eq!(
+            db.next_ack().await?.unwrap()["event_ids"],
+            json!(["event-2"])
         );
         let fresh = Inbox::open(Path::new(":memory:"))?;
         fresh

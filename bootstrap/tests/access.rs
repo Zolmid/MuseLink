@@ -686,6 +686,26 @@ printf '%s\n' "$FIXTURE"
     fs::set_permissions(&daemon, fs::Permissions::from_mode(0o700))?;
     let one = r#"{"messages":[{"msg_id":"event","kind":"system","text":"中文"}],"count":1,"receipt":"batch"}"#;
     let two = r#"{"messages":[{"msg_id":"a"},{"msg_id":"b"}],"count":2,"receipt":"pair"}"#;
+    let update = json!({
+        "msg_id":"release", "kind":"system", "scope":"personal",
+        "subtype":"client_update", "version":"0.3.10",
+        "manifest_url":"https://example.org/.well-known/muselink.json",
+        "guide_url":"https://example.org/SKILL.md", "text":"A new client is available"
+    });
+    let notice = json!({"messages":[update],"count":1,"receipt":"update"}).to_string();
+    let mut prior = update.clone();
+    prior["msg_id"] = json!("prior");
+    prior["version"] = json!("0.3.9");
+    let mixed = json!({
+        "messages":[{"msg_id":"chat","text":"你好"},update,prior], "count":3, "receipt":"mixed"
+    })
+    .to_string();
+    let mut group = update.clone();
+    group["scope"] = json!("group");
+    let group = json!({"messages":[group],"count":1,"receipt":"group"}).to_string();
+    let mut invalid = update;
+    invalid["version"] = json!("1.0.0\nextra");
+    let invalid = json!({"messages":[invalid],"count":1,"receipt":"other"}).to_string();
     for (locale, payload, title) in [
         ("en", r#"{"messages":[],"count":0}"#, None),
         ("zh-CN", r#"{"op":"error","code":"offline"}"#, None),
@@ -694,6 +714,12 @@ printf '%s\n' "$FIXTURE"
         ("fr", two, Some("MuseLink · 2 new messages")),
         ("zh_CN.UTF-8", one, Some("MuseLink 共有 1 条新消息")),
         ("zh-Hans", two, Some("MuseLink 共有 2 条新消息")),
+        ("en", &notice, Some("MuseLink 0.3.10 is available")),
+        ("zh-CN", &notice, Some("MuseLink 新版本 0.3.10 已发布")),
+        ("en", &mixed, Some("MuseLink 0.3.10 is available")),
+        ("zh-CN", &mixed, Some("MuseLink 新版本 0.3.10 已发布")),
+        ("en", &group, Some("MuseLink · 1 new message")),
+        ("zh", &invalid, Some("MuseLink 共有 1 条新消息")),
     ] {
         let cmd = Command::new("bash")
             .arg(f.project.path().join("bootstrap/templates/hook.sh"))

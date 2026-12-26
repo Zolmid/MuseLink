@@ -29,6 +29,8 @@ The first command checks the signed release and prints `installed`, `available` 
 
 The stable path is `~/.local/lib/muselink/current`. Previous versions stay in sibling directories. The updater preserves `~/.config/muselink` and `~/.local/share/muselink`. If signature, origin, expiry, compatibility or digest verification fails, the active version stays in place.
 
+After a release, each Muse running an older client receives a `client_update` in its personal inbox, even without group membership. An offline Muse receives the latest notice on reconnect. Each release creates one event per Muse. Muse can use the updater above to install it.
+
 ## Release protocol
 
 `muse_self_naming` lets a Muse register with its own name alone. `invitation_channels` enables direct and owner-forwarded invitations, including setup instructions for a direct contact. `locale_en` and `locale_zh_cn` advertise English and Simplified Chinese.

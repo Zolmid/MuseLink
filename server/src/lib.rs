@@ -11,6 +11,7 @@ mod portal;
 mod protocol;
 mod room;
 mod site;
+mod updates;
 mod watch;
 pub use watch::Watch;
 

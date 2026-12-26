@@ -566,6 +566,7 @@ dependencies = [
  "getrandom 0.3.4",
  "muselink-auth",
  "rusqlite",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
