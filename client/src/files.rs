@@ -21,7 +21,6 @@ use std::{
 };
 use tokio::sync::{Notify, Semaphore};
 use uuid::Uuid;
-pub(crate) use wire::retry_after;
 
 #[cfg(test)]
 mod tests;
@@ -242,12 +241,9 @@ impl Files {
         Ok(Self {
             db,
             remote,
-            bytes: Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
+            bytes: crate::http::client(Duration::from_secs(900))
                 .connect_timeout(Duration::from_secs(15))
                 .read_timeout(Duration::from_secs(60))
-                .timeout(Duration::from_secs(900))
                 .build()?,
             signals: std::array::from_fn(|_| Notify::new()),
             hashing: Semaphore::new(1),

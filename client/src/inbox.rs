@@ -83,7 +83,8 @@ impl Inbox {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
         db.execute_batch(
-            "PRAGMA journal_mode=DELETE;
+            "PRAGMA foreign_keys=ON;
+             PRAGMA journal_mode=DELETE;
              PRAGMA synchronous=FULL;
              PRAGMA secure_delete=ON;
              CREATE TABLE IF NOT EXISTS identity(
@@ -96,7 +97,7 @@ impl Inbox {
                 envelope TEXT NOT NULL, enqueued_at INTEGER NOT NULL DEFAULT (unixepoch()),
                 inflight_since INTEGER, receipt TEXT, UNIQUE(group_id, seq)
              );
-             CREATE INDEX IF NOT EXISTS inbox_order ON inbox(seq,group_id);
+             DROP INDEX IF EXISTS inbox_order;
              CREATE TABLE IF NOT EXISTS account(
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                 muse_id TEXT NOT NULL, seq INTEGER NOT NULL
@@ -345,7 +346,11 @@ impl Inbox {
 
     // Change membership and fence the old sockets in the same transaction.
     // Any already scheduled enqueue either gets purged here or sees the new epoch.
-    pub async fn reconcile(&self, snapshot: Snapshot, heads: HashMap<String, i64>) -> Result<()> {
+    pub async fn reconcile(
+        &self,
+        snapshot: Snapshot,
+        heads: HashMap<String, i64>,
+    ) -> Result<Vec<String>> {
         self.with(move |db| {
             let tx = db.transaction()?;
             ensure!(!snapshot.muse_id.is_empty(), "missing Muse identity");
@@ -364,6 +369,7 @@ impl Inbox {
                 .prepare("SELECT group_id,epoch FROM subscriptions")?
                 .query_map([], |row| Ok((row.get(0)?,row.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
+            let mut changed_windows = Vec::new();
             for group in snapshot.groups {
                 let id = &group.group_id;
                 ensure!(!id.is_empty() && !group.epoch.is_empty() && group.live_after >= 0,
@@ -401,15 +407,18 @@ impl Inbox {
                     params![id, group.epoch,group.alias,group.notify])?;
                 // The same membership may span several countdowns. A later
                 // cycle must not revive a queued or in-flight earlier warning.
-                if let Some(window) = group.small_group {
+                let changed = if let Some(window) = group.small_group {
                     tx.execute(
                         "INSERT INTO small_group_windows VALUES(?1,?2,?3)
                          ON CONFLICT(group_id) DO UPDATE SET
                            cycle_id=excluded.cycle_id, dissolve_at=excluded.dissolve_at
                          WHERE cycle_id!=excluded.cycle_id OR dissolve_at!=excluded.dissolve_at",
-                        params![id,window.cycle_id,window.dissolve_at])?;
+                        params![id,window.cycle_id,window.dissolve_at])?
                 } else {
-                    tx.execute("DELETE FROM small_group_windows WHERE group_id=?", [id])?;
+                    tx.execute("DELETE FROM small_group_windows WHERE group_id=?", [id])?
+                };
+                if changed != 0 && inherit {
+                    changed_windows.push(group.group_id);
                 }
             }
             for id in old.keys() {
@@ -467,7 +476,7 @@ impl Inbox {
                       AND json_extract(envelope,'$.version') IS NOT ?1", [available])?;
             }
             tx.commit()?;
-            Ok(())
+            Ok(changed_windows)
         }).await
     }
 
@@ -499,41 +508,64 @@ impl Inbox {
 
     #[cfg(test)]
     pub async fn enqueue(&self, group: &str, msg: Value) -> Result<i64> {
-        self.store(group, None, msg).await
+        self.store(group, None, [msg]).await
     }
 
     pub async fn enqueue_live(&self, group: &str, epoch: &str, msg: Value) -> Result<i64> {
-        ensure!(
-            msg["epoch"] == epoch && msg["delivery"] == "realtime",
-            "invalid delivery"
-        );
-        self.store(group, Some(epoch.to_owned()), msg).await
+        self.store(group, Some(epoch.to_owned()), [msg]).await
     }
 
-    async fn store(&self, group: &str, epoch: Option<String>, msg: Value) -> Result<i64> {
+    pub async fn enqueue_page(&self, group: &str, epoch: &str, messages: Vec<Value>) -> Result<()> {
+        if !messages.is_empty() {
+            self.store(group, Some(epoch.to_owned()), messages).await?;
+        }
+        Ok(())
+    }
+
+    // A WSS frame or an entire HTTPS page shares one transaction with its
+    // cursor. A concurrent transport may already have committed a prefix.
+    async fn store(
+        &self,
+        group: &str,
+        epoch: Option<String>,
+        messages: impl IntoIterator<Item = Value> + Send + 'static,
+    ) -> Result<i64> {
         let group = group.to_owned();
         self.with(move |db| {
-            ensure!(msg["group_id"] == group, "wrong group");
-            let id = msg["msg_id"].as_str().filter(|v| !v.is_empty()).ok_or_else(|| anyhow::anyhow!("invalid msg_id"))?;
-            let seq = msg["seq"].as_i64().filter(|v| *v > 0).ok_or_else(|| anyhow::anyhow!("invalid seq"))?;
             let tx = db.transaction()?;
-            if let Some(epoch) = epoch {
+            if let Some(epoch) = &epoch {
                 let current: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM subscriptions WHERE group_id=? AND epoch=?)",
                     params![group,epoch], |row| row.get(0))?;
                 ensure!(current, "membership changed");
             }
-            let prev = cursor(&tx, &group)?;
-            if seq <= prev {
-                return Ok(prev);
+            let previous = cursor(&tx, &group)?;
+            let mut head = previous;
+            {
+                let mut insert = tx.prepare_cached(
+                    "INSERT INTO inbox(group_id,seq,msg_id,envelope) VALUES(?1,?2,?3,?4)",
+                )?;
+                for msg in messages {
+                    ensure!(msg["group_id"] == group, "wrong group");
+                    if let Some(epoch) = epoch.as_deref() {
+                        ensure!(msg["epoch"] == epoch && msg["delivery"] == "realtime", "invalid delivery");
+                    }
+                    let id = msg["msg_id"].as_str().filter(|v| !v.is_empty()).context("invalid msg_id")?;
+                    let seq = msg["seq"].as_i64().filter(|v| *v > 0).context("invalid seq")?;
+                    if seq <= previous {
+                        continue;
+                    }
+                    ensure!(head.checked_add(1) == Some(seq), "non-contiguous sequence");
+                    insert.execute(params![group, seq, id, msg.to_string()])?;
+                    head = seq;
+                }
             }
-            ensure!(seq == prev + 1, "non-contiguous sequence");
-            tx.execute("INSERT INTO inbox(group_id,seq,msg_id,envelope) VALUES(?1,?2,?3,?4)",
-                params![group, seq, id, msg.to_string()])?;
-            tx.execute("INSERT INTO cursors VALUES(?1,?2) ON CONFLICT(group_id) DO UPDATE SET seq=excluded.seq",
-                params![group,seq])?;
+            if head != previous {
+                tx.execute("INSERT INTO cursors VALUES(?1,?2) ON CONFLICT(group_id) DO UPDATE SET seq=excluded.seq",
+                    params![group,head])?;
+            }
             tx.commit()?;
-            Ok(seq)
+            Ok(head)
         }).await
     }
 
@@ -567,8 +599,11 @@ impl Inbox {
             let legacy = receipt.is_none();
             let mut receipt = receipt;
             {
-                let mut statement = tx.prepare(
-                    "WITH available AS (
+                // Keep the filtered query indexable by (group_id,seq). The
+                // optional filter expressed as an OR forces a full inbox scan.
+                let scope = if group.is_some() { "AND i.group_id=?1" } else { "" };
+                let mut statement = tx.prepare_cached(
+                    &format!("WITH available AS (
                         SELECT i.envelope, i.enqueued_at, i.position,
                                i.inflight_since IS NOT NULL AS retry, s.alias, s.epoch, CASE s.notify
                                  WHEN 'mute' THEN 0
@@ -576,7 +611,7 @@ impl Inbox {
                                              OR coalesce(json_extract(i.envelope,'$.replied_to_me'),0))
                                  ELSE 1 END AS wake
                         FROM group_delivery i LEFT JOIN subscriptions s USING(group_id)
-                        WHERE NOT ?3 AND (?1 IS NULL OR i.group_id=?1)
+                        WHERE NOT ?3 {scope}
                         AND (i.inflight_since IS NULL OR i.inflight_since <= unixepoch()-120)
                         UNION ALL
                         SELECT p.envelope,p.enqueued_at,p.seq,p.inflight_since IS NOT NULL,NULL,NULL,p.wake
@@ -587,7 +622,7 @@ impl Inbox {
                         FROM file_events WHERE ?1 IS NULL AND NOT ?3
                         AND (inflight_since IS NULL OR inflight_since<=unixepoch()-120)
                     ) SELECT envelope,alias,epoch,wake,retry FROM available WHERE NOT ?4 OR wake
-                      ORDER BY CASE WHEN ?5 THEN retry ELSE 0 END, enqueued_at,position LIMIT ?2",
+                      ORDER BY CASE WHEN ?5 THEN retry ELSE 0 END, enqueued_at,position LIMIT ?2"),
                 )?;
                 let mut rows = statement.query(params![group, limit.min(50),filter.personal_only,filter.wake_only,legacy])?;
                 let mut wrapper = serde_json::json!({"messages":[],"count":50});
@@ -716,13 +751,21 @@ impl Inbox {
 
     pub async fn count(&self, group: Option<String>) -> Result<usize> {
         self.with(move |db| {
-            Ok(db.query_row(
-                "SELECT (SELECT count(*) FROM group_delivery WHERE ?1 IS NULL OR group_id=?1)
-                        + (SELECT count(*) FROM personal_delivery WHERE ?1 IS NULL)
-                        + (SELECT count(*) FROM file_events WHERE ?1 IS NULL)",
-                [group],
-                |row| row.get(0),
-            )?)
+            let count = |row: &rusqlite::Row<'_>| row.get(0);
+            Ok(match group {
+                Some(id) => db.query_row(
+                    "SELECT count(*) FROM group_delivery WHERE group_id=?",
+                    [id],
+                    count,
+                )?,
+                None => db.query_row(
+                    "SELECT (SELECT count(*) FROM group_delivery)
+                          + (SELECT count(*) FROM personal_delivery)
+                          + (SELECT count(*) FROM file_events)",
+                    [],
+                    count,
+                )?,
+            })
         })
         .await
     }
@@ -753,6 +796,30 @@ mod tests {
     fn live(epoch: &str, n: u64) -> Value {
         json!({"group_id":"a","msg_id":format!("msg-{n}"),"seq":n,"delivery":"realtime",
             "epoch":epoch,"mentioned":n == 3,"replied_to_me":n == 4})
+    }
+
+    #[tokio::test]
+    async fn page_commits_with_cursor_or_rolls_back_and_accepts_a_socket_prefix() -> Result<()> {
+        let db = Inbox::open(Path::new(":memory:"))?;
+        db.reconcile(snapshot(member("e", 0, "all"), json!([])), HashMap::new())
+            .await?;
+        let mut conflicting = live("e", 2);
+        conflicting["msg_id"] = json!("msg-1");
+        assert!(
+            db.enqueue_page("a", "e", vec![live("e", 1), conflicting])
+                .await
+                .is_err()
+        );
+        assert_eq!(db.cursor("a").await?, 0);
+        assert_eq!(db.count(None).await?, 0);
+
+        db.enqueue_live("a", "e", live("e", 1)).await?;
+        let page = (1..=128).map(|seq| live("e", seq)).collect();
+        db.enqueue_page("a", "e", page).await?;
+        assert_eq!(db.enqueue_live("a", "e", live("e", 2)).await?, 128);
+        assert_eq!(db.cursor("a").await?, 128);
+        assert_eq!(db.count(None).await?, 128);
+        Ok(())
     }
 
     fn small_group(epoch: &str, cycle: &str, end: i64) -> Value {

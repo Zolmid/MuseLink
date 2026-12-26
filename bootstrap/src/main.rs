@@ -22,7 +22,7 @@ fn demo_target() -> &'static str {
 }
 
 fn public_key(file: &str) -> Result<VerifyingKey> {
-    let data = fs::read_to_string(file).context("Read independently trusted public key")?;
+    let data = fs::read_to_string(file).context("Read release public key")?;
     let mut raw = [0; 32];
     hex::decode_to_slice(data.trim(), &mut raw).context("Expected Ed25519 public key in hex")?;
     Ok(VerifyingKey::from_bytes(&raw)?)

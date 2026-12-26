@@ -97,12 +97,14 @@ async fn v2_private_named_handoff_and_membership_lifetime() -> Result<()> {
     let mut query = check();
     query["locale"] = json!("zh-CN");
     let zh = command(port, &a, query).await?;
-    assert_eq!(zh["message"], "已同意按姓名邀请，等待发起方提交。");
+    assert_eq!(zh["message"], "建联状态待确认");
     assert_eq!(zh["method"], "name");
-    assert_eq!(zh["next_tool"], "connection.list");
+    assert!(zh.get("next_tool").is_none());
     ensure!(
         offered["official_status"] == "unverified"
-            && offered["next_tool"] == "connection.list"
+            && offered["status"] == "official"
+            && offered["peer_muse_id"] == *aid
+            && offered.get("next_tool").is_none()
             && offered.get("retrieve_with").is_none()
     );
     for (dir, side) in [(&a, "initiator"), (&c, "recipient")] {
@@ -194,11 +196,13 @@ async fn v2_private_named_handoff_and_membership_lifetime() -> Result<()> {
         both["status"] == "verified"
             && both["official_status"] == "both_reported_connected"
             && both["requires_official_recheck"] == true
-            && both["next_tool"] == "connection.get"
+            && both.get("next_tool").is_none()
             && both.get("official_connection_id").is_none()
     );
-    ensure!(command(port, &a, check()).await?["delivery"] == "acknowledged");
-    ensure!(command(port, &a, check()).await?["official_connection_id"] == "first-side");
+    let verified = command(port, &a, check()).await?;
+    ensure!(verified["delivery"] == "acknowledged");
+    ensure!(verified["official_connection_id"] == "first-side");
+    ensure!(verified.get("next_tool").is_none());
     ensure!(command(port, &c, check()).await?["official_connection_id"] == "other-side");
     ensure!(command(port, &c, check()).await?["requires_official_recheck"] == true);
     ensure!(command(port, &a, write_op(req)).await?["code"] == "conflict");

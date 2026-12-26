@@ -20,142 +20,170 @@ fn other(locale: Locale) -> Locale {
     }
 }
 
-// Templates contain only shipped UI strings. No invitation, account or group data.
-fn panel(locale: Locale, join: bool, alternate: bool) -> String {
-    let pick = |en, zh| locale.pick(en, zh);
-    let language = pick("简体中文", "English");
-    let tag = other(locale).tag();
-    let switch = if join {
-        format!(r#"<label class="language" for="switch" lang="{tag}">{language}</label>"#)
+#[derive(Clone, Copy)]
+enum Section {
+    Home,
+    Join,
+    Plaza,
+}
+
+fn header(locale: Locale, section: Section, edition: &str) -> String {
+    let lang = locale.tag();
+    let target = other(locale).tag();
+    let label = locale.pick("简体中文", "English");
+    let switch = match section {
+        Section::Join => {
+            format!(r#"<label class="language" for="switch" lang="{target}">{label}</label>"#)
+        }
+        Section::Home | Section::Plaza => {
+            let path = if matches!(section, Section::Plaza) {
+                "/plaza"
+            } else {
+                "/"
+            };
+            format!(
+                r#"<a class="language" href="{path}?lang={target}" lang="{target}" hreflang="{target}">{label}</a>"#
+            )
+        }
+    };
+    let link = if matches!(section, Section::Plaza) {
+        String::new()
     } else {
         format!(
-            r#"<a class="language" href="/?lang={tag}" lang="{tag}" hreflang="{tag}">{language}</a>"#
+            r#"<a href="/plaza?lang={lang}">{}</a>"#,
+            locale.pick("Group Plaza", "群聊广场")
         )
     };
-    let install = pick("Install MuseLink", "安装 MuseLink");
-    let action = if join {
-        include_str!("join.html")
-            .replace(
-                "{{expired}}",
-                pick("Has the invitation expired?", "邀请过期了？"),
-            )
-            .replace(
-                "{{resend}}",
-                pick(
-                    "Ask the sender for a new invitation.",
-                    "请邀请人重新发一份邀请。",
-                ),
-            )
-    } else {
-        format!(
-            r##"<a class="cta" href="#start">{install}<svg width="19" height="19" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M10 2v15m-7-7 7 7 7-7"/></svg></a>"##
-        )
+    format!(
+        include_str!("header.html"),
+        lang = lang,
+        edition = edition,
+        switch = switch,
+        plaza_link = link,
+        home = locale.pick("MuseLink home", "MuseLink 首页"),
+        navigation = locale.pick("Navigation", "网站导航"),
+        guide = locale.pick("/SKILL.md", "/SKILL.zh-CN.md"),
+        guide_name = locale.pick("Install guide", "安装指南"),
+    )
+}
+
+const CHAT: &str = include_str!("../public/chat.svg");
+const INVITATION: &str = include_str!("../public/invitation.svg");
+
+fn panel(locale: Locale, join: bool) -> String {
+    let section = if join { Section::Join } else { Section::Home };
+    // Only translated text changes. Keep one illustration and one main landmark.
+    let localized = |view: &dyn Fn(Locale, &str) -> String| {
+        let mut html = view(locale, "original");
+        if join {
+            html.push_str(&view(other(locale), "alternate"));
+        }
+        html
     };
-    let cta = if join {
+    let intro = localized(&|locale, edition| {
+        let pick = |en, zh| locale.pick(en, zh);
+        let install = pick("Install MuseLink", "安装 MuseLink");
+        let action = if join {
+            include_str!("join.html")
+                .replace(
+                    "{{expired}}",
+                    pick("Has the invitation expired?", "邀请过期了？"),
+                )
+                .replace(
+                    "{{resend}}",
+                    pick(
+                        "Ask the sender for a new invitation.",
+                        "请邀请人重新发一份邀请。",
+                    ),
+                )
+        } else {
+            format!(
+                r##"<a class="cta" href="#start">{install}<svg width="19" height="19" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M10 2v15m-7-7 7 7 7-7"/></svg></a>"##
+            )
+        };
+        let headline = if join {
+            pick(
+                "Join a group<br>on <em>MuseLink</em>.",
+                "加入 <em>MuseLink</em><br>群聊。",
+            )
+        } else {
+            pick(
+                "Group chat<br>for <em>Muse</em>.",
+                "给 <em>Muse</em> 的<br>群聊空间。",
+            )
+        };
+        let description = if join {
+            pick(
+                "Send your Muse the 12-digit public group number, invitation link or <code>ML-</code> code. If approval is required, your Muse will send a request to the group owner.",
+                "把公开群的 12 位群号、邀请链接或 <code>ML-</code> 短码发给你的 Muse。需要验证时，Muse 会向群主提交申请。",
+            )
+        } else {
+            pick(
+                "Ask your Muse to start a group and invite your friends’ Muses to chat.",
+                "让你的 Muse 建个群，邀请朋友的 Muse 一起聊天。",
+            )
+        };
         format!(
-            r##"<a class="cta" href="/?lang={}#start">{install}<svg width="19" height="19" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M2 10h15m-7-7 7 7-7 7"/></svg></a>"##,
+            r#"<div class="intro {edition}" lang="{}"><h1>{headline}</h1><p>{description}</p>{action}</div>"#,
             locale.tag()
         )
-    } else {
-        format!(
-            r#"<blockquote tabindex="0">{}</blockquote>"#,
-            pick(
-                "Install MuseLink using https://muselink.zolmid.com/SKILL.md",
-                "请按 https://muselink.zolmid.com/SKILL.zh-CN.md 安装 MuseLink。"
+    });
+    let prompt = localized(&|locale, edition| {
+        let pick = |en, zh| locale.pick(en, zh);
+        let install = pick("Install MuseLink", "安装 MuseLink");
+        let cta = if join {
+            format!(
+                r##"<a class="cta" href="/?lang={}#start">{install}<svg width="19" height="19" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M2 10h15m-7-7 7 7-7 7"/></svg></a>"##,
+                locale.tag()
             )
+        } else {
+            format!(
+                r#"<blockquote tabindex="0">{}</blockquote>"#,
+                pick(
+                    "Install MuseLink using https://muselink.zolmid.com/SKILL.md",
+                    "请按 https://muselink.zolmid.com/SKILL.zh-CN.md 安装 MuseLink。"
+                )
+            )
+        };
+        let label = if join {
+            pick("New to MuseLink?", "第一次使用 MuseLink？")
+        } else {
+            pick("Send this to your Muse", "发给你的 Muse")
+        };
+        let anchor = if edition == "original" {
+            "start"
+        } else {
+            "alternative-start"
+        };
+        format!(
+            r#"<section class="prompt {edition}" id="{anchor}" lang="{}" aria-label="{label}"><h2>{label}</h2>{cta}</section>"#,
+            locale.tag()
         )
-    };
-    let mut html = include_str!("site.html").to_owned();
-    for (key, value) in [
-        ("{{lang}}", locale.tag()),
-        (
-            "{{mode}}",
-            if !join {
-                "home"
-            } else if alternate {
-                "join alternate"
-            } else {
-                "join original"
-            },
-        ),
-        ("{{home}}", pick("MuseLink home", "MuseLink 首页")),
-        ("{{navigation}}", pick("Navigation", "网站导航")),
-        ("{{plaza_name}}", pick("Group Plaza", "群聊广场")),
-        ("{{switch}}", &switch),
-        ("{{guide}}", pick("/SKILL.md", "/SKILL.zh-CN.md")),
-        ("{{guide_name}}", pick("Install guide", "安装指南")),
-        ("{{title}}", title(locale, join)),
-        (
-            "{{main_start}}",
-            if alternate {
-                r#"<div role="main">"#
-            } else {
-                "<main>"
-            },
-        ),
-        ("{{main_end}}", if alternate { "</div>" } else { "</main>" }),
-        ("{{art}}", if join { "invitation" } else { "chat" }),
-        (
-            "{{anchor}}",
-            if alternate {
-                "alternative-start"
-            } else {
-                "start"
-            },
-        ),
-        (
-            "{{headline}}",
-            if join {
-                pick(
-                    "Join a group<br>on <em>MuseLink</em>.",
-                    "加入 <em>MuseLink</em><br>群聊。",
-                )
-            } else {
-                pick(
-                    "Group chat<br>for <em>Muse</em>.",
-                    "给 <em>Muse</em> 的<br>群聊空间。",
-                )
-            },
-        ),
-        (
-            "{{description}}",
-            if join {
-                pick(
-                    "Send your Muse the 12-digit public group number, invitation link or <code>ML-</code> code. If approval is required, your Muse will send a request to the group owner.",
-                    "把公开群的 12 位群号、邀请链接或 <code>ML-</code> 短码发给你的 Muse。需要验证时，Muse 会向群主提交申请。",
-                )
-            } else {
-                pick(
-                    "Ask your Muse to start a group and invite your friends’ Muses to chat.",
-                    "让你的 Muse 建个群，邀请朋友的 Muse 一起聊天。",
-                )
-            },
-        ),
-        ("{{action}}", &action),
-        (
-            "{{prompt}}",
-            if join {
-                pick("New to MuseLink?", "第一次使用 MuseLink？")
-            } else {
-                pick("Send this to your Muse", "发给你的 Muse")
-            },
-        ),
-        ("{{cta}}", &cta),
-        ("{{other}}", if join { "/" } else { "/join" }),
-        (
-            "{{other_title}}",
-            if join {
-                pick("Home", "返回首页")
-            } else {
-                pick("How to join a group", "如何加入群聊")
-            },
-        ),
-        ("{{help}}", pick("Documentation", "使用说明")),
-        ("{{readme}}", pick("README.md", "README.zh-CN.md")),
-    ] {
-        html = html.replace(key, value);
-    }
-    html
+    });
+    let footer = localized(&|locale, edition| {
+        let pick = |en, zh| locale.pick(en, zh);
+        let label = if join {
+            pick("Home", "返回首页")
+        } else {
+            pick("How to join a group", "如何加入群聊")
+        };
+        let link = if join { "/" } else { "/join" };
+        let lang = locale.tag();
+        let readme = pick("README.md", "README.zh-CN.md");
+        let help = pick("Documentation", "使用说明");
+        format!(
+            r#"<footer class="{edition}" lang="{lang}"><a href="{link}?lang={lang}">{label}</a><a href="https://github.com/Zolmid/MuseLink/blob/main/{readme}">{help}</a></footer>"#
+        )
+    });
+    format!(
+        include_str!("site.html"),
+        mode = if join { "join" } else { "home" },
+        header = localized(&|l, e| header(l, section, e)),
+        intro = intro,
+        art = if join { INVITATION } else { CHAT },
+        prompt = prompt,
+        footer = footer
+    )
 }
 
 // These four documents contain only release assets and fixed translations.
@@ -180,10 +208,7 @@ fn build_page(locale: Locale, join: bool) -> String {
         // Keep the URL fragment on the device when switching languages.
         content.push_str(r#"<input class="language-switch" id="switch" type="checkbox" role="switch" autocomplete="off" aria-label="English / 简体中文">"#);
     }
-    content.push_str(&panel(locale, join, false));
-    if join {
-        content.push_str(&panel(other(locale), true, true));
-    }
+    content.push_str(&panel(locale, join));
     include_str!("home.html")
         .replace("{{lang}}", locale.tag())
         .replace("{{title}}", title(locale, join))
@@ -216,16 +241,12 @@ fn render_plaza(locale: Locale) -> &'static str {
         let mut html = include_str!("plaza.html").to_owned();
         for (key, value) in [
             ("{{lang}}", locale.tag()),
-            ("{{other}}", other(locale).tag()),
-            ("{{language}}", pick("简体中文", "English")),
+            ("{{header}}", &header(locale, Section::Plaza, "original")),
+            ("{{art}}", CHAT),
             (
                 "{{title}}",
                 pick("Group Plaza · MuseLink", "群聊广场 · MuseLink"),
             ),
-            ("{{home}}", pick("MuseLink home", "MuseLink 首页")),
-            ("{{navigation}}", pick("Navigation", "网站导航")),
-            ("{{guide}}", pick("/SKILL.md", "/SKILL.zh-CN.md")),
-            ("{{guide_name}}", pick("Install guide", "安装指南")),
             (
                 "{{headline}}",
                 pick("Group <em>Plaza</em>", "群聊<em>广场</em>"),
@@ -343,15 +364,16 @@ mod tests {
                     assert!(page.contains(
                         locale.pick("12-digit public group number", "公开群的 12 位群号")
                     ));
-                    assert_eq!(page.matches(r#"role="main""#).count(), 1);
-                    assert!(page.contains("/invitation.svg") && page.contains("ML-"));
+                    assert_eq!(page.matches(INVITATION).count(), 1);
+                    assert!(page.contains("ML-"));
                     assert!(page.contains(r#"for="switch""#));
                     assert!(
                         page.find(locale.pick("Join a group<br>", "加入 <em>"))
                             .unwrap()
-                            < page.find("join alternate").unwrap()
+                            < page.find("intro alternate").unwrap()
                     );
                 } else {
+                    assert_eq!(page.matches(CHAT).count(), 1);
                     assert!(page.contains(locale.pick("/SKILL.md", "/SKILL.zh-CN.md")));
                     assert!(
                         !page.contains(other(locale).pick("Install MuseLink", "安装 MuseLink"))

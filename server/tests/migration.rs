@@ -788,6 +788,45 @@ fn files_0011_expiry_respects_shared_pins_and_dissolution() -> Result<()> {
 }
 
 #[test]
+fn file_cancellation_commits_with_receipt_and_preserves_collection_leases() -> Result<()> {
+    let db = file_fixture()?;
+    apply(&db, 11, MIGRATIONS.len())?;
+    db.execute(UPLOAD, ("pending", 0, "legacy"))?;
+    db.execute(UPLOAD, ("done", 0, "legacy"))?;
+    db.execute(
+        "UPDATE file_uploads SET file_ref='source' WHERE upload_id='done'",
+        [],
+    )?;
+    assert_eq!(db.execute(cleanup::CANCEL_UPLOAD, ["pending", "mb"])?, 0);
+    assert_eq!(db.execute(cleanup::CANCEL_UPLOAD, ["done", "ma"])?, 0);
+
+    // A conflicting operation ID must not leave the session cancelled.
+    let receipt = "INSERT INTO operations(muse_id,operation_id,fingerprint,response)
+                   VALUES('ma',?1,'fingerprint','{}')";
+    db.execute(receipt, ["taken"])?;
+    let cancel = |operation| -> Result<()> {
+        let tx = db.unchecked_transaction()?;
+        assert_eq!(tx.execute(cleanup::CANCEL_UPLOAD, ["pending", "ma"])?, 1);
+        tx.execute(receipt, [operation])?;
+        tx.commit()
+    };
+    assert!(cancel("taken").is_err());
+    assert!(claim(&db, cleanup::CLAIM_ABORTS)?.is_empty());
+    cancel("fresh")?;
+
+    let uploads = claim(&db, cleanup::CLAIM_ABORTS)?;
+    assert_eq!(uploads.len(), 1);
+    let (upload, lease) = &uploads[0];
+    assert_eq!(upload, "pending");
+    assert_eq!(db.execute(cleanup::CANCEL_UPLOAD, ["pending", "ma"])?, 0);
+    assert!(claim(&db, cleanup::CLAIM_ABORTS)?.is_empty());
+    assert_eq!(db.execute(cleanup::FINISH_ABORT, [upload, lease])?, 1);
+    assert_eq!(scalar(&db, "SELECT count(*) FROM file_uploads")?, 1);
+    assert!(claim(&db, cleanup::CLAIM_OBJECTS)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn files_0011_revoke_or_expire_session_before_reclaiming_last_object() -> Result<()> {
     for action in [
         "DELETE FROM memberships WHERE group_id='g' AND muse_id='ma'",

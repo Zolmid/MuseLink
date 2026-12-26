@@ -15,7 +15,9 @@ pub(super) async fn init(inbox: &Inbox) -> Result<()> {
                 priority INTEGER GENERATED ALWAYS AS (json_extract(data,'$.waiting')),
                 ready INTEGER GENERATED ALWAYS AS (json_extract(data,'$.retry_at'))
             );
-            CREATE INDEX IF NOT EXISTS file_scheduler ON file_tasks(direction, state, priority DESC, ready);
+            CREATE INDEX IF NOT EXISTS file_runnable ON file_tasks(direction, ready)
+                WHERE state NOT IN ('done','failed','cancelled');
+            DROP INDEX IF EXISTS file_scheduler;
             CREATE INDEX IF NOT EXISTS file_by_hash ON file_tasks(
                 json_extract(data,'$.group_id'),json_extract(data,'$.sha256'));
             CREATE INDEX IF NOT EXISTS file_by_ref ON file_tasks(json_extract(data,'$.file_ref'));
@@ -72,8 +74,9 @@ fn public(db: &Connection, t: &Task) -> Result<Value> {
     let queued = if t.status == "queued" {
         Some(db.query_row(
             "SELECT count(*)+1 FROM file_tasks f JOIN file_tasks t ON t.id=? AND f.direction=t.direction
-             WHERE f.state IN ('hashing','uploading','downloading','verifying') OR
-             (f.state='queued' AND (f.priority>t.priority OR (f.priority=t.priority AND f.rowid<t.rowid)))",
+             WHERE f.state NOT IN ('done','failed','cancelled') AND
+             (f.state IN ('hashing','uploading','downloading','verifying') OR
+             (f.state='queued' AND (f.priority>t.priority OR (f.priority=t.priority AND f.rowid<t.rowid))))",
             [&t.task_id],|row|row.get::<_,u64>(0))?)
     } else {
         None
@@ -270,6 +273,10 @@ impl Files {
     // Merge any priority upgrade or cancellation accepted while a request was
     // in flight. Preserve a newly assigned upload_id even when cancelled.
     pub(super) async fn save(&self, t: &Task) -> Transfer<()> {
+        self.persist(t, None).await
+    }
+
+    pub(super) async fn persist(&self, t: &Task, staged: Option<PathBuf>) -> Transfer<()> {
         let mut t = t.clone();
         let cancelled = self
             .db
@@ -289,8 +296,23 @@ impl Files {
                 if t.status == "done" && t.waiting {
                     complete_event(&tx, &t)?
                 }
-                if matches!(t.status.as_str(), "done" | "cancelled") {
+                if t.generation != prior.generation
+                    || matches!(t.status.as_str(), "done" | "cancelled")
+                {
                     tx.execute("DELETE FROM file_chunks WHERE task_id=?", [&t.task_id])?;
+                }
+                // Serialize publication with file_cancel. A crash after rename
+                // but before commit is recovered by verifying the final path.
+                if !cancel && let Some(staged) = staged {
+                    ensure!(
+                        t.status == "done" && t.direction == Direction::Download,
+                        protocol()
+                    );
+                    let dir = t.path.parent().ok_or_else(protocol)?;
+                    std::fs::rename(staged, &t.path).map_err(Fault::from)?;
+                    std::fs::File::open(dir)
+                        .and_then(|dir| dir.sync_all())
+                        .map_err(Fault::from)?;
                 }
                 tx.commit()?;
                 Ok(cancel)

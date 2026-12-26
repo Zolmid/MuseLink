@@ -145,6 +145,7 @@ mod tests {
             HashMap::new(),
         )
         .await
+        .map(drop)
     }
     fn post(id: &str, text: &str) -> Value {
         json!({"type":"post","client_msg_id":id,"text":text})

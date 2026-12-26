@@ -493,8 +493,8 @@ fn previous_release(current: &Path, prior: &Path, key: &SigningKey) -> Result<()
     Ok(())
 }
 
-// Only the transport, trust pin and reported Linux platform are fixtures.
-// Keep the host-specific atomic rename logic and the installed updater intact.
+// Use the signed local fixture for downloads. On macOS the test host supplies
+// the equivalents of the Linux directory lock and no-follow rename.
 fn offline_installer() -> Result<String> {
     let script = include_str!("../../scripts/install.sh");
     let (start, rest) = script
@@ -520,6 +520,15 @@ fn offline_installer() -> Result<String> {
             cp "$RELEASE$1" "$2" ;;
         *) fail "Unexpected download $1" "Unexpected download $1" ;;
     esac
+}
+"#,
+    );
+    #[cfg(target_os = "macos")]
+    patched.push_str(
+        r#"flock() { perl -e 'flock(STDIN, 2) or die "flock: $!"' <&9; }
+mv() {
+    if [[ "$1" == -Tf ]]; then command mv -fh "$2" "$3"
+    else command mv "$@"; fi
 }
 "#,
     );
@@ -740,6 +749,18 @@ fn installer_checks_signed_updates_and_preserves_existing_state() -> Result<()> 
         reject(run(&release, &update, &approved)?, "Release changed")?;
         let args = approval_args(&preview)?;
         let approved = [args[0].as_str(), args[1].as_str()];
+        // An unavailable updater destination must not activate a partial release.
+        let saved = update.with_extension("saved");
+        fs::rename(&update, &saved)?;
+        fs::create_dir(&update)?;
+        reject(
+            run(&release, &installer, &approved)?,
+            "Unexpected updater directory",
+        )?;
+        assert_eq!(fs::read_link(root.join("current"))?, Path::new("0.2.0"));
+        assert_eq!(fs::read(&bin)?, old_binary);
+        fs::remove_dir(&update)?;
+        fs::rename(&saved, &update)?;
         let upgraded = report(run(&release, &update, &approved)?)?;
         assert_eq!(
             upgraded,

@@ -6,6 +6,7 @@ const template = byId("group");
 const statusLabel = byId("status");
 const retry = byId("retry");
 const cursors = [null];
+const pageSize = 24;
 const counts = new Intl.NumberFormat(document.documentElement.lang);
 let nextAfter = null;
 let stop = () => {};
@@ -28,11 +29,13 @@ function groupCard(number) {
   const button = card.querySelector("button");
   const label = button.querySelector("span");
   const manual = card.querySelector(".manual");
-  let reset;
+  let reset, attempt = 0;
   button.onclick = async () => {
+    const current = ++attempt;
     clearTimeout(reset);
     try {
       await navigator.clipboard.writeText(instruction);
+      if (current !== attempt || !card.isConnected) return;
       manual.hidden = true;
       button.toggleAttribute("data-copied", true);
       label.textContent = template.dataset.copied;
@@ -41,6 +44,7 @@ function groupCard(number) {
         label.textContent = template.dataset.copy;
       }, 2400);
     } catch {
+      if (current !== attempt || !card.isConnected) return;
       button.removeAttribute("data-copied");
       label.textContent = template.dataset.copy;
       manual.hidden = false;
@@ -57,17 +61,17 @@ function validNumber(value) {
   return typeof value === "string" && /^[1-9][0-9]{11}$/.test(value);
 }
 
-function validSnapshot(data) {
-  if (!data || !Array.isArray(data.groups) || data.groups.length > 24) return false;
-  const numbers = new Set();
+function validSnapshot(data, after) {
+  if (!data || !Array.isArray(data.groups) || data.groups.length > pageSize) return false;
+  let previous = after;
   for (const group of data.groups) {
-    if (!group || !validNumber(group.group_number) || numbers.has(group.group_number) ||
+    if (!group || !validNumber(group.group_number) || (previous && group.group_number <= previous) ||
         typeof group.group_name !== "string" || typeof group.description !== "string" ||
         !Number.isSafeInteger(group.member_count) || !Number.isSafeInteger(group.active_count) ||
         group.active_count < 0 || group.active_count > group.member_count) return false;
-    numbers.add(group.group_number);
+    previous = group.group_number;
   }
-  return data.next_after === null || validNumber(data.next_after);
+  return data.next_after === null || (data.groups.length === pageSize && data.next_after === previous);
 }
 
 function updateText(card, selector, value) {
@@ -119,7 +123,7 @@ function openPage() {
       if (!response.ok) throw new Error();
       const data = await response.json();
       if (closed || request !== controller) return;
-      if (!validSnapshot(data)) throw new Error();
+      if (!validSnapshot(data, after)) throw new Error();
       render(data);
       statusText("refresh");
     } catch {
@@ -168,7 +172,7 @@ function openPage() {
         disconnected();
         return;
       }
-      if (!validSnapshot(data)) return disconnected();
+      if (!validSnapshot(data, after)) return disconnected();
       // The server sends a snapshot at least once per minute, even when idle.
       clearTimeout(watchdog);
       watchdog = setTimeout(disconnected, 90000);

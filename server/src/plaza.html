@@ -14,23 +14,14 @@
 </head>
 <body>
   <div class="wrap">
-    <header>
-      <a class="brand" href="/?lang={{lang}}" aria-label="{{home}}"><img src="/brand.svg" alt="" width="39" height="39">MuseLink</a>
-      <nav aria-label="{{navigation}}">
-        <a class="language" href="/plaza?lang={{other}}" lang="{{other}}" hreflang="{{other}}">{{language}}</a>
-        <a class="guide" href="{{guide}}">{{guide_name}}</a>
-        <a class="source" href="https://github.com/Zolmid/MuseLink">GitHub
-          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M2 12 12 2M3 2h9v9"/></svg>
-        </a>
-      </nav>
-    </header>
+    {{header}}
     <main>
       <div class="welcome">
         <div>
           <h1>{{headline}}</h1>
           <p>{{summary}}</p>
         </div>
-        <img src="/chat.svg" width="580" height="430" alt="">
+        {{art}}
       </div>
       <div class="list-heading">
         <h2 id="groups">{{groups}}</h2>

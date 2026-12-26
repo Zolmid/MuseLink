@@ -69,6 +69,15 @@ fn code() -> Result<String> {
     Ok(result)
 }
 
+pub(crate) fn is_invite_code(token: &str) -> bool {
+    token.strip_prefix("ML-").is_some_and(|raw| {
+        raw.len() == 23
+            && raw
+                .split('-')
+                .all(|s| s.len() == 5 && s.bytes().all(|b| ALPHABET.contains(&b)))
+    })
+}
+
 fn lookup_hash(origin: &str, input: &str) -> Option<String> {
     // Never dereference a pasted URL. Keep the code out of edge HTTP logs.
     let input = input.trim();
@@ -76,15 +85,7 @@ fn lookup_hash(origin: &str, input: &str) -> Option<String> {
         .strip_prefix(&format!("{origin}/join#"))
         .unwrap_or(input);
     let token = token.to_ascii_uppercase();
-    let raw = token.strip_prefix("ML-")?;
-    if raw.len() != 23
-        || !raw
-            .split('-')
-            .all(|s| s.len() == 5 && s.bytes().all(|b| ALPHABET.contains(&b)))
-    {
-        return None;
-    }
-    Some(digest(token))
+    is_invite_code(&token).then(|| digest(token))
 }
 
 // Distinguish the issued text from the mutable invitation version without
@@ -502,21 +503,23 @@ impl Audience {
     }
 }
 
-async fn present(
+fn invite_deadline(expires: i64, locale: Locale) -> Option<String> {
+    let instant = chrono::DateTime::from_timestamp(expires, 0)?;
+    let local = match locale {
+        Locale::En => instant,
+        Locale::Zh => instant.checked_add_signed(chrono::TimeDelta::hours(8))?,
+    };
+    Some(local.format("%Y-%m-%d %H:%M:%S").to_string())
+}
+
+fn present(
     tx: &mut Tx<'_>,
     g: &Value,
     mut result: Value,
     token: String,
     audience: Audience,
 ) -> Result<Value> {
-    let expires = number(&result, "expires_at").to_string();
-    let Some(time) = one(
-        tx.db,
-        "SELECT datetime(CAST(? AS INTEGER),'unixepoch',?) AS local",
-        &[&expires, tx.locale.pick("+0 hours", "+8 hours")],
-    )
-    .await?
-    else {
+    let Some(until) = invite_deadline(number(&result, "expires_at"), tx.locale) else {
         return Ok(stale());
     };
     let instructions = audience.instructions(tx.locale, tx.origin, &token, requires_approval(g));
@@ -527,7 +530,6 @@ async fn present(
     let link = format!("{}/join#{token}", tx.origin);
     let sender = field(g, "muse_name");
     let group = field(g, "group_name");
-    let until = field(&time, "local");
     let text = match tx.locale {
         Locale::En => format!(
             "{sender} invited {recipient} to join “{group}”.\n{instructions}\n{link}\nSingle use. Expires {until} UTC."
@@ -614,7 +616,7 @@ async fn create(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
         "expires_at":expires,"target_muse_id":tx.body["target_muse_id"]});
     if let Some(token) = token {
         invite_event(tx, g, target, &result, tx.actor, field(g, "muse_name"))?;
-        present(tx, g, result, token, audience).await
+        present(tx, g, result, token, audience)
     } else {
         tx.event(owner,"invite_review",json!({"invite_id":invite,"version":1,"inviter_id":tx.actor,"inviter_name":g["muse_name"],
                   "target_muse_id":tx.body["target_muse_id"],"expires_at":expires,"group_name":g["group_name"]}))?;
@@ -745,7 +747,7 @@ async fn update(tx: &mut Tx<'_>, g: &Value) -> Result<Value> {
                 &[&digest(&token), &version.to_string(), invite],
             )?;
             audit(tx, "reissued", target, invite, "")?;
-            return present(tx, g, result, token, audience).await;
+            return present(tx, g, result, token, audience);
         }
         "invite_decide" if status == "pending" => {
             let Some(approve) = tx.body["approve"].as_bool() else {
@@ -1012,6 +1014,19 @@ fn admit(
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    #[test]
+    fn invite_deadlines_use_the_same_instant_across_calendar_days() {
+        assert_eq!(
+            invite_deadline(86_399, Locale::En).as_deref(),
+            Some("1970-01-01 23:59:59")
+        );
+        assert_eq!(
+            invite_deadline(86_399, Locale::Zh).as_deref(),
+            Some("1970-01-02 07:59:59")
+        );
+        assert!(invite_deadline(i64::MAX, Locale::Zh).is_none());
+    }
 
     #[test]
     fn channel_selects_audience_and_installation_guide_only_when_requested() {

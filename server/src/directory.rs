@@ -4,11 +4,13 @@ use worker::{D1Database, Result};
 
 // The UNIQUE constraint and membership check execute in the same write, so
 // simultaneous requests at different edges cannot both consume one proof.
-const CLAIM: &str = "
+pub(crate) const CLAIM: &str = "
     INSERT OR IGNORE INTO used_proofs(public_key_hash, nonce, expires_at)
-    SELECT d.token_hash, ?1, ?2 FROM devices d JOIN memberships m USING(muse_id)
-    WHERE d.token_hash = ?3 AND m.group_id = ?4 AND d.revoked_at IS NULL
-      AND ?2 >= unixepoch()";
+    SELECT d.token_hash, ?1, ?2 FROM devices d
+    WHERE d.token_hash = ?3 AND d.revoked_at IS NULL AND ?2 >= unixepoch()
+      AND (?4 IS NULL OR EXISTS (
+        SELECT 1 FROM memberships m WHERE m.muse_id=d.muse_id AND m.group_id=?4
+      ))";
 
 // At the exact expiry second a proof is still valid. Retain its nonce until
 // the next second. Bound cleanup so an idle period cannot stall a request.
@@ -20,7 +22,7 @@ const EXPIRE: &str = "
 
 pub async fn claim_proof(
     db: &D1Database,
-    group: &str,
+    group: Option<&str>,
     hash: &str,
     nonce: &str,
     expires_at: i64,
@@ -29,7 +31,7 @@ pub async fn claim_proof(
         nonce.into(),
         (expires_at as f64).into(),
         hash.into(),
-        group.into(),
+        group.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
     ])?;
     let results = db.batch(vec![claim, db.prepare(EXPIRE)]).await?;
     let Some(first) = results.first() else {
@@ -178,6 +180,12 @@ mod tests {
         assert_eq!(claim(&a, "g", now - 1)?, 0);
         assert_eq!(claim(&a, "g", now + 60)?, 1);
         assert_eq!(claim(&a, "g", now + 60)?, 0);
+        // Device-only requests share the same nonce space as group sockets.
+        let for_device =
+            |nonce: &str| db.execute(CLAIM, params![nonce, now + 60, a, Option::<&str>::None]);
+        assert_eq!(for_device("one")?, 0);
+        assert_eq!(for_device("two")?, 1);
+        assert_eq!(db.execute(CLAIM, params!["two", now + 60, a, "g"])?, 0);
         assert_eq!(claim(&b, "g", now + 60)?, 1);
         db.execute(
             "INSERT INTO used_proofs VALUES (?, 'old', unixepoch()-1)",

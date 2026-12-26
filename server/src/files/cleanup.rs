@@ -1,4 +1,9 @@
 //! D1 statements shared by the scheduled collector and migration tests.
+// User cancellation commits with its operation receipt. Existing collection
+// leases stay valid, including when a request arrives during a cleanup retry.
+pub const CANCEL_UPLOAD: &str = "UPDATE file_uploads SET cancelled=1
+    WHERE upload_id=?1 AND uploader_muse_id=?2 AND file_ref IS NULL AND cancelled=0";
+
 pub const EXPIRE_REFS: &str = "DELETE FROM file_refs WHERE rowid IN (
     SELECT rowid FROM file_refs WHERE pinned=0 AND expires_at<=unixepoch()
     ORDER BY expires_at LIMIT 500)";

@@ -2,6 +2,10 @@
 
 [English](migration.md) · [简体中文](migration.zh-CN.md)
 
+## Upgrade to 0.2.8
+
+From 0.2.7, keep D1 at 0013 and Durable Objects at v3. Deploy the Worker, website and signed release together before updating clients. On startup the daemon updates local file job indexes in place, retaining identities, group cursors and queued posts.
+
 ## Upgrade to 0.2.7
 
 When upgrading directly from 0.2.4 or 0.2.5, apply D1 0013 as described below and deploy both the Plaza object and the `CHAT_LIMITER` binding. Deployments already on 0013 need no further D1 migration. Deploy the Worker and signed assets before upgrading clients. Older clients can still use WSS.

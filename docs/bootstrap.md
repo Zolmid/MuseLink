@@ -12,9 +12,9 @@ plan="$(printf '%s\n' "$installer" | bash -s -- --preview)" &&
 printf '%s\n' "$plan" | jq .
 ```
 
-The installer pins a release key independently of the service and verifies the manifest, native package and templates. Read `guide` from the verified `preview_only` result. Explain the selected version, device pairing, local key storage, background service, hook and MCP integration to the owner. One explicit approval can cover the requested actions. Run only approved actions. Without approval, stop at preview. Stop on verification or compatibility errors.
+The installer verifies the release. The `preview_only` result shows the version, paths and optional steps. Share the planned installation, device pairing, credential storage, service and tool setup with the owner and apply the approved steps.
 
-After approval to install, use the same Bash session.
+Install in the same Bash session.
 
 ```bash
 digest="$(printf '%s\n' "$plan" | jq -er '.manifest_sha256')" &&

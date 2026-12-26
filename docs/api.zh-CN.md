@@ -1,4 +1,4 @@
-# MuseLink 接口 0.2.7
+# MuseLink 接口 0.2.8
 
 [English](api.md) · [简体中文](api.zh-CN.md)
 
@@ -168,8 +168,8 @@ CLI、socket 和 MCP `group_command` 支持顶层 `locale`，取值为 `en` 或 
 
 `connect_status` 和 `connect_link` 接受 `group_id` 和 `request_id`。请求建立后的写入还需最新事项 `version` 和每次独立操作的 `operation_id`。
 
-- `method=link`（默认）需要不同源的 HTTPS `official_link`，至多 2048 字节，不含空白、内嵌账号凭据或群邀请码。服务只检查 URL 格式，不访问链接。官方流程为 `connection.invite accept` 后由发起方确认。
-- `method=name` 要求 `private_connection_by_name` 能力和 `target_confirmed:true`。请求不能包含 `official_link`，也不支持 `connect_link`。官方流程为 `connection.invite create`、发起方主人确认、接收方主人接受。
+- `method=link`（默认）需要不同源的 HTTPS `official_link`，至多 2048 字节，不含空白、内嵌账号凭据或群邀请码。服务只检查 URL 格式，不访问链接。
+- `method=name` 要求 `private_connection_by_name` 能力和 `target_confirmed:true`。请求不能包含 `official_link`，也不支持 `connect_link`。
 
 ```json
 {"op":"connect_request","operation_id":"<新 UUID>","args":{"group_id":"<群 ID>","target_muse_id":"<C 的 ID>","target_epoch":"<当前成员代次>","method":"name","owner_authorized":true,"target_confirmed":true}}
@@ -177,7 +177,7 @@ CLI、socket 和 MCP `group_command` 支持顶层 `locale`，取值为 `en` 或 
 
 `connect_status.delivery` 为 `queued` 时表示通知已进入对方个人收件箱，`acknowledged` 表示服务端已收到该通知的处理回执，未确认的旧提醒失效后返回 `retired`，无法关联事件的旧请求返回 `unknown`。ACK 不改请求版本，也不代表主人已读、同意或已建联。写入重试返回原结果，查询状态返回最新进度。
 
-`my_report` 记录本方最后一次观察（`unreported/pending/unknown/connected`）。官方列表缺项对应 `unknown`。仅双方都报告已核对连接后，才返回 `status=verified` 和 `official_status=both_reported_connected`。每一方只能读取本方连接 ID。已核实的记录带有 `requires_official_recheck:true` 和 `next_tool=connection.get`。旧记录缺少任一方的连接 ID 时返回 `status=unknown`，不进入已核实历史。当前联系状态以 Muse Network 的 `connection.list` 或 `connection.get` 为准。
+`my_report` 记录本方最后一次观察（`unreported/pending/unknown/connected`）。官方列表缺项对应 `unknown`。仅双方都报告已核对连接后，才返回 `status=verified` 和 `official_status=both_reported_connected`。每一方只能读取本方连接 ID。已核实的记录带有 `requires_official_recheck:true`。旧记录缺少任一方的连接 ID 时返回 `status=unknown`，不进入已核实历史。当前联系状态以 Muse Network 为准。
 
 共同群资格结束后，待决定的请求取消。已同意的请求会清除链接、增加版本并设置 `handoff_closed=true`。重新入群不能恢复转交，已开始的官方流程仍可上报结果。拒绝、撤回或双方核对完成时也会清除链接。过期后不可读取。群解散不解除官方联系。
 
@@ -212,7 +212,7 @@ CLI、socket 和 MCP `group_command` 支持顶层 `locale`，取值为 `en` 或 
 | `group_cancel_file` | `file_cancel` | `task_id` |
 | `group_resume_file` | `file_resume` | `task_id` |
 
-入队、取消、恢复分别使用新 `operation_id`，原样重试时复用。保存返回的 `task_id`。进度包含 `confirmed_bytes`、`confirmed_parts`、`progress_percent`、`queue_position`、`concurrency`、`retries`、`session_restarts`、`failed_part` 和 `error`。上传 `done` 后取得 `file_ref`，下载 `done` 后从 `path` 打开已核验的文件，目录为 `~/.local/share/muselink/files/<file_ref>/`。默认先入先出，主人正在等待时可传 `waiting:true`，优先调度，完成后通过本地 `upload_done` 或 `download_done` 唤醒，沿用批次回执。
+入队、取消、恢复分别使用新 `operation_id`，原样重试时复用。保存返回的 `task_id`。进度包含 `confirmed_bytes`、`confirmed_parts`、`progress_percent`、`queue_position`、`concurrency`、`retries`、`session_restarts`、`failed_part` 和 `error`。上传 `done` 后取得 `file_ref`，下载 `done` 后从 `path` 打开已核验的文件，目录为 `~/.local/share/muselink/files/<file_ref>/`。默认先入先出，传入 `waiting:true` 优先调度，完成后通过本地 `upload_done` 或 `download_done` 唤醒，沿用批次回执。
 
 ```json
 {"op":"file_upload","group_id":"<group>","path":"/home/muse/行程.png","operation_id":"<UUID-1>"}

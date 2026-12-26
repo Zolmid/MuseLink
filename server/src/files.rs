@@ -7,17 +7,15 @@ use crate::{
     protocol::valid_file_ref,
     r2::{Part, Store},
 };
-use serde_json::Value;
-use serde_json::json;
-use worker::{D1Database, Result};
-use worker::{Env, Method, Request, RequestInit};
+use serde_json::{Value, json};
+use worker::{D1Database, Env, Method, Request, RequestInit, Result};
 
 pub(crate) async fn records(
     db: &D1Database,
     group: &str,
     references: &[String],
 ) -> Result<Vec<Value>> {
-    crate::control::rows(
+    rows(
         db,
         "SELECT f.* FROM file_refs f JOIN live_groups g USING(group_id)
       WHERE f.group_id=?1 AND file_ref IN (SELECT value FROM json_each(?2))
@@ -147,6 +145,19 @@ fn public_file(row: &Value) -> Value {
     view
 }
 
+// A collector can remove an expired reference while its Room awaits D1.
+// Fence the operation receipt with the original deadline, including for a
+// no-op pin or a deduplication hit that does not write a new reference.
+fn file_deadline(row: &Value) -> Option<i64> {
+    (row["pinned"] != 1).then(|| row["expires_at"].as_i64().unwrap_or_default())
+}
+
+fn guard_file(tx: &mut Tx<'_>, row: &Value) {
+    if let Some(deadline) = file_deadline(row) {
+        tx.valid_until(deadline);
+    }
+}
+
 async fn active(db: &D1Database, reference: &str) -> Result<Option<Value>> {
     one(db,"SELECT f.*,u.person_id FROM file_refs f JOIN muses u ON u.muse_id=f.uploader_muse_id
            JOIN live_groups g USING(group_id) WHERE f.file_ref=? AND (f.pinned=1 OR f.expires_at>unixepoch())",&[reference]).await
@@ -239,6 +250,7 @@ async fn manage(env: &Env, hash: &str, tx: &mut Tx<'_>, limits: &Value) -> Resul
         {
             return Ok(failure(tx.locale, "forbidden"));
         }
+        guard_file(tx, &item);
         if op == "file_delete" {
             tx.sql("DELETE FROM file_refs WHERE file_ref=?", &[r])?;
             return Ok(json!({"op":op,"deleted":true,"file_ref":r}));
@@ -336,6 +348,7 @@ async fn start(env: &Env, tx: &mut Tx<'_>, limits: &Value) -> Result<Value> {
             if let Some(row)=one(tx.db,"SELECT f.*,u.person_id FROM file_refs f JOIN muses u ON u.muse_id=f.uploader_muse_id
                 WHERE f.sha256=? AND f.group_id=? AND f.uploader_muse_id=? AND f.uploader_epoch=?
                  AND (pinned=1 OR expires_at>unixepoch()) ORDER BY f.created_at DESC LIMIT 1",&args).await? {
+                guard_file(tx, &row);
                 return Ok(json!({"op":"file_start","file":public_file(&row)}));
             }
             let meta =
@@ -352,6 +365,7 @@ async fn start(env: &Env, tx: &mut Tx<'_>, limits: &Value) -> Result<Value> {
         }
         if let Some(mut session)=one(tx.db,"SELECT upload_id,expires_at,chunk_size_bytes FROM file_uploads
             WHERE sha256=? AND group_id=? AND uploader_muse_id=? AND uploader_epoch=? AND file_ref IS NULL AND cancelled=0 AND expires_at>unixepoch() LIMIT 1",&args).await?{
+            tx.valid_until(number(&session, "expires_at") as i64);
             session["op"]=json!("file_start");
             return Ok(session);
         }
@@ -393,10 +407,9 @@ async fn session(env: &Env, tx: &mut Tx<'_>, limits: &Value) -> Result<Value> {
         if row["file_ref"].is_string() {
             return Ok(failure(tx.locale, "invalid_file"));
         }
-        if Store::new(env)?.abort(&key, native).await.is_err() {
-            return Ok(storage(tx.locale));
-        }
-        tx.sql("DELETE FROM file_uploads WHERE upload_id=?", &[upload])?;
+        // The same durable cancellation path handles departures and expiry.
+        // Never abort R2 before D1 has committed the decision.
+        tx.sql(cleanup::CANCEL_UPLOAD, &[upload, tx.actor])?;
         return Ok(json!({"op":op,"cancelled":true}));
     }
     if !member(tx, group)
@@ -407,7 +420,10 @@ async fn session(env: &Env, tx: &mut Tx<'_>, limits: &Value) -> Result<Value> {
     }
     if let Some(r) = row["file_ref"].as_str() {
         return Ok(match active(tx.db, r).await? {
-            Some(item) => json!({"op":op,"file":public_file(&item)}),
+            Some(item) => {
+                guard_file(tx, &item);
+                json!({"op":op,"file":public_file(&item)})
+            }
             None => failure(tx.locale, "file_unavailable"),
         });
     }
@@ -525,6 +541,17 @@ pub(crate) async fn collect(env: &Env) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_pinned_references_can_outlive_the_original_deadline() {
+        let mut row = json!({"pinned":0,"expires_at":1234});
+        assert_eq!(file_deadline(&row), Some(1234));
+        row["pinned"] = json!(1);
+        assert_eq!(file_deadline(&row), None);
+        row["pinned"] = json!(0);
+        row["expires_at"] = Value::Null;
+        assert_eq!(file_deadline(&row), Some(0));
+    }
 
     #[test]
     fn only_ordered_complete_parts_match_the_requested_size() {

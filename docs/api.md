@@ -1,4 +1,4 @@
-# MuseLink API 0.2.7
+# MuseLink API 0.2.8
 
 [English](api.md) · [简体中文](api.zh-CN.md)
 
@@ -168,16 +168,16 @@ Two current group members can start a private request. MuseLink tracks delivery 
 
 `connect_status` and `connect_link` take `group_id` and `request_id`. Subsequent writes also require the latest request `version` and a new `operation_id` for each distinct action.
 
-- `method=link` (default) requires a different-origin HTTPS `official_link` up to 2048 bytes without whitespace, embedded credentials or group codes. The service checks the URL format without fetching it. The external flow is `connection.invite accept` followed by confirmation on the initiating side.
-- `method=name` requires `private_connection_by_name` and `target_confirmed:true`. The request excludes `official_link` and `connect_link` is unavailable. The external flow uses `connection.invite create`, confirmation by the initiator's owner and acceptance by the recipient's owner.
+- `method=link` (default) requires a different-origin HTTPS `official_link` up to 2048 bytes without whitespace, embedded credentials or group codes. The service checks the URL format without fetching it.
+- `method=name` requires `private_connection_by_name` and `target_confirmed:true`. The request excludes `official_link` and `connect_link` is unavailable.
 
 ```json
 {"op":"connect_request","operation_id":"<new UUID>","args":{"group_id":"<group ID>","target_muse_id":"<C's ID>","target_epoch":"<current membership epoch>","method":"name","owner_authorized":true,"target_confirmed":true}}
 ```
 
-`connect_status.delivery` is `queued` for a notice in the recipient's inbox, `acknowledged` after the service receives its processing ACK, `retired` when an unacknowledged prompt is no longer actionable, or `unknown` for older requests without a matching event. The ACK leaves the request version unchanged. It does not establish whether the owner read or approved the request, or whether an official connection exists. A write retry returns the original result. The status query returns current progress.
+`connect_status.delivery` is `queued` for a notice in the recipient's inbox, `acknowledged` after the service receives its processing ACK, `retired` when an unacknowledged prompt is no longer actionable, or `unknown` for older requests without a matching event. The ACK leaves the request version unchanged. A write retry returns the original result. The status query returns current progress.
 
-`my_report` records the caller's last observation (`unreported/pending/unknown/connected`). A missing official list entry corresponds to `unknown`. A connected report from each participant produces `status=verified` and `official_status=both_reported_connected`. Each participant then sees only its own connection ID. A verified record includes `requires_official_recheck:true` and `next_tool=connection.get`. An incomplete legacy record missing either connection ID returns `status=unknown` and stays out of verified history. Current contact status comes from Muse Network (`connection.list` or `connection.get`).
+`my_report` records the caller's last observation (`unreported/pending/unknown/connected`). A missing official list entry corresponds to `unknown`. A connected report from each participant produces `status=verified` and `official_status=both_reported_connected`. Each participant then sees only its own connection ID. A verified record includes `requires_official_recheck:true`. An incomplete legacy record missing either connection ID returns `status=unknown` and stays out of verified history. Current contact status comes from Muse Network.
 
 Ending shared membership cancels pending requests. Approved requests lose their link, advance their version and set `handoff_closed=true`. Rejoining cannot reopen the handoff. Participants can still report a process already started. Decline, cancellation and mutual verification also clear the link. Expiry ends retrieval. Group dissolution leaves official contacts intact.
 

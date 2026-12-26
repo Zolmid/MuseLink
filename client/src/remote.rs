@@ -1,10 +1,10 @@
 mod chat;
 
-use crate::messages::Msg;
 use crate::{
     command::Op,
     inbox::{Inbox, Snapshot},
 };
+use crate::{http, messages::Msg};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use muselink_auth::{
@@ -125,11 +125,7 @@ fn base_url(address: &str) -> Result<Url> {
 impl Remote {
     fn transport(address: &str, token: &str, db: Inbox) -> Result<Self> {
         let server = Server::new(address, token)?;
-        let http = Client::builder()
-            .timeout(IO_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .build()?;
+        let http = http::client(IO_TIMEOUT).build()?;
         Ok(Self {
             server,
             http,
@@ -397,11 +393,18 @@ impl Remote {
         // Another command may have observed a revoked device while this
         // directory or its recovery heads were still in flight.
         ensure!(revision == routes.revision, "directory invalidated");
-        self.db.reconcile(snapshot, heads).await?;
+        let changed_windows = self.db.reconcile(snapshot, heads).await?;
         let active = routes.active.get_or_insert_with(HashMap::new);
         active.retain(|id, subscription| {
             directory.get(id) == Some(&subscription.epoch) && !subscription.task.is_finished()
         });
+        // A deadline can pause a nonempty FIFO without changing membership.
+        // An existing drain then needs a signal when the deadline changes.
+        for group in changed_windows {
+            if let Some(subscription) = active.get(&group) {
+                subscription.mailbox.wake.notify_one();
+            }
+        }
         for (group, epoch) in directory {
             active
                 .entry(group.clone())
@@ -495,7 +498,7 @@ impl Remote {
             self.suspend().await;
             let _ = self.sync().await;
         }
-        let body = response.error_for_status()?.json::<Value>().await?;
+        let body = Server::json(response).await?;
         ensure!(body["members"].is_array(), "missing members");
         Ok(json!({"op":"members","members":body["members"]}))
     }
@@ -567,23 +570,24 @@ impl Server {
     async fn decode(response: reqwest::Response) -> Result<Value> {
         if response.status().as_u16() == 429 {
             let mut reply = error("rate_limited", Msg::CommandRate.text());
-            if let Some(seconds) = crate::files::retry_after(response.headers()) {
+            if let Some(seconds) = http::retry_after(response.headers()) {
                 reply["retry_after"] = json!(seconds);
             }
             return Ok(reply);
         }
-        let mut response = response.error_for_status()?;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            ensure!(
-                bytes.len() + chunk.len() <= 2 * 1024 * 1024,
-                Msg::ResponseSize.text()
-            );
-            bytes.extend_from_slice(&chunk);
-        }
-        let reply: Value = serde_json::from_slice(&bytes)?;
+        let reply = Self::json(response).await?;
         ensure!(reply["op"].is_string(), Msg::CommandResponse.text());
         Ok(reply)
+    }
+
+    async fn json(response: reqwest::Response) -> Result<Value> {
+        let bytes = http::read_body(
+            response.error_for_status()?,
+            2 * 1024 * 1024,
+            Msg::ResponseSize,
+        )
+        .await?;
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     fn new(address: &str, token: &str) -> Result<Self> {

@@ -3,7 +3,7 @@ use crate::daemon::{read_config, read_token};
 use crate::messages::Msg;
 use anyhow::{Context, Result, bail, ensure};
 use muselink_auth::DeviceKey;
-use reqwest::{Client, Url};
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -279,10 +279,7 @@ pub async fn run(path: &str, owner_approved: bool) -> Result<()> {
         &Uuid::new_v4().to_string(),
         &request,
     );
-    let mut response = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .timeout(Duration::from_secs(20))
+    let response = crate::http::client(Duration::from_secs(20))
         .build()?
         .post(format!("{origin}{ENDPOINT}"))
         .header("Accept-Language", crate::language::tag())
@@ -298,14 +295,7 @@ pub async fn run(path: &str, owner_approved: bool) -> Result<()> {
         Msg::EnrollmentFailed.text(),
         response.status().as_u16()
     );
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        ensure!(
-            bytes.len() + chunk.len() <= 8192,
-            Msg::EnrollmentSize.text()
-        );
-        bytes.extend_from_slice(&chunk);
-    }
+    let bytes = crate::http::read_body(response, 8192, Msg::EnrollmentSize).await?;
     let reply = serde_json::from_slice(&bytes)
         .map_err(|_| anyhow::anyhow!(Msg::EnrollmentResponse.text()))?;
     println!("{}", validate(reply, &origin, &key)?);

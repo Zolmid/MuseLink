@@ -5,9 +5,18 @@ use crate::messages::Msg;
 use serde_json::{Value, json};
 use worker::{Result, Url};
 
+// Use the current_connection partial index. Leaving a group ends the private
+// handoff but does not change an official result reported by either Muse.
+const CLOSE_HANDOFF: &str = "UPDATE connections SET
+    status=CASE WHEN status='pending' THEN 'cancelled' ELSE status END,
+    link=NULL, handoff_closed=CASE WHEN status='official' THEN 1 ELSE handoff_closed END,
+    version=version+1
+    WHERE group_id=?1 AND status IN ('pending','official')
+      AND (status='pending' OR handoff_closed=0)
+      AND (?2='' OR initiator=?2 OR target_muse_id=?2)";
+
 pub fn cleanup(tx: &mut Tx<'_>, departing: Option<&str>) -> Result<()> {
-    tx.sql("UPDATE connections SET link=NULL,handoff_closed=1,version=version+1 WHERE group_id=?1 AND status='official' AND handoff_closed=0 AND (?2='' OR initiator=?2 OR target_muse_id=?2)",&[tx.group,departing.unwrap_or_default()])?;
-    tx.sql("UPDATE connections SET status='cancelled',link=NULL,version=version+1 WHERE group_id=?1 AND status='pending' AND (?2='' OR initiator=?2 OR target_muse_id=?2)",&[tx.group,departing.unwrap_or_default()])
+    tx.sql(CLOSE_HANDOFF, &[tx.group, departing.unwrap_or_default()])
 }
 fn forbidden() -> Value {
     err("forbidden", Msg::PrivateRequest)
@@ -29,8 +38,12 @@ pub(crate) const PENDING_DECISIONS: &str = "SELECT c.request_id AS item_id
 
 fn official_link(s: &str, origin: &str) -> bool {
     s.len() <= 2048
-        && !s.contains("ML-")
-        && !s.chars().any(char::is_whitespace)
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+        // An opaque official ID can contain the letters "ML-". Only a
+        // complete group code is MuseLink admission material.
+        && !s.to_ascii_uppercase()
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .any(crate::admission::is_invite_code)
         && Url::parse(s).is_ok_and(|url| {
             url.scheme() == "https"
                 && url.host_str().is_some()
@@ -114,7 +127,7 @@ fn view(row: &Value, actor: &str, at: i64) -> Value {
     let mut value = json!({"request_id":row["request_id"],"group_id":row["group_id"],"version":row["version"],"status":status,
         "method":row["method"],"side":if initiator{"initiator"}else{"recipient"},
         "peer_muse_id":row[if initiator{"target_muse_id"}else{"initiator"}],"expires_at":row["expires_at"],
-        "official_status":"unverified","message":Msg::Unconfirmed.en()});
+        "official_status":"unverified"});
     let own_report = &row[if initiator { "a_state" } else { "c_state" }];
     value["my_report"] = if own_report == "connected" && !confirmed(row, initiator) {
         json!("unknown")
@@ -122,36 +135,16 @@ fn view(row: &Value, actor: &str, at: i64) -> Value {
         own_report.clone()
     };
     if status == "official" {
-        value["next_tool"] = json!("connection.list");
         value["handoff_closed"] = json!(group_closed || row["handoff_closed"] == 1);
-        // A missing entry on a later official check does not mean the
-        // initiator still needs to send an invitation.
-        if row["method"] == "name"
-            && value["handoff_closed"] == false
-            && row["a_state"] == "unreported"
-            && row["c_state"] == "unreported"
-        {
-            value["message"] = if initiator {
-                json!(Msg::NameReady.en())
-            } else {
-                json!(Msg::NamePending.en())
-            };
-        }
-        if value["my_report"] == "pending" {
-            value["message"] = json!(Msg::OfficialPending.en());
-        }
     }
     if status == "verified" {
         value["requires_official_recheck"] = json!(true);
         let Some(mut contact) = matched_contact(row, actor) else {
             value["status"] = json!("unknown");
-            value["next_tool"] = json!("connection.list");
             return value;
         };
         value["official_status"] = json!("both_reported_connected");
-        value["next_tool"] = json!("connection.get");
         value["official_connection_id"] = contact["official_connection_id"].take();
-        value["message"] = json!(Msg::Connected.en());
     }
     value
 }
@@ -191,8 +184,7 @@ pub async fn history(tx: &Tx<'_>) -> Result<Value> {
         .collect();
     Ok(
         json!({"op":"connect_history","items":items,"next_after_id":next,
-        "requires_official_recheck":true, "next_tool":"connection.list",
-        "message":Msg::ConnectionHistory.en()}),
+        "requires_official_recheck":true}),
     )
 }
 
@@ -271,7 +263,6 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
             return Ok(forbidden());
         }
         result["official_link"] = row["link"].clone();
-        result["next_tool"] = json!("connection.invite accept");
         return Ok(result);
     }
     if result["version"] != b["version"]
@@ -287,16 +278,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
             if !sender && row["status"] == "pending" && b["owner_authorized"] == true =>
         {
             match b["approve"].as_bool() {
-                Some(true) if peer_epoch(tx, &peer).await?.is_some() => {
-                    if row["method"] == "link" {
-                        result["next_tool"] = json!("connection.invite accept");
-                        result["retrieve_with"] = json!("connect_link");
-                    } else {
-                        result["next_tool"] = json!("connection.list");
-                        result["message"] = json!(Msg::Accepted.en());
-                    }
-                    "official"
-                }
+                Some(true) if peer_epoch(tx, &peer).await?.is_some() => "official",
                 Some(false) => "declined",
                 _ => return Ok(forbidden()),
             }
@@ -329,11 +311,6 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
                 &[if established { connection } else { "" }, reported, rid],
             )?;
             result["my_report"] = json!(reported);
-            result["message"] = if reported == "pending" {
-                json!(Msg::OfficialPending.en())
-            } else {
-                json!(Msg::Unconfirmed.en())
-            };
             if established && confirmed(&row, !sender) {
                 "verified"
             } else {
@@ -353,8 +330,6 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
     if status == "verified" {
         result["requires_official_recheck"] = json!(true);
         result["official_status"] = json!("both_reported_connected");
-        result["next_tool"] = json!("connection.get");
-        result["message"] = json!(Msg::ConnectionId.en());
     }
     Ok(result)
 }
@@ -381,7 +356,7 @@ mod tests {
                 let visible = view(&incomplete, actor, 1);
                 assert_eq!(visible["status"], "unknown");
                 assert_eq!(visible["official_status"], "unverified");
-                assert_eq!(visible["next_tool"], "connection.list");
+                assert!(visible.get("next_tool").is_none());
                 assert!(visible.get("official_connection_id").is_none());
             }
         }
@@ -399,7 +374,7 @@ mod tests {
         let current = view(&row, "a", 49);
         assert_eq!(current["status"], "official");
         assert_eq!(current["handoff_closed"], true);
-        assert_eq!(current["message"], Msg::Unconfirmed.en());
+        assert_eq!(current["official_status"], "unverified");
         row["status"] = json!("verified");
         row["a_state"] = json!("connected");
         row["c_state"] = json!("connected");
@@ -408,7 +383,7 @@ mod tests {
         let history = view(&row, "a", 51);
         assert_eq!(history["requires_official_recheck"], true);
         assert_eq!(history["official_connection_id"], "own");
-        assert_eq!(history["next_tool"], "connection.get");
+        assert!(history.get("next_tool").is_none());
     }
 
     #[test]
@@ -418,22 +393,22 @@ mod tests {
             "status":"official","expires_at":50,"handoff_closed":0,
             "a_state":"unreported","c_state":"unreported"
         });
-        assert_eq!(view(&row, "a", 49)["message"], Msg::NameReady.en());
-        assert_eq!(view(&row, "c", 49)["message"], Msg::NamePending.en());
         for (actor, key) in [("a", "a_state"), ("c", "c_state")] {
-            for state in ["pending", "unknown", "connected"] {
+            for state in ["unreported", "pending", "unknown", "connected"] {
                 row[key] = json!(state);
                 for side in ["a", "c"] {
                     let current = view(&row, side, 49);
                     assert_eq!(current["status"], "official");
                     assert_eq!(current["official_status"], "unverified");
-                    assert_eq!(current["next_tool"], "connection.list");
-                    let expected = if side == actor && state == "pending" {
-                        Msg::OfficialPending
+                    assert!(current.get("next_tool").is_none());
+                    let expected = if side != actor {
+                        "unreported"
+                    } else if state == "connected" {
+                        "unknown"
                     } else {
-                        Msg::Unconfirmed
+                        state
                     };
-                    assert_eq!(current["message"], expected.en());
+                    assert_eq!(current["my_report"], expected);
                 }
             }
             row[key] = json!("unreported");
@@ -451,13 +426,72 @@ mod tests {
             "https://official.invalid/pair/example",
             origin
         ));
+        assert!(official_link(
+            "https://official.invalid/ML-invitation",
+            origin
+        ));
         for bad in [
             "https://groups.invalid/join#ML-abc",
+            "https://official.invalid/pair#ml-01234-01234-01234-01234",
+            "https://official.invalid/pair?join=ML-01234-01234-01234-01234",
             "ML-abc",
             "http://official.invalid/x",
             "https://user@official.invalid/pair",
         ] {
             assert!(!official_link(bad, origin));
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn leaving_closes_only_the_members_open_handoffs_once() -> rusqlite::Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        for migration in [
+            include_str!("../migrations/0001_directory.sql"),
+            include_str!("../migrations/0004_self_service.sql"),
+            include_str!("../migrations/0008_connection_method.sql"),
+        ] {
+            db.execute_batch(migration)?;
+        }
+        db.execute_batch(
+            "INSERT INTO chat_groups(group_id,group_name) VALUES('g','Group'),('h','Other');
+            INSERT INTO connections(request_id,group_id,initiator,target_muse_id,status,link,expires_at)
+            VALUES ('1','g','a','b','pending','one',300),('2','g','c','a','official','two',300),
+                   ('3','g','c','b','pending','three',300),('4','h','a','b','pending','four',300),
+                   ('5','g','a','c','verified',NULL,300);"
+        )?;
+        let affected = ["g", "a"];
+        let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {CLOSE_HANDOFF}"))?;
+        assert!(
+            plan.query_map(affected, |r| r.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .iter()
+                .any(|d| d.contains("current_connection"))
+        );
+        assert_eq!(db.execute(CLOSE_HANDOFF, affected)?, 2);
+        assert_eq!(db.execute(CLOSE_HANDOFF, affected)?, 0);
+        let mut rows = db.prepare("SELECT status,handoff_closed,version,link IS NULL FROM connections ORDER BY request_id")?;
+        let actual = rows
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, bool>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            actual,
+            [
+                ("cancelled".into(), 0, 2, true),
+                ("official".into(), 1, 2, true),
+                ("pending".into(), 0, 1, false),
+                ("pending".into(), 0, 1, false),
+                ("verified".into(), 0, 1, true),
+            ]
+        );
+        assert_eq!(db.execute(CLOSE_HANDOFF, ["g", ""])?, 1);
+        Ok(())
     }
 }

@@ -39,7 +39,7 @@ pub(super) struct Mailbox {
     // Register and retire waiters under the same lock as queue insertion and
     // deletion. A caller retrying during completion cannot miss its receipt.
     waiters: Mutex<Receipts>,
-    wake: Notify,
+    pub(super) wake: Notify,
 }
 
 struct Chat {
@@ -215,16 +215,14 @@ impl Chat {
         let _slot = self.budget.pulls.acquire().await?;
         self.budget.pace_pull().await;
         let since = self.db.cursor(&self.group).await?;
-        let mut reply = self
+        let reply = self
             .request(json!({"op":"chat_pull","group_id":self.group,
             "epoch":self.epoch,"since_seq":since}))
             .await?;
-        let more = validate_page(&reply, &self.group, &self.epoch, since)?;
-        for row in reply["messages"].as_array_mut().expect("validated page") {
-            self.db
-                .enqueue_live(&self.group, &self.epoch, row.take())
-                .await?;
-        }
+        let (messages, more) = validate_page(reply, &self.group, &self.epoch, since)?;
+        self.db
+            .enqueue_page(&self.group, &self.epoch, messages)
+            .await?;
         Ok(more)
     }
 
@@ -348,14 +346,19 @@ fn definitive(reply: &Value, frame: &Value) -> bool {
     }
 }
 
-fn validate_page(reply: &Value, group: &str, epoch: &str, since: i64) -> Result<bool> {
+fn validate_page(
+    mut reply: Value,
+    group: &str,
+    epoch: &str,
+    since: i64,
+) -> Result<(Vec<Value>, bool)> {
     ensure!(
         reply["op"] == "chat_pull" && reply["group_id"] == group && reply["epoch"] == epoch,
         "chat page scope"
     );
-    let rows = reply["messages"]
-        .as_array()
-        .context("missing chat messages")?;
+    let Value::Array(rows) = reply["messages"].take() else {
+        bail!("missing chat messages");
+    };
     let more = reply["has_more"]
         .as_bool()
         .context("missing chat continuation")?;
@@ -364,7 +367,7 @@ fn validate_page(reply: &Value, group: &str, epoch: &str, since: i64) -> Result<
         "invalid chat page"
     );
     let mut seq = since;
-    for row in rows {
+    for row in &rows {
         seq = seq.checked_add(1).context("chat sequence overflow")?;
         ensure!(
             row["group_id"] == group
@@ -376,7 +379,7 @@ fn validate_page(reply: &Value, group: &str, epoch: &str, since: i64) -> Result<
         );
     }
     ensure!(reply["next_seq"] == seq, "invalid chat cursor");
-    Ok(more)
+    Ok((rows, more))
 }
 
 #[cfg(test)]
@@ -400,7 +403,10 @@ mod tests {
 
     #[test]
     fn pull_checks_every_row_before_advancing() {
-        assert!(!validate_page(&page(), "g", "e", 0).unwrap());
+        assert_eq!(
+            validate_page(page(), "g", "e", 0).unwrap(),
+            (vec![row(1)], false)
+        );
         for (pointer, value) in [
             ("/group_id", json!("h")),
             ("/epoch", json!("old")),
@@ -414,13 +420,13 @@ mod tests {
         ] {
             let mut broken = page();
             *broken.pointer_mut(pointer).unwrap() = value;
-            assert!(validate_page(&broken, "g", "e", 0).is_err(), "{pointer}");
+            assert!(validate_page(broken, "g", "e", 0).is_err(), "{pointer}");
         }
         let mut empty = page();
         empty["messages"] = json!([]);
         empty["next_seq"] = json!(0);
         empty["has_more"] = json!(true);
-        assert!(validate_page(&empty, "g", "e", 0).is_err());
+        assert!(validate_page(empty, "g", "e", 0).is_err());
     }
 
     #[test]
@@ -456,6 +462,13 @@ mod tests {
         }
     }
 
+    fn snapshot(window: Value) -> Result<Snapshot> {
+        Ok(serde_json::from_value(json!({
+            "muse_id":"m","groups":[{"group_id":"g","group_name":"name","epoch":"e",
+            "live_after":0,"notify":"all","small_group":window}],"events":[],"more":false
+        }))?)
+    }
+
     async fn subscription(listener: &TcpListener) -> Result<Remote> {
         let db = Inbox::open(std::path::Path::new(":memory:"))?;
         let remote = Remote::new(
@@ -467,15 +480,61 @@ mod tests {
         remote
             .install(
                 0,
-                serde_json::from_value(json!({
-                    "muse_id":"m","groups":[{"group_id":"g","group_name":"name","epoch":"e",
-                    "live_after":0,"notify":"all"}],"events":[],"more":false
-                }))?,
+                snapshot(Value::Null)?,
                 HashMap::new(),
                 HashMap::from([("g".into(), "e".into())]),
             )
             .await?;
         Ok(remote)
+    }
+
+    #[tokio::test]
+    async fn cleared_deadline_wakes_paused_posts_without_a_new_send() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let remote = Remote::new(
+            &format!("ws://{}", listener.local_addr()?),
+            &"01".repeat(32),
+            Inbox::open(std::path::Path::new(":memory:"))?,
+        )
+        .await?;
+        let directory = HashMap::from([("g".into(), "e".into())]);
+        remote
+            .db
+            .reconcile(snapshot(Value::Null)?, HashMap::new())
+            .await?;
+        let post = json!({"type":"post","client_msg_id":"paused","text":"hello"});
+        assert!(remote.db.queue_post("g", "e", &post).await?.is_none());
+        let expired = snapshot(json!({"cycle_id":"cycle","dissolve_at":1}))?;
+        remote
+            .install(0, expired, HashMap::new(), directory.clone())
+            .await?;
+
+        timeout(Duration::from_secs(5), async {
+            let mut ws = accept_async(listener.accept().await?.0).await?;
+            let session = Uuid::new_v4().to_string();
+            ws.send(Message::text(
+                json!({"type":"challenge","session_id":session}).to_string(),
+            ))
+            .await?;
+            ws.next().await.context("resume")??;
+            ws.send(Message::text(json!({"type":"ready","seq":0}).to_string()))
+                .await?;
+            assert!(remote.db.next_post("g", "e").await?.is_none());
+            remote
+                .install(0, snapshot(Value::Null)?, HashMap::new(), directory)
+                .await?;
+            let sent = ws.next().await.context("paused post")??;
+            assert_eq!(
+                sent.to_text()?,
+                remote
+                    .server
+                    .key
+                    .sign_frame("g", &session, 2, &post.to_string())
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
     }
 
     // Simulate a socket that accepts the signed post but never sends its

@@ -69,10 +69,10 @@ pub(crate) fn render_create(answer: &mut Value, locale: Locale) {
     let days = &answer["file_limits"]["default_ttl_days"];
     let text = match locale {
         Locale::Zh => format!(
-            "群已创建，最多 {capacity} 人。连续 5 天少于 3 人会自动解散，提前 3 天提醒全体成员。请在 {at} 前达到 3 人。满 3 人停止计时，再次不足时重新计时。单个文件最大 {size}，默认保留 {days} 天。"
+            "群已创建，最多 {capacity} 人。连续 5 天不足 3 人会自动解散，提前 3 天提醒。当前截止时间为 {at}。满 3 人停止计时，再次不足时重新计时。单个文件最大 {size}，默认保留 {days} 天。"
         ),
         Locale::En => format!(
-            "Group created for up to {capacity} members. Groups below 3 members for 5 consecutive days dissolve automatically. Everyone gets 3 days’ notice. Reach 3 members before {at} to cancel the countdown. A later drop below 3 starts a fresh countdown. Files can be up to {size} each and stay for {days} days by default."
+            "Group created for up to {capacity} members. After 5 consecutive days below 3 members, the group dissolves with 3 days’ notice. The current deadline is {at}. Reaching 3 members cancels the countdown. A later drop starts a new one. Files up to {size} stay for {days} days by default."
         ),
     };
     answer["text"] = json!(text);
@@ -87,10 +87,10 @@ pub(crate) fn render_event(event: &mut Value, locale: Locale) {
             };
             match locale {
                 Locale::Zh => format!(
-                    "「{name}」不足 3 人。请尽快邀请成员，在 {at} 前达到并维持至少 3 人，否则群聊将自动解散。"
+                    "「{name}」目前不足 3 人，将于 {at} 自动解散。在此之前满 3 人即可停止倒计时。"
                 ),
                 Locale::En => format!(
-                    "“{name}” has fewer than 3 members. Invite others to reach and maintain at least 3 members before {at} or the group will dissolve automatically."
+                    "“{name}” has fewer than 3 members and will dissolve at {at}. Reaching 3 members before then cancels the countdown."
                 ),
             }
         }

@@ -1,29 +1,16 @@
 //! Signed commands on the metadata channel. A separate HTTP client sends
 //! only presigned requests to R2. Never persist URLs or return them to MCP.
 use super::*;
+use crate::http::retry_after;
 use reqwest::{
     Response, Url,
-    header::{CONTENT_LENGTH, CONTENT_RANGE, ETAG, HeaderMap, RANGE, RETRY_AFTER},
+    header::{CONTENT_LENGTH, CONTENT_RANGE, ETAG, RANGE},
 };
 use std::{collections::HashMap, io::SeekFrom, os::unix::fs::FileExt};
 use tokio::{
     fs::File,
     io::{AsyncSeekExt, AsyncWriteExt},
 };
-
-pub(crate) fn retry_after(headers: &HeaderMap) -> Option<u64> {
-    let v = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
-    if let Ok(n) = v.parse::<u64>() {
-        return Some(n);
-    }
-    let dt = httpdate::parse_http_date(v).ok()?;
-    Some(
-        dt.duration_since(SystemTime::now())
-            .unwrap_or_default()
-            .as_secs()
-            .saturating_add(1),
-    )
-}
 
 fn network(err: reqwest::Error) -> Fault {
     Fault::retry(
@@ -72,7 +59,7 @@ fn endpoint(input: &str, local: bool) -> Transfer<Url> {
     Ok(url)
 }
 
-async fn response(response: Response, expiry: u64) -> Transfer<Response> {
+fn response(response: Response, expiry: u64) -> Transfer<Response> {
     let code = response.status().as_u16();
     match code {
         200..=299 => Ok(response),
@@ -247,7 +234,7 @@ impl Files {
                     .send()
                     .await
                     .map_err(network)?;
-                let res = response(res, part.expires).await?;
+                let res = response(res, part.expires)?;
                 let etag = res
                     .headers()
                     .get(ETAG)
@@ -266,7 +253,7 @@ impl Files {
                     .send()
                     .await
                     .map_err(network)?;
-                let mut res = response(res, part.expires).await?;
+                let mut res = response(res, part.expires)?;
                 let expected = format!("bytes {range}/{}", t.size);
                 if res.status().as_u16() != 206
                     || res
@@ -316,18 +303,6 @@ mod tests {
         assert_eq!(task.range(1921)?, (15 * 1024 * 1024 * 1024, 1));
         assert!(task.range(1922).is_err());
         assert!(task.range(0).is_err());
-        Ok(())
-    }
-    #[test]
-    fn parses_seconds_and_http_date_retry_after() -> Result<()> {
-        let mut headers = HeaderMap::new();
-        headers.insert(RETRY_AFTER, "31".parse()?);
-        assert_eq!(retry_after(&headers), Some(31));
-        headers.insert(
-            RETRY_AFTER,
-            httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(60)).parse()?,
-        );
-        assert!((59..=61).contains(&retry_after(&headers).unwrap()));
         Ok(())
     }
 }

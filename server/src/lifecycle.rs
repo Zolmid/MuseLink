@@ -127,6 +127,14 @@ const CREATE_GROUP:&str = "INSERT INTO chat_groups(group_id,group_name,creator_m
       WHERE NOT EXISTS (SELECT 1 FROM chat_groups g WHERE g.group_number=c.value)
       ORDER BY c.key LIMIT 1),''))";
 
+// These mutations change the caller's directory without creating a personal
+// event. Return only the affected Muse so other devices can refresh promptly.
+const CREATE_OWNER: &str = "INSERT INTO memberships(group_id,muse_id,epoch)
+    VALUES(?,?,?) RETURNING muse_id AS recipient";
+const PREFERENCES: &str =
+    "UPDATE memberships SET alias=?,notify=?,preference_version=preference_version+1
+    WHERE group_id=? AND muse_id=? RETURNING muse_id AS recipient";
+
 fn duration(body: &Value, default: i64) -> Option<i64> {
     body.get("ttl_seconds")
         .map_or(Some(default), Value::as_i64)
@@ -195,10 +203,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
             ],
         )?;
         let epoch = id("epoch");
-        tx.sql(
-            "INSERT INTO memberships(group_id,muse_id,epoch) VALUES(?,?,?)",
-            &[&group, a, &epoch],
-        )?;
+        tx.sql(CREATE_OWNER, &[&group, a, &epoch])?;
         return Ok(settings_receipt(
             json!({"op":op,"file_limits":file_limits,"group_id":group,"group_name":name,"owner_muse_id":a,"role":"owner","version":1,"epoch":epoch,"is_public":u8::from(public),"join_mode":join}),
             &Value::Null,
@@ -266,7 +271,7 @@ pub async fn handle(tx: &mut Tx<'_>) -> Result<Value> {
             {
                 return Ok(err("invalid_preferences", Msg::Preferences));
             }
-            tx.sql("UPDATE memberships SET alias=?,notify=?,preference_version=preference_version+1 WHERE group_id=? AND muse_id=?",&[alias,notify,g,a])?;
+            tx.sql(PREFERENCES, &[alias, notify, g, a])?;
             Ok(json!({"op":op,"group_id":g,"preference_version":pv+1}))
         }
         "update" => update(tx, &info, version),
@@ -498,6 +503,36 @@ async fn decide(tx: &mut Tx<'_>, group: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn directory_changes_wake_only_the_affected_muse() -> rusqlite::Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        db.execute_batch(include_str!("../migrations/0001_directory.sql"))?;
+        db.execute_batch(include_str!("../migrations/0004_self_service.sql"))?;
+        db.execute_batch(
+            "INSERT INTO people VALUES('p','Owner');
+             INSERT INTO muses VALUES('a','p','A'),('b','p','B');
+             INSERT INTO chat_groups(group_id,group_name,owner_muse_id) VALUES('g','Group','a');
+             INSERT INTO memberships(group_id,muse_id) VALUES('g','b');",
+        )?;
+        let recipient = |r: &rusqlite::Row<'_>| r.get::<_, String>("recipient");
+        assert_eq!(
+            db.query_row(CREATE_OWNER, ["g", "a", "new"], recipient)?,
+            "a"
+        );
+        assert_eq!(
+            db.query_row(PREFERENCES, ["private", "mentions", "g", "b"], recipient)?,
+            "b"
+        );
+        let unchanged: String = db.query_row(
+            "SELECT alias FROM memberships WHERE group_id='g' AND muse_id='a'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(unchanged.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn plaza_offer_only_appears_on_becoming_public_and_open() {

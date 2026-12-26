@@ -216,7 +216,6 @@ impl Files {
                 t.retry_at = 0;
             }
         } else if e.code == "upload_expired" && t.generation < 3 {
-            self.clear_parts(t).await?;
             clear_session(t);
             return self.save(t).await;
         } else if e.retryable && t.pauses < if e.part.is_some() { 1 } else { 8 } {
@@ -329,14 +328,14 @@ impl Files {
             }
             let reply = self.start_upload(t).await?;
             if let Some(file) = reply.get("file") {
-                return self.finish(t, file).await;
+                return self.finish(t, file, None).await;
             }
         }
         let mut reply = self
             .control(json!({"op":"file_parts","upload_id":t.upload_id}))
             .await?;
         if let Some(file) = reply.get("file") {
-            return self.finish(t, file).await;
+            return self.finish(t, file, None).await;
         }
         if reply["status"] != "verifying" && reply["status"] != "uploaded" {
             if reply["chunk_size_bytes"].as_u64() != Some(t.chunk_size_bytes)
@@ -376,10 +375,10 @@ impl Files {
             t.retry_at = now() + 2;
             return self.save(t).await;
         }
-        self.finish(t, &reply["file"]).await
+        self.finish(t, &reply["file"], None).await
     }
 
-    async fn finish(&self, t: &mut Task, file: &Value) -> Transfer<()> {
+    async fn finish(&self, t: &mut Task, file: &Value, staged: Option<PathBuf>) -> Transfer<()> {
         if file["sha256"] != t.sha256 || file["size"] != t.size {
             return Err(Fault::new("hash_mismatch"));
         }
@@ -394,7 +393,7 @@ impl Files {
         t.file = Some(file.clone());
         t.status = "done".into();
         t.reset_errors();
-        self.save(t).await
+        self.persist(t, staged).await
     }
 
     async fn download_info(&self, t: &Task) -> Transfer<Value> {
@@ -454,7 +453,7 @@ impl Files {
             let (actual, mime) = hash(&t.path).await?;
             if actual == sha {
                 t.detected_mime = mime;
-                return self.finish(t, file).await;
+                return self.finish(t, file, None).await;
             }
         }
         if !existing(&tmp).await? {
@@ -492,12 +491,7 @@ impl Files {
         {
             return Err(protocol());
         }
-        if self.cancelled(t).await? {
-            return Err(Fault::new("cancelled"));
-        }
-        fs::rename(&tmp, &t.path).await?;
-        File::open(&dir).await?.sync_all().await?;
-        self.finish(t, &current["file"]).await
+        self.finish(t, &current["file"], Some(tmp)).await
     }
 
     async fn transfer(

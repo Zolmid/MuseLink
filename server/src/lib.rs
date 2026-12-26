@@ -31,6 +31,44 @@ fn digest(bytes: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+// The public endpoints share one transport check. Loopback HTTP is used by
+// local Workers and the daemon integration suite.
+fn valid_transport(url: &Url) -> bool {
+    url.scheme() == "https"
+        || url.scheme() == "http"
+            && match url.host() {
+                Some(url::Host::Domain("localhost")) => true,
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                _ => false,
+            }
+}
+
+fn websocket_upgrade(req: &Request) -> Result<bool> {
+    Ok(req
+        .headers()
+        .get("Upgrade")?
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket")))
+}
+
+fn bounded(req: &Request, max: usize) -> Result<bool> {
+    Ok(req
+        .headers()
+        .get("Content-Length")?
+        .and_then(|s| s.parse::<usize>().ok())
+        .is_some_and(|n| (1..=max).contains(&n)))
+}
+
+fn form_body(req: &Request, max: usize) -> Result<bool> {
+    Ok(bounded(req, max)?
+        && req.headers().get("Content-Type")?.is_some_and(|s| {
+            s.split(';').next().is_some_and(|mime| {
+                mime.trim()
+                    .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+            })
+        }))
+}
+
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _: Context) -> Result<Response> {
     let locale = locale::Locale::from_request(&req);
@@ -76,20 +114,20 @@ async fn route(req: Request, env: Env, locale: locale::Locale) -> Result<Respons
         return Response::error(locale.pick("Too many requests", "请求过于频繁"), 429);
     }
     if path == "/v1/enroll" || path.starts_with("/register/") {
-        return enrollment::handle(req, &env, &ip).await;
+        return enrollment::handle(req, &env, &ip, locale).await;
     }
     if path == "/admin" || path.starts_with("/admin/") {
-        return admin::handle(req, env).await;
+        return admin::handle(req, env, locale).await;
     }
 
     if matches!(path.as_str(), "/v1/plaza" | "/v1/plaza/live") {
         return plaza::serve(req, &env, locale).await;
     }
     if path == "/v1/watch" {
-        return watch::subscribe(req, &env).await;
+        return watch::subscribe(req, &env, locale).await;
     }
     if matches!(path.as_str(), "/v1/command" | "/v1/chat") {
-        return control::command(req, &env).await;
+        return control::command(req, &env, locale).await;
     }
     if path == "/join" && matches!(req.method(), Method::Get | Method::Head) {
         return site::page(locale, true, req.method() == Method::Head);
@@ -99,26 +137,14 @@ async fn route(req: Request, env: Env, locale: locale::Locale) -> Result<Respons
         return Response::error(locale.pick("Not found", "页面不存在"), 404);
     };
     let url = req.url()?;
-    let local_http = url.scheme() == "http"
-        && match url.host() {
-            Some(url::Host::Domain("localhost")) => true,
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-            _ => false,
-        };
     if req.method() != Method::Get
         || !valid_group(group)
         || url.query().is_some()
-        || !(url.scheme() == "https" || local_http)
+        || !valid_transport(&url)
     {
         return Response::error(locale.pick("Invalid request", "请求无效"), 400);
     }
-    if *endpoint == "subscribe"
-        && !req
-            .headers()
-            .get("Upgrade")?
-            .is_some_and(|s| s.eq_ignore_ascii_case("websocket"))
-    {
+    if *endpoint == "subscribe" && !websocket_upgrade(&req)? {
         return Response::error(
             locale.pick("WebSocket upgrade required", "此接口需要 WebSocket 连接"),
             426,
@@ -126,7 +152,7 @@ async fn route(req: Request, env: Env, locale: locale::Locale) -> Result<Respons
     }
     let auth = req.headers().get("Authorization")?.unwrap_or_default();
     let origin = url.origin().ascii_serialization();
-    let now = (Date::now().as_millis() / 1000) as i64;
+    let now = control::now();
     let Some(proof) = auth
         .strip_prefix("MuseLink ")
         .and_then(|wire| muselink_auth::verify_http(wire, &origin, &path, now))
@@ -141,7 +167,7 @@ async fn route(req: Request, env: Env, locale: locale::Locale) -> Result<Respons
     };
     let hash = digest(proof.public_key.as_bytes());
     let db = env.d1("DB")?;
-    if !claim_proof(&db, group, &hash, &proof.nonce, proof.expires_at).await? {
+    if !claim_proof(&db, Some(group), &hash, &proof.nonce, proof.expires_at).await? {
         return Response::error(locale.pick("Forbidden", "无访问权限"), 403);
     }
     if *endpoint == "members" {
@@ -173,5 +199,29 @@ async fn maintain(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
         }
     } else if small_groups::sweep(&env).await.is_err() {
         console_error!("Small group maintenance will retry on the next schedule");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_and_local_transports_are_consistent_across_endpoints() {
+        for endpoint in [
+            "https://chat.example",
+            "http://127.0.0.1:8787",
+            "http://[::1]",
+            "http://localhost",
+        ] {
+            assert!(valid_transport(&Url::parse(endpoint).unwrap()));
+        }
+        for endpoint in [
+            "http://chat.example",
+            "http://localhost.example",
+            "ftp://localhost",
+        ] {
+            assert!(!valid_transport(&Url::parse(endpoint).unwrap()));
+        }
     }
 }

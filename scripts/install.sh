@@ -90,15 +90,18 @@ version="$(jq -er --arg origin "$service" --arg fp "$fp" '
 root="$HOME/.local/lib/muselink"
 bin="$HOME/.local/bin"
 conf="$HOME/.config/muselink"
-current=""
-if [[ -L "$root/current" ]]; then
-    current="$(readlink "$root/current")"
-    [[ "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Invalid local version" "本地版本号无效"
-    jq -en --arg a "$current" --arg b "$version" \
-        '($a|split(".")|map(tonumber)) <= ($b|split(".")|map(tonumber))' >/dev/null || fail "Older release $version" "发行版本 $version 低于当前版本"
-elif [[ -e "$root/current" ]]; then
-    fail "Unexpected path $root/current" "当前安装路径异常 $root/current"
-fi
+read_current() {
+    current=""
+    if [[ -L "$root/current" ]]; then
+        current="$(readlink "$root/current")"
+        [[ "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Invalid local version" "本地版本号无效"
+        jq -en --arg a "$current" --arg b "$version" \
+            '($a|split(".")|map(tonumber)) <= ($b|split(".")|map(tonumber))' >/dev/null || fail "Older release $version" "发行版本 $version 低于当前版本"
+    elif [[ -e "$root/current" ]]; then
+        fail "Unexpected path $root/current" "当前安装路径异常 $root/current"
+    fi
+}
+read_current
 report() {
     jq -cn --arg status "$1" --arg installed "$2" --arg available "$version" \
         '{status:$status,installed:($installed|if .=="" then null else . end),available:$available}'
@@ -157,13 +160,17 @@ if [[ "$action" == --preview ]]; then
           actions_performed:[]}' manifest.json
     exit 0
 fi
-mkdir -p "$root" "$bin" "$conf" "$HOME/.local/share/muselink"
+command -v flock >/dev/null || fail "Missing flock" "缺少 flock"
+mkdir -p "$root"
+# A newer install may have finished while this one was downloading.
+exec 9<"$root"
+flock 9
+read_current
+[[ ! -d "$bin/muselink-update" ]] || fail "Unexpected updater directory" "更新器路径被目录占用"
+mkdir -p "$bin" "$conf" "$HOME/.local/share/muselink"
 chmod 700 "$conf" "$HOME/.local/share/muselink"
 stage="$(mktemp -d "$root/.install.XXXXXXXX")"
-replace() {
-    if [[ "$(uname -s)" == Darwin ]]; then mv -fh "$1" "$2"
-    else mv -Tf "$1" "$2"; fi
-}
+replace() { mv -Tf "$1" "$2"; }
 mv "$bundle" "$stage/release"
 mv mcp.local.json "$stage/release/mcp.local.json"
 chmod 755 "$stage/release/hook.sh"
@@ -190,9 +197,15 @@ fi
 ln -s "$version" "$stage/current"
 ln -s "$root/current/muselink" "$stage/muselink"
 install -m 755 "$self" "$stage/muselink-update"
-replace "$stage/current" "$root/current"
-replace "$stage/muselink" "$bin/muselink"
 replace "$stage/muselink-update" "$bin/muselink-update"
+if [[ -z "$current" ]]; then
+    replace "$stage/current" "$root/current"
+    replace "$stage/muselink" "$bin/muselink"
+else
+    # Keep the running release selected until both entry points are ready.
+    replace "$stage/muselink" "$bin/muselink"
+    replace "$stage/current" "$root/current"
+fi
 if [[ "$current" == "$version" ]]; then report current "$version"
 elif [[ -z "$current" ]]; then report installed "$version"
 else report upgraded "$version"; fi

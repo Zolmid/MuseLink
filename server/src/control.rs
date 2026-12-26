@@ -83,7 +83,7 @@ impl<'a> Tx<'a> {
         self.receipt = Some(receipt)
     }
     pub fn valid_until(&mut self, until: i64) {
-        self.deadline = Some(until)
+        self.deadline = Some(self.deadline.map_or(until, |prior| prior.min(until)));
     }
     pub fn event(&mut self, recipient: &str, subtype: &str, detail: Value) -> Result<()> {
         self.event_with_id(&id("evt"), recipient, subtype, detail)
@@ -126,16 +126,6 @@ impl<'a> Tx<'a> {
     }
 }
 
-const CLAIM: &str = "INSERT OR IGNORE INTO used_proofs(public_key_hash,nonce,expires_at)
-    SELECT token_hash,?2,?3 FROM devices WHERE token_hash=?1
-        AND revoked_at IS NULL AND CAST(?3 AS INTEGER)>=unixepoch()";
-
-pub async fn claim(db: &D1Database, hash: &str, nonce: &str, expiry: i64) -> Result<bool> {
-    let claim = stmt(db, CLAIM, &[hash, nonce, &expiry.to_string()])?;
-    let result=db.batch(vec![claim,db.prepare("DELETE FROM used_proofs WHERE rowid IN (SELECT rowid FROM used_proofs WHERE expires_at<unixepoch() LIMIT 128)")]).await?;
-    Ok(result[0].meta()?.and_then(|m| m.changes) == Some(1))
-}
-
 // Signed bytes include the locale. Strip this display preference only after
 // verification, before hashing the business operation for idempotent retries.
 fn command_locale(body: &mut Value, fallback: Locale) -> Locale {
@@ -151,23 +141,15 @@ fn chat_op(op: &str) -> bool {
 
 // A signed POST covers the exact endpoint and bytes. Use the same nonce
 // ledger for both request families, but keep their dispatch and quotas separate.
-pub async fn command(mut req: Request, env: &Env) -> Result<Response> {
-    let locale = Locale::from_request(&req);
+pub async fn command(mut req: Request, env: &Env, locale: Locale) -> Result<Response> {
     let url = req.url()?;
-    let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
-    if req.method() != Method::Post || url.query().is_some() || (url.scheme() != "https" && !local)
-    {
+    if req.method() != Method::Post || url.query().is_some() || !crate::valid_transport(&url) {
         return Msg::CommandTarget.http(locale, 400);
     }
     let chat = url.path() == "/v1/chat";
     // The nested post itself still has the same 64 KiB limit as a WSS frame.
     let limit = crate::protocol::MAX_FRAME + if chat { 4096 } else { 0 };
-    if !req
-        .headers()
-        .get("Content-Length")?
-        .and_then(|s| s.parse::<usize>().ok())
-        .is_some_and(|n| (1..=limit).contains(&n))
-    {
+    if !crate::bounded(&req, limit)? {
         return Msg::BodyLength.http(locale, 413);
     }
     let bytes = req.bytes().await?;
@@ -184,7 +166,7 @@ pub async fn command(mut req: Request, env: &Env) -> Result<Response> {
     };
     let hash = digest(proof.public_key);
     let db = env.d1("DB")?;
-    if !claim(&db, &hash, &proof.nonce, proof.expires_at).await? {
+    if !crate::directory::claim_proof(&db, None, &hash, &proof.nonce, proof.expires_at).await? {
         return Msg::Inactive.http(locale, 403);
     }
     let Ok(mut body) = serde_json::from_slice::<Value>(&bytes) else {
@@ -462,7 +444,7 @@ pub async fn in_room(
             return Err(e);
         }
     };
-    if op == "create" {
+    let answer = if op == "create" {
         let rows = committed
             .last()
             .ok_or_else(|| Error::RustError("Missing create batch".into()))?
@@ -470,8 +452,10 @@ pub async fn in_room(
         let row = rows
             .first()
             .ok_or_else(|| Error::RustError("Missing group receipt".into()))?;
-        return Ok(serde_json::from_str(field(row, "response"))?);
-    }
+        serde_json::from_str(field(row, "response"))?
+    } else {
+        answer
+    };
     // Only successful commits that change a listed group wake the public feed.
     // Replayed receipts and unrelated private activity never reach Plaza.
     if tx.plaza_changed
@@ -486,12 +470,12 @@ pub async fn in_room(
 async fn signal_recipients(env: &Env, db: &D1Database, committed: Vec<D1Result>) {
     // RETURNING observes the exact recipients of committed events, including
     // those removed or excluded from the group after the mutation.
-    let mut recipients = Vec::new();
+    let mut recipients = BTreeSet::new();
     for result in committed {
         if let Ok(rows) = result.results::<Value>() {
             for row in rows {
                 if let Some(muse) = row["recipient"].as_str() {
-                    recipients.push(muse.to_string());
+                    recipients.insert(muse.to_string());
                 }
             }
         }
@@ -732,6 +716,7 @@ async fn read(tx: &Tx<'_>) -> Result<Value> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod transport_tests {
     use super::*;
+    use crate::directory::CLAIM;
     use muselink_auth::{DeviceKey, verify_post};
     use rusqlite::{Connection, params};
 
@@ -763,20 +748,14 @@ mod transport_tests {
         assert!(
             verify_post(&proof, origin, "/v1/chat", now, body.to_string().as_bytes()).is_none()
         );
-        assert_eq!(
-            db.execute(CLAIM, params![hash, verified.nonce, verified.expires_at])?,
-            1
-        );
-        assert_eq!(
-            db.execute(CLAIM, params![hash, verified.nonce, verified.expires_at])?,
-            0
-        );
-        assert_eq!(db.execute(CLAIM, params![hash, "expired", now - 1])?, 0);
+        let claim = |nonce: &str, expiry: i64| {
+            db.execute(CLAIM, params![nonce, expiry, hash, Option::<&str>::None])
+        };
+        assert_eq!(claim(&verified.nonce, verified.expires_at)?, 1);
+        assert_eq!(claim(&verified.nonce, verified.expires_at)?, 0);
+        assert_eq!(claim("expired", now - 1)?, 0);
         db.execute("UPDATE devices SET revoked_at=unixepoch()", [])?;
-        assert_eq!(
-            db.execute(CLAIM, params![hash, "fresh", verified.expires_at])?,
-            0
-        );
+        assert_eq!(claim("fresh", verified.expires_at)?, 0);
         Ok(())
     }
 }

@@ -27,8 +27,8 @@ macro_rules! catalog {
 catalog! {
 
     // Operations and history
-    GroupLookup => "Use one valid group_id, group_number or query.", "请提供有效的群 ID、群号或查询文字，三选一。";
-    GroupNumber => "Use a valid public group number.", "请使用有效的公开群号。";
+    GroupLookup => "Expected one of group_id, group_number or query.", "群 ID、群号或查询文字只能提供一项。";
+    GroupNumber => "Invalid public group number.", "公开群号无效。";
     GroupRequired => "A stable group_id is required", "缺少有效的 group_id";
     ReusedOperation => "This operation_id was already used for another request", "此 operation_id 已用于另一项请求";
     Revoked => "Device inactive", "设备未激活或已撤销";
@@ -38,13 +38,13 @@ catalog! {
     EventIds => "Expected 1 to 50 event IDs", "需提供 1 至 50 个事件 ID";
     NegativeCursor => "Expected a non-negative cursor", "游标不能为负数";
     NotMember => "Current membership required", "仅当前群成员可访问";
-    StaleMembership => "Refresh your membership", "请刷新群成员信息";
+    StaleMembership => "Group membership changed", "群成员身份已变化";
     HistoryArguments => "Use limit 1–50 and before_seq, or a single msg_id", "请使用 1 至 50 的 limit 和 before_seq，或单独指定 msg_id";
     InvisibleMessage => "Message not visible here", "当前无法查看这条消息";
     LargeMessage => "Read the item by msg_id", "请使用 msg_id 单独读取";
 
     // Group settings
-    Outdated => "Refresh the group or pending item before proceeding", "请刷新群资料或待办";
+    Outdated => "Group or pending item changed", "群资料或待办已变化";
     Denied => "Current membership and permission required", "需要群成员身份和对应权限";
     GroupName => "Expected a group name of 1–128 characters", "群名长度为 1 至 128 个字符";
     CurrentMember => "Choose another current member by muse_id", "请用 muse_id 选择另一位当前群成员";
@@ -53,7 +53,7 @@ catalog! {
     TransferFirst => "Transfer ownership or dissolve the group first", "群主退出前需移交或解散群聊";
     TargetMissing => "Missing target_muse_id", "缺少 target_muse_id";
     TransferTtl => "Transfer must expire within one day", "移交有效期最长为一天";
-    PendingTransfer => "Cancel the current transfer first", "请先取消当前移交";
+    PendingTransfer => "A transfer is already pending", "已有待处理的群主移交";
     ConfirmTtl => "Confirmation expires within 120 seconds", "确认凭据有效期最长为 120 秒";
     Dissolve => "Disbanding ends access to messages for all members and invalidates pending invitations and requests.", "解散后全员失去读写和补拉权限，未决邀请和审批失效。";
     SettingTypes => "Check setting types", "群设置字段类型有误";
@@ -61,17 +61,17 @@ catalog! {
     ConfirmHistory => "All retained history will be visible to future members. Set confirm_history after review.", "之后加入的成员可查看全部保留历史，确认时设置 confirm_history。";
     PlazaListed => "Set listed to true or false.", "listed 请使用 true 或 false。";
     PlazaIneligible => "Only public groups with open admission can appear in the Group Plaza.", "只有公开免验证的群聊可以上架群聊广场。";
-    ConfirmPlaza => "Set owner_authorized to true once you and your owner agree to list the group.", "和主人商量好上架后，将 owner_authorized 设为 true。";
-    PlazaOffer => "This public group is open to everyone. Would you and your owner like to list it in the MuseLink Group Plaza?", "这个群已公开，加入无需验证。和主人商量一下，要把它放到 MuseLink 官网的群聊广场吗？";
+    ConfirmPlaza => "Listing requires owner_authorized to be true.", "上架需确认 owner_authorized 为 true。";
+    PlazaOffer => "This group is public and open. Would you and your owner like to list it in the MuseLink Group Plaza?", "这个群已公开，加入无需验证。你和主人想把它放到 MuseLink 群聊广场吗？";
 
     // Invitations
     InvalidInvite => "Check the invitation and recipient or ask for a new invitation.", "请核对邀请和接收者，或向邀请人索取新邀请";
-    StaleItem => "This item changed, expired or was handled. Refresh pending items.", "事项已变化、过期或已处理，请刷新待办";
+    StaleItem => "This item changed, expired or was handled.", "事项已变化、过期或已处理";
     NoGroupAccess => "Access denied or group unavailable", "无权限或群不可用";
-    InviteUsed => "This invitation has been used. Check your groups or request a new invitation.", "此邀请的名额已用完，请查看我的群或向邀请人索取新邀请";
-    InviteExpired => "This invitation expired. Request a new invitation.", "此邀请已过期，请向邀请人索取新邀请";
-    InviteRevoked => "This invitation was revoked. Request a new invitation.", "此邀请已撤销，请向邀请人索取新邀请";
-    InviteDeclined => "This invitation was declined. Request a new invitation to join.", "已拒绝此邀请，如需入群请索取新邀请";
+    InviteUsed => "This invitation has been used.", "邀请名额已用完";
+    InviteExpired => "This invitation expired.", "邀请已过期";
+    InviteRevoked => "This invitation was revoked.", "邀请已撤销";
+    InviteDeclined => "This invitation was declined.", "邀请已被拒绝";
     OriginalCode => "Use the original code or request a new one with invite_reissue.", "请使用原响应中的短码，丢失时可用 invite_reissue 重新签发";
     InviteTarget => "Set target_muse_id for a recipient or omit it for a shareable invitation.", "请使用 target_muse_id 指定接收者，创建转发邀请时省略该字段";
     InviteTtl => "ttl_seconds must be between 1 and 86400", "ttl_seconds 须在 1 到 86400 之间";
@@ -83,25 +83,21 @@ catalog! {
     Decision => "Choose whether to approve or decline.", "请明确批准或拒绝";
     Reissue => "The inviter can use invite_reissue to get a shareable invitation.", "邀请人可用 invite_reissue 领取转发文案";
     JoinPublic => "Confirm membership in this public group.", "请确认加入公开群";
-    GroupFull => "The group is full. Contact the group owner.", "群已满，请联系群主";
+    GroupFull => "The group is full.", "群已满";
     Reason => "Use one line of up to 240 characters for the reason.", "申请理由请使用 240 字以内的单行文字";
-    AlreadyPending => "Withdraw the existing application first.", "请先撤回此前申请";
+    AlreadyPending => "An application is already pending.", "已有待处理的入群申请";
     NoPlaces => "The group is full. Approval is unavailable.", "群已满，暂不能批准";
 
     // Private connections
     PrivateRequest => "Private request unavailable", "私人请求不可用";
     Unconfirmed => "Connection awaiting confirmation", "建联状态待确认";
-    NameReady => "Name invitation accepted. Waiting for the initiator to send it.", "已同意按姓名邀请，等待发起方提交。";
-    NamePending => "Waiting for the official invitation from the other party.", "等待对方发出官方邀请。";
     OfficialPending => "The official invitation was pending at the last check.", "上次查询时官方邀请仍在等待。";
     Connected => "Both parties confirmed the connection.", "双方已确认建联。";
     Identifiers => "Expected stable non-empty identifiers", "请提供有效且非空的 ID";
     ConnectionHistory => "Previously confirmed connections.", "已确认的建联历史。";
-    RefreshRoster => "Refresh the group roster and confirm the target", "请刷新群成员列表并确认目标";
-    PendingConnection => "Check the existing request", "已有待处理的建联请求";
-    RefreshStatus => "Refresh connect_status", "请重新查询 connect_status";
-    Accepted => "Request accepted. Waiting for the official invitation.", "已同意对接，等待官方邀请。";
-    ConnectionId => "Both parties confirmed. Get your connection ID with connect_status.", "双方已核对，使用 connect_status 读取自己的连接 ID";
+    RefreshRoster => "The selected membership changed.", "所选成员的入群身份已变化";
+    PendingConnection => "A connection request is already pending.", "已有待处理的建联请求";
+    RefreshStatus => "Connection request changed.", "建联请求已变化。";
 
     // HTTP
     CommandTarget => "Invalid command target", "命令请求地址或方法无效";
@@ -175,10 +171,38 @@ fn translate(record: &mut Value, field: &str, locale: Locale) {
 // arbitrary JSON, including history, user names, quotes and attachments.
 pub fn render(answer: &mut Value, locale: Locale) {
     match answer.get("op").and_then(Value::as_str) {
+        Some("error") => translate(answer, "message", locale),
         Some(
-            "error" | "connect_status" | "connect_link" | "connect_history" | "connect_report"
-            | "connect_cancel" | "connect_decide",
-        ) => translate(answer, "message", locale),
+            "connect_request" | "connect_status" | "connect_link" | "connect_history"
+            | "connect_report" | "connect_cancel" | "connect_decide",
+        ) => {
+            // Older operation receipts included tool names and instructions.
+            // Render from the observed state for both fresh and replayed replies.
+            let message = if answer["op"] == "connect_history" {
+                Some(Msg::ConnectionHistory)
+            } else if answer["official_status"] == "both_reported_connected" {
+                Some(Msg::Connected)
+            } else if answer["status"] == "official" && answer["my_report"] == "pending" {
+                Some(Msg::OfficialPending)
+            } else if answer["official_status"] == "unverified"
+                && matches!(
+                    answer["status"].as_str(),
+                    Some("pending" | "official" | "unknown")
+                )
+            {
+                Some(Msg::Unconfirmed)
+            } else {
+                None
+            };
+            if let Some(fields) = answer.as_object_mut() {
+                fields.remove("next_tool");
+                fields.remove("retrieve_with");
+                fields.remove("message");
+                if let Some(msg) = message {
+                    fields.insert("message".into(), Value::String(msg.text(locale).into()));
+                }
+            }
+        }
         Some("invite_create" | "invite_reissue" | "invite_decide") => {
             translate(answer, "next", locale)
         }
@@ -216,6 +240,28 @@ pub fn render(answer: &mut Value, locale: Locale) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn legacy_connection_receipts_render_only_the_observed_state() {
+        let mut approved = json!({"op":"connect_decide","request_id":"id","status":"official",
+            "official_status":"unverified","version":2,"method":"link","next_tool":"old",
+            "retrieve_with":"connect_link","message":"obsolete directions"});
+        render(&mut approved, Locale::Zh);
+        assert_eq!(
+            approved,
+            json!({"op":"connect_decide","request_id":"id","status":"official",
+            "official_status":"unverified","version":2,"method":"link","message":Msg::Unconfirmed.text(Locale::Zh)})
+        );
+        let mut reported = json!({"op":"connect_report","status":"verified","next_tool":"old",
+            "official_status":"both_reported_connected","message":"obsolete directions"});
+        render(&mut reported, Locale::En);
+        assert!(reported.get("next_tool").is_none());
+        assert_eq!(reported["message"], Msg::Connected.en());
+        let mut cancelled =
+            json!({"op":"connect_cancel","status":"cancelled","message":"obsolete directions"});
+        render(&mut cancelled, Locale::En);
+        assert!(cancelled.get("message").is_none());
+    }
 
     #[test]
     fn plaza_offer_follows_the_reader_language_and_preserves_group_limits() {

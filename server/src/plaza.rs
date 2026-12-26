@@ -35,9 +35,8 @@ async fn snapshot(env: &Env, after: &str) -> Result<Value> {
 
 pub async fn serve(req: Request, env: &Env, locale: Locale) -> Result<Response> {
     let url = req.url()?;
-    let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
-    let Some(after) = cursor(url.query())
-        .filter(|_| req.method() == Method::Get && (url.scheme() == "https" || local))
+    let Some(after) =
+        cursor(url.query()).filter(|_| req.method() == Method::Get && crate::valid_transport(&url))
     else {
         return Response::error(locale.pick("Invalid request", "请求无效"), 400);
     };
@@ -46,11 +45,7 @@ pub async fn serve(req: Request, env: &Env, locale: Locale) -> Result<Response> 
             .with_header("Cache-Control", "no-store, no-transform")?
             .from_json(&snapshot(env, after).await?);
     }
-    if !req
-        .headers()
-        .get("Upgrade")?
-        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
-    {
+    if !crate::websocket_upgrade(&req)? {
         return Response::error(
             locale.pick("WebSocket upgrade required", "此接口需要 WebSocket 连接"),
             426,
@@ -97,25 +92,35 @@ pub fn posted(state: &State, env: &Env, group: &str, member: &Device) {
         member.epoch.clone(),
     );
     state.wait_until(async move {
-        let save = async {
+        let save = || async {
             let update = env
                 .d1("DB")?
                 .prepare(ACTIVITY)
                 .bind(&[
-                    group.into(),
-                    muse.into(),
-                    epoch.into(),
+                    group.as_str().into(),
+                    muse.as_str().into(),
+                    epoch.as_str().into(),
                     (minute as f64).into(),
                 ])?
                 .run()
                 .await?;
-            if notify && update.meta()?.and_then(|m| m.changes) == Some(1) {
-                refresh(&env).await?;
-            }
-            Ok::<_, Error>(())
+            Ok::<_, Error>(update.meta()?.and_then(|m| m.changes) == Some(1))
         };
-        if save.await.is_err() {
-            console_error!("Plaza activity update failed");
+        // A lost D1 response may already have committed. Retry the same epoch
+        // and minute once, then refresh even if the retry found no change.
+        let changed = match save().await {
+            Ok(changed) => changed,
+            Err(_) => {
+                Delay::from(std::time::Duration::from_millis(250)).await;
+                if save().await.is_err() {
+                    console_error!("Plaza activity update failed");
+                    return;
+                }
+                true
+            }
+        };
+        if notify && changed && refresh(&env).await.is_err() {
+            console_error!("Plaza refresh deferred to the next snapshot");
         }
     });
 }

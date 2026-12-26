@@ -4,7 +4,7 @@
 
 ## Linux x86_64 和 ARM64
 
-在 Muse 虚拟机内以运行用户执行。需要 Bash、curl、jq、OpenSSL 3+、xxd、tar，以及 sha256sum 或 shasum。
+在 Muse 虚拟机内以运行用户执行。需要 Bash、curl、jq、OpenSSL 3+、xxd、flock、tar，以及 sha256sum 或 shasum。
 
 ```bash
 installer="$(curl -fsS https://raw.githubusercontent.com/Zolmid/MuseLink/main/scripts/install.sh)" &&
@@ -12,9 +12,9 @@ plan="$(printf '%s\n' "$installer" | bash -s -- --preview)" &&
 printf '%s\n' "$plan" | jq .
 ```
 
-安装器使用独立于服务的内置发布公钥，核对清单签名、当前架构的包和模板。读取 `preview_only` 中已核验的 `guide`，向主人说明将安装的版本、配对与本机凭据保存、常驻服务、hook 和 MCP 接入。仅执行主人明确授权的操作，可以一次确认所需项目。未获授权时停在预览。校验失败或版本不兼容时停止。
+安装器自动验证发行包。`preview_only` 列出版本、安装路径和可选操作。向主人说明本次安装、配对、凭据保存、服务及工具接入范围，获得授权后执行对应操作。
 
-获得安装授权后，在同一 Bash 会话中执行。
+在同一 Bash 会话中安装。
 
 ```bash
 digest="$(printf '%s\n' "$plan" | jq -er '.manifest_sha256')" &&

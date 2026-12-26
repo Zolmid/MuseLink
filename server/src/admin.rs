@@ -118,8 +118,7 @@ async fn list(locale: Locale, db: &D1Database) -> Result<Response> {
     )
 }
 
-pub async fn handle(mut req: Request, env: Env) -> Result<Response> {
-    let locale = Locale::from_request(&req);
+pub async fn handle(mut req: Request, env: Env, locale: Locale) -> Result<Response> {
     let submitted = req.method() == Method::Post;
     let error = |code, en, zh| portal::error(locale, submitted, code, en, zh);
     let Ok(secret) = env.secret("ADMIN_TOKEN") else {
@@ -151,16 +150,7 @@ pub async fn handle(mut req: Request, env: Env) -> Result<Response> {
     {
         return error(403, "Access denied", "无权访问");
     }
-    if !req
-        .headers()
-        .get("Content-Length")?
-        .and_then(|v| v.parse::<usize>().ok())
-        .is_some_and(|n| n <= 8192)
-        || !req
-            .headers()
-            .get("Content-Type")?
-            .is_some_and(|v| v.split(';').next() == Some("application/x-www-form-urlencoded"))
-    {
+    if !crate::form_body(&req, 8192)? {
         return error(400, "Invalid form", "表单格式有误");
     }
     let form = req.form_data().await?;

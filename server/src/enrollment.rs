@@ -74,16 +74,7 @@ fn activation_form(
     )
 }
 
-fn bounded(req: &Request, max: usize) -> Result<bool> {
-    Ok(req
-        .headers()
-        .get("Content-Length")?
-        .and_then(|s| s.parse::<usize>().ok())
-        .is_some_and(|n| (1..=max).contains(&n)))
-}
-
-pub async fn handle(req: Request, env: &Env, ip: &str) -> Result<Response> {
-    let locale = Locale::from_request(&req);
+pub async fn handle(req: Request, env: &Env, ip: &str, locale: Locale) -> Result<Response> {
     let api = req.path() == "/v1/enroll";
     let error = |code, en, zh| {
         let message = locale.pick(en, zh);
@@ -168,7 +159,7 @@ async fn propose(
     origin: &str,
     locale: Locale,
 ) -> Result<Response> {
-    if req.method() != Method::Post || !bounded(&req, 2048)? {
+    if req.method() != Method::Post || !crate::bounded(&req, 2048)? {
         return Response::error(
             locale.pick("Expected a signed enrollment request", "需要签名的注册请求"),
             400,
@@ -274,7 +265,7 @@ async fn review(
         return portal::status(
             locale, 410,
             locale.pick("Link no longer active", "此链接已失效"),
-            locale.pick("Ask your Muse to check the registration status.", "请让 Muse 重新查询注册状态。"),
+            locale.pick("Registration is complete or the link has expired.", "注册已完成，或链接已过期。"),
         )
     };
     let key = field(&row, "key_hash");
@@ -295,11 +286,7 @@ async fn review(
     }
     if req.method() != Method::Post
         || req.headers().get("Origin")?.as_deref() != Some(&url.origin().ascii_serialization())
-        || !bounded(&req, 1024)?
-        || !req
-            .headers()
-            .get("Content-Type")?
-            .is_some_and(|s| s.split(';').next() == Some("application/x-www-form-urlencoded"))
+        || !crate::form_body(&req, 1024)?
     {
         return error(403, "Invalid registration form", "注册表单无效");
     }
@@ -351,8 +338,8 @@ async fn review(
                 "注册次数已达上限",
                 &portal::translated(
                     locale,
-                    "Ask your Muse to retry after the next full hour.",
-                    "请在下一个整点后让 Muse 重新申请。",
+                    "Registration reopens at the start of the next hour.",
+                    "下一个整点恢复注册。",
                 ),
             )?
             .with_status(429));
@@ -373,19 +360,7 @@ async fn review(
         }
         return error(503, "Please retry later", "请稍后重试");
     }
-    portal::result(
-        locale,
-        "Device activated",
-        "设备已激活",
-        &format!(
-            "<p>{}</p>",
-            portal::translated(
-                locale,
-                "Return to your Muse to finish setup.",
-                "返回 Muse 继续接入。",
-            )
-        ),
-    )
+    portal::result(locale, "Device activated", "设备已激活", "")
 }
 
 #[cfg(test)]

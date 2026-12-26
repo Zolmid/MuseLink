@@ -6,7 +6,7 @@ use crate::{
     locale::Locale,
     messages::Msg,
 };
-use serde_json::json;
+use std::collections::BTreeSet;
 use worker::*;
 
 const CHANGED: &str = r#"{"type":"changed"}"#;
@@ -85,17 +85,12 @@ impl DurableObject for Watch {
     }
 }
 
-pub async fn subscribe(req: Request, env: &Env) -> Result<Response> {
-    let locale = Locale::from_request(&req);
+pub async fn subscribe(req: Request, env: &Env, locale: Locale) -> Result<Response> {
     let url = req.url()?;
-    let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
     if req.method() != Method::Get
         || url.query().is_some()
-        || (url.scheme() != "https" && !local)
-        || !req
-            .headers()
-            .get("Upgrade")?
-            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+        || !crate::valid_transport(&url)
+        || !crate::websocket_upgrade(&req)?
     {
         return Msg::SignedSocket.http(locale, 400);
     }
@@ -107,7 +102,7 @@ pub async fn subscribe(req: Request, env: &Env) -> Result<Response> {
     };
     let hash = digest(proof.public_key);
     let db = env.d1("DB")?;
-    if !super::control::claim(&db, &hash, &proof.nonce, proof.expires_at).await? {
+    if !crate::directory::claim_proof(&db, None, &hash, &proof.nonce, proof.expires_at).await? {
         return Msg::Inactive.http(locale, 403);
     }
     let mut upgrade = Request::new("https://watch.internal/", Method::Get)?;
@@ -122,11 +117,15 @@ pub async fn subscribe(req: Request, env: &Env) -> Result<Response> {
         .await
 }
 
-pub async fn signal(env: &Env, db: &D1Database, recipients: &[String]) -> Result<()> {
+pub async fn signal(env: &Env, db: &D1Database, recipients: &BTreeSet<String>) -> Result<()> {
     if recipients.is_empty() {
         return Ok(());
     }
-    let devices=rows(db,"SELECT token_hash FROM devices WHERE revoked_at IS NULL AND muse_id IN (SELECT value FROM json_each(?))",&[&json!(recipients).to_string()]).await?;
+    let devices = rows(
+        db,
+        "SELECT token_hash FROM devices WHERE revoked_at IS NULL AND muse_id IN (SELECT value FROM json_each(?))",
+        &[&serde_json::to_string(recipients)?],
+    ).await?;
     notify(
         env,
         devices
@@ -142,7 +141,7 @@ pub async fn notify(env: &Env, devices: Vec<String>) -> Result<()> {
     }
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
-        .with_body(Some(json!(devices).to_string().into()));
+        .with_body(Some(serde_json::to_string(&devices)?.into()));
     let req = Request::new_with_init("https://watch.internal/", &init)?;
     env.durable_object("WATCH")?
         .get_by_name("directory")?

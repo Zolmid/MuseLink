@@ -354,6 +354,38 @@ fn download() -> Value {
 }
 
 #[tokio::test]
+async fn download_publication_rolls_back_on_io_error_and_honors_prior_cancel() -> Result<()> {
+    let f = Fixture::new().await?;
+    let q = f.queue().await?;
+    let mut request = download();
+    request["waiting"] = json!(true);
+    let first = q.dispatch(&request).await.unwrap();
+    let id = first["task_id"].as_str().context("task id")?;
+    let mut task = q
+        .next(Direction::Download)
+        .await?
+        .0
+        .context("queued download")?;
+    task.name = "out.png".into();
+    task.path = f.home.path().join(&task.name);
+    task.status = "done".into();
+    let staged = f.home.path().join(format!(".{id}.part"));
+    let publish = || q.persist(&task, Some(staged.clone()));
+    assert_eq!(publish().await.unwrap_err().code, "local_io");
+    assert_eq!(q.dispatch(&request).await.unwrap()["status"], "queued");
+    assert_eq!(q.db.count(None).await?, 0);
+
+    std::fs::write(&staged, DATA)?;
+    let cancel = json!({"op":"file_cancel","operation_id":"cancel","task_id":id});
+    assert_eq!(q.dispatch(&cancel).await.unwrap()["status"], "cancelling");
+    assert_eq!(publish().await.unwrap_err().code, "cancelled");
+    until(&q, Direction::Download, id, |v| v["status"] == "cancelled").await?;
+    assert!(!task.path.exists() && !staged.exists());
+    assert_eq!(q.db.count(None).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn sparse_range_recovery_verifies_hash_without_background_wake() -> Result<()> {
     let f = Fixture::new().await?;
     let q = f.queue().await?;

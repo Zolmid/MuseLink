@@ -2,6 +2,7 @@ mod command;
 mod daemon;
 mod enroll;
 mod files;
+mod http;
 mod inbox;
 mod language;
 mod messages;

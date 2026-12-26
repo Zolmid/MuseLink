@@ -19,8 +19,8 @@
 .device-details dt { font-size: 14px }
 .device-details dd { margin: 0; font-size: 18px; font-weight: 650; min-width: 0 }
 .portal label { font-size: 15px }
-.portal input, .portal select, .portal button { font: inherit; color: inherit }
-.portal .cta { cursor: pointer; color: #fff; font-weight: 600; border: 0; padding: 13px 24px }
+.portal input, .portal select { font: inherit; color: inherit }
+button.cta { font: inherit; font-weight: 600; cursor: pointer; border: 0 }
 .portal :is(input, select, button, .scroll):focus-visible { outline: 3px solid var(--accent); outline-offset: 4px }
 .activation-form label { display: flex; align-items: center; gap: 10px; margin-bottom: 22px; cursor: pointer }
 .activation-form input { width: 19px; height: 19px; flex-shrink: 0; accent-color: var(--accent); margin: 0 }
@@ -49,9 +49,4 @@
   .device-details dt:not(:first-child) { margin-top: 9px }
   .portal .cta { width: 100% }
 }
-@media (forced-colors: active) {
-  .portal .cta { border: 2px solid ButtonText }
-}
-.language-switch:not(:checked) ~ .wrap .alternate,
-.language-switch:checked ~ .wrap .original { display: none }
 .portal .back { margin-top: 20px }

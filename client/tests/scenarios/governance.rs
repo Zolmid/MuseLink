@@ -346,10 +346,14 @@ mod governance {
         forbidden(port, &b, accept.clone()).await?;
         let accepted = run(port, &c, accept).await?;
         assert_eq!(accepted["official_status"], "unverified");
-        assert_eq!(
-            command(port, &c, link.clone()).await?["next_tool"],
-            "connection.invite accept"
-        );
+        assert_eq!(accepted["status"], "official");
+        assert!(accepted.get("next_tool").is_none());
+        assert!(accepted.get("retrieve_with").is_none());
+        assert!(accepted.get("official_link").is_none());
+        let handoff = command(port, &c, link.clone()).await?;
+        assert_eq!(handoff["official_link"], "https://pair.example.invalid/placeholder");
+        assert_eq!(handoff["peer_muse_id"], aid);
+        assert!(handoff.get("next_tool").is_none());
         assert_eq!(command(port, &b, link).await?["op"], "error");
         let report = |v: u64, peer: &Value, conn: &str| {
             json!({"op":"connect_report","group_id":gid,"request_id":rid,"version":v,
@@ -465,6 +469,10 @@ mod governance {
         ] {
             let v = command(port, dir, check.clone()).await?;
             assert_eq!(v["official_connection_id"], own);
+            assert!(v.get("next_tool").is_none());
+            let history = command(port, dir, json!({"op":"connect_history"})).await?;
+            assert_eq!(history["items"][0]["official_connection_id"], own);
+            assert!(history.get("next_tool").is_none());
             assert!(!v.to_string().contains(other));
         }
         Ok(())
