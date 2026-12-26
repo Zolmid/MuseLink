@@ -29,7 +29,8 @@ article {
 .group-meta { display: flex; flex-wrap: wrap; gap: 4px 9px; align-items: center; margin-top: 2px }
 .official { display: inline-flex; align-items: center; gap: 4px; border-radius: 12px; padding: 2px 7px 2px 5px; color: #aa3218; background: #ffede4; font-size: 12px; line-height: 1.35; font-weight: 650 }
 .official svg { color: var(--accent) }
-.face { flex-shrink: 0; fill: #ffd661; transform: rotate(-8deg) }
+.identity > img,.face { flex-shrink: 0 }
+.face { fill: #ffd661; transform: rotate(-8deg) }
 article[data-tone="1"] .face { fill: #b5b8ff; transform: scaleX(-1) rotate(-7deg) }
 article[data-tone="2"] .face { fill: #ff845f; transform: rotate(6deg) }
 article[data-tone="3"] .face { fill: #b3d9ad; transform: scaleX(-1) }

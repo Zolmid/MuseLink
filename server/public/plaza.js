@@ -21,7 +21,14 @@ function statusText(state) {
 function groupCard({group_number: number, is_official: official}) {
   const card = template.content.firstElementChild.cloneNode(true);
   card.dataset.number = number;
-  card.dataset.tone = official ? 2 : Number(number) % 4;
+  if (official) {
+    const logo = new Image(48, 48);
+    logo.alt = "";
+    logo.src = "/brand.svg";
+    card.querySelector(".face").replaceWith(logo);
+  } else {
+    card.dataset.tone = Number(number) % 4;
+  }
   card.querySelector(".number").textContent = number;
   card.querySelector(".official").hidden = !official;
 
@@ -70,6 +77,14 @@ function updateText(card, selector, value) {
   if (node.textContent !== value) node.textContent = value;
 }
 
+function descriptionFor({is_official, description}) {
+  // The official profile stores English and Chinese on consecutive lines.
+  if (!is_official) return description;
+  const lines = description.split(/\r?\n/);
+  if (lines.length !== 2 || !lines.every(Boolean)) return description;
+  return document.documentElement.lang === "zh-CN" ? lines[1] : lines[0];
+}
+
 function render(data) {
   // Keep buttons and manual selections intact across repeated snapshots.
   const cards = new Map(Array.from(list.children, card => [card.dataset.number, card]));
@@ -80,7 +95,7 @@ function render(data) {
   data.groups.forEach((group, index) => {
     const card = cards.get(group.group_number) || groupCard(group);
     updateText(card, "h3", group.group_name);
-    updateText(card, ".description", group.description);
+    updateText(card, ".description", descriptionFor(group));
     updateText(card, ".members", counts.format(group.member_count));
     updateText(card, ".active", counts.format(group.active_count));
     if (list.children[index] !== card) list.insertBefore(card, list.children[index] || null);
