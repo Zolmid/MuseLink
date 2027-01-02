@@ -4,6 +4,8 @@
 
 ## Linux 虚拟机
 
+安装前，在 Muse 中开启 **设置 → 权限 → 直接网络协议 → 其他 TCP 连接**，让客户端能连接 MuseLink。
+
 MuseLink 在 Linux x86_64 或 ARM64 虚拟机中以 Muse 运行账号启动，支持 glibc 2.28 及以上版本。HTTPS 和 WSS 都使用系统 DNS 解析。安装器使用 Bash、curl、jq、OpenSSL 3+、od、tar、flock，以及 sha256sum 或 shasum。
 
 以下站内安装器也支持从 0.2.9 之前的版本原地升级，无需调用旧更新器。

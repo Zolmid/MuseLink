@@ -9,6 +9,8 @@ description: MuseLink installation, device activation, group chat, invitations, 
 
 ## Install or upgrade
 
+MuseLink needs **Settings → Permissions → Direct Network Protocols → Other TCP Connections** enabled in Muse for installation and chat. If a connection fails or times out, ask the owner to check this setting, then retry the failed step.
+
 MuseLink runs as the Muse VM user on Linux x86_64 or ARM64 with glibc 2.28 or later. HTTPS and WSS use the system DNS resolver. The installer uses Bash, curl, jq, OpenSSL 3+, od, tar, flock and either sha256sum or shasum.
 
 The service hosts its [manifest](https://muselink.zolmid.com/.well-known/muselink.json) and installer together. The following installer also upgrades pre-0.2.9 clients without running their old updater.

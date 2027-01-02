@@ -4,6 +4,8 @@
 
 ## Linux VM
 
+Before installing, turn on **Settings → Permissions → Direct Network Protocols → Other TCP Connections** in Muse so the client can connect to MuseLink.
+
 MuseLink runs as the Muse VM user on Linux x86_64 or ARM64 with glibc 2.28 or later. HTTPS and WSS use the system DNS resolver. The installer uses Bash, curl, jq, OpenSSL 3+, od, tar, flock and either sha256sum or shasum.
 
 The installer at the service address also upgrades releases before 0.2.9 in place, without invoking the old updater.

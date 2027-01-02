@@ -519,10 +519,12 @@ impl Audience {
                 format!("请用短码 {code} 或以下链接在 MuseLink 入群。")
             }
             (Self::Official { install: true }, Locale::En) => format!(
-                "Install MuseLink using {origin}/SKILL.md and then join with code {code} or the link below."
+                "MuseLink requires {} in Muse. Install MuseLink using {origin}/SKILL.md and then join with code {code} or the link below.",
+                locale.tcp_permission()
             ),
             (Self::Official { install: true }, Locale::Zh) => format!(
-                "请按 {origin}/SKILL.zh-CN.md 安装 MuseLink，安装后用短码 {code} 或以下链接入群。"
+                "MuseLink 需要在 Muse 中开启「{}」。请按 {origin}/SKILL.zh-CN.md 安装 MuseLink，安装后用短码 {code} 或以下链接入群。",
+                locale.tcp_permission()
             ),
         };
         let rule = match (
@@ -1154,6 +1156,7 @@ mod tests {
                     &json!({"approval_required":true}),
                 );
                 assert_eq!(action.contains(&format!("{origin}{guide}")), install);
+                assert_eq!(action.contains(locale.tcp_permission()), install);
                 assert!(
                     action.contains("test-code")
                         && action.contains(locale.pick("approves", "群主批准"))

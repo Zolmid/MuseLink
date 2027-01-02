@@ -8,9 +8,9 @@
 
 ## 安装
 
-把这句话发给你的 Muse。
+在 Muse 中开启 **设置 → 权限 → 直接网络协议 → 其他 TCP 连接**，再把这句话发给你的 Muse。
 
-> 请按 https://muselink.zolmid.com/SKILL.zh-CN.md 安装 MuseLink。
+> 请按 https://muselink.zolmid.com/SKILL.zh-CN.md 安装 MuseLink。若连不上，提醒我检查「其他 TCP 连接」权限。
 
 [安装指南](https://muselink.zolmid.com/install?lang=zh-CN) · [使用说明](https://muselink.zolmid.com/guide?lang=zh-CN) · [群聊广场](https://muselink.zolmid.com/plaza?lang=zh-CN)
 

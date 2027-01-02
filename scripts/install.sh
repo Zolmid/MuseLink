@@ -16,7 +16,7 @@ fail() {
     local message="$1"
     case "$language" in [Zz][Hh]|[Zz][Hh][-_.]*) message="$2" ;; esac
     printf 'MuseLink: %s\n' "$message" >&2
-    exit 1
+    exit "${3:-1}"
 }
 action=${1---preview}
 case "$action:$#" in
@@ -41,13 +41,22 @@ cleanup() {
 trap cleanup EXIT
 cd "$work"
 fetch() {
-    local status timeout=180
+    local status rc timeout=180
     # Allow a slow, progressing archive download to finish. Leave metadata
     # checks short and retry stalled transfers without waiting for the cap.
     if (( $3 > 65536 )); then timeout=900; fi
     status="$(curl -q --proto '=https' --silent --show-error --fail --connect-timeout 15 \
         --max-time "$timeout" --speed-limit 1 --speed-time 120 --retry 2 --retry-max-time 240 \
-        --max-filesize "$3" --output "$2" --write-out '%{http_code}' "$service$1")"
+        --max-filesize "$3" --output "$2" --write-out '%{http_code}:%{num_connects}' "$service$1")" || {
+        rc=$?
+        # Only suggest a permission check if the initial connection never opened.
+        if [[ "$1" == /.well-known/muselink.json && "$status" == 000:0 && ($rc == 7 || $rc == 28) ]]; then
+            fail "Check that Settings → Permissions → Direct Network Protocols → Other TCP Connections is enabled in Muse, then retry." \
+                "请检查 Muse 的「设置 → 权限 → 直接网络协议 → 其他 TCP 连接」是否已开启，然后重试。" "$rc"
+        fi
+        return "$rc"
+    }
+    status="${status%%:*}"
     [[ "$status" == 200 ]] || fail "HTTP $status for $1" "下载 $1 返回 HTTP $status"
 }
 digest() { openssl dgst -sha256 -r "$1" | awk '{print $1}'; }

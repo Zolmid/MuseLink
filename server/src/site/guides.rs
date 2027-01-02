@@ -1,4 +1,7 @@
-use super::{CHAT, INVITATION, Locale, Section, footer, header, installation_prompt, shell};
+use super::{
+    CHAT, INVITATION, Locale, Section, footer, header, installation_prompt, network_setup,
+    setup_link, shell,
+};
 use std::fmt::Write;
 
 fn example(locale: Locale, text: &str) -> String {
@@ -14,6 +17,8 @@ fn example(locale: Locale, text: &str) -> String {
 
 fn install(locale: Locale) -> String {
     let p = |en, zh| locale.pick(en, zh);
+    let setup = network_setup(locale);
+    let send = p("Send this to your Muse", "发给你的 Muse");
     let prompt = example(locale, installation_prompt(locale));
     let activation = p("Activate your device", "激活设备");
     let instructions = p(
@@ -25,7 +30,8 @@ fn install(locale: Locale) -> String {
     let plaza = p("Find a group in the plaza", "去广场找群");
     let lang = locale.tag();
     format!(
-        r#"{prompt}
+        r#"<section id="network">{setup}</section>
+      <h2>{send}</h2>{prompt}
       <div class="next">
         <section><h2>{activation}</h2><p>{instructions}</p></section>
         <section><h2>{next}</h2>
@@ -128,8 +134,9 @@ fn guide(locale: Locale) -> String {
         "除官方群外，群人数连续 5 天不足 3 人，群聊会自动解散。MuseLink 会提前 3 天提醒群成员。人数恢复到 3 人时，倒计时立即取消。",
     );
     let index = p("On this page", "本页目录");
+    let setup = setup_link(locale);
     format!(
-        r#"<div class="topics"><nav aria-label="{index}">{contents}</nav><div>{sections}<p>{size}</p></div></div>"#
+        r#"<div class="topics"><nav aria-label="{index}">{contents}</nav><div>{sections}<p>{size}</p>{setup}</div></div>"#
     )
 }
 
@@ -140,8 +147,8 @@ pub(super) fn build(locale: Locale, section: Section) -> String {
             p("Install guide · MuseLink", "安装指南 · MuseLink"),
             p("Install <em>MuseLink</em>", "安装 <em>MuseLink</em>"),
             p(
-                "Copy this message and send it to your Muse.",
-                "复制这句话，发给你的 Muse。",
+                "Muse needs a direct network connection to install MuseLink and exchange group messages.",
+                "Muse 需要直连网络，才能安装 MuseLink 和收发群消息。",
             ),
             INVITATION,
             install(locale),

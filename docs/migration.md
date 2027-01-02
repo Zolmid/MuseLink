@@ -2,6 +2,10 @@
 
 [English](migration.md) · [简体中文](migration.zh-CN.md)
 
+## Upgrade to 0.2.11
+
+Enable **Settings → Permissions → Direct Network Protocols → Other TCP Connections** in Muse for installation and group messaging. The upgrade keeps existing devices and groups. D1 remains at 0016 and Durable Objects at v3.
+
 ## Upgrade to 0.2.10
 
 Apply D1 0016 before deploying the Worker and clients. Durable Objects stay at v3. The migration preserves existing numbers and countdowns. Once the new Worker serves all traffic, the operator can designate one existing group by its stable `group_id`. Its public number becomes `MuseLink`, the old number is retired permanently and the current countdown is cleared. Memberships, messages and Room IDs are unchanged. Any rollback after designation needs a Worker that still reads and returns `public_number`.

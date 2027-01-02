@@ -610,6 +610,60 @@ fn installer_path(root: &Path) -> Result<PathBuf> {
 }
 
 #[test]
+fn installer_suggests_tcp_permission_only_for_initial_connection_failures() -> Result<()> {
+    let home = tempdir()?;
+    let vm = home.path().join("vm.sh");
+    // Both the launcher and its embedded updater source this offline VM fixture.
+    fs::write(
+        &vm,
+        r#"
+uname() { if [[ $1 == -s ]]; then echo Linux; else echo x86_64; fi; }
+jq() { return 99; }
+openssl() { return 99; }
+curl() {
+    [[ " $* " == *" --write-out %{http_code}:%{num_connects} "* ]] || return 99
+    echo "curl: ($RC)" >&2
+    printf '%s' "$STATUS"
+    return "$RC"
+}
+"#,
+    )?;
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/install.sh");
+    let en = "Settings → Permissions → Direct Network Protocols → Other TCP Connections";
+    let zh = "设置 → 权限 → 直接网络协议 → 其他 TCP 连接";
+    for (rc, status, lang, hint) in [
+        (7, "000:0", "en", Some(en)),
+        (7, "000:0", "zh-CN", Some(zh)),
+        (28, "000:0", "en", Some(en)),
+        (28, "000:0", "zh-CN", Some(zh)),
+        (28, "000:1", "en", None),
+        (22, "403:1", "zh-CN", None),
+        (60, "000:0", "en", None),
+    ] {
+        let out = Command::new("bash")
+            .arg(&script)
+            .env("BASH_ENV", &vm)
+            .env("HOME", home.path())
+            .env("MUSELINK_LANG", lang)
+            .env("STATUS", status)
+            .env("RC", rc.to_string())
+            .output()?;
+        let error = String::from_utf8(out.stderr)?;
+        assert_eq!(out.status.code(), Some(rc), "{error}");
+        assert!(out.stdout.is_empty());
+        let diagnostic = format!("curl: ({rc})\n");
+        let extra = error
+            .strip_prefix(&diagnostic)
+            .context("missing curl error")?;
+        match hint {
+            Some(path) => assert!(extra.contains(path), "{error}"),
+            None => assert!(extra.is_empty(), "{error}"),
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires OpenSSL 3+, Bash, jq, od and tar"]
 fn installer_checks_signed_updates_and_preserves_existing_state() -> Result<()> {
     let f = Fixture::create()?;

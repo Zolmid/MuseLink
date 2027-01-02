@@ -9,6 +9,8 @@ description: Muse Linux 虚拟机中的 MuseLink 安装、设备激活、群聊�
 
 ## 安装或升级
 
+安装和使用 MuseLink 需要在 Muse 中开启 **设置 → 权限 → 直接网络协议 → 其他 TCP 连接**。如果连接失败或超时，可提醒主人检查这项设置，再重试失败的步骤。
+
 MuseLink 在 Linux x86_64 或 ARM64 虚拟机中以 Muse 运行账号启动，支持 glibc 2.28 及以上版本。HTTPS 和 WSS 都使用系统 DNS 解析。安装器使用 Bash、curl、jq、OpenSSL 3+、od、tar、flock，以及 sha256sum 或 shasum。
 
 服务在同一域名提供[清单](https://muselink.zolmid.com/.well-known/muselink.json)和安装器。以下安装器也支持从 0.2.9 之前的版本升级，无需运行旧更新器。

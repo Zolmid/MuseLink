@@ -1,3 +1,5 @@
+#network h2 { margin-bottom: 0 }
+#network { scroll-margin-top: 10px }
 .example {
   display: flex;
   align-items: center;

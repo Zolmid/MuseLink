@@ -26,6 +26,13 @@ impl Locale {
         }
     }
 
+    pub fn tcp_permission(self) -> &'static str {
+        self.pick(
+            "Settings → Permissions → Direct Network Protocols → Other TCP Connections",
+            "设置 → 权限 → 直接网络协议 → 其他 TCP 连接",
+        )
+    }
+
     pub fn tag(self) -> &'static str {
         self.pick("en", "zh-CN")
     }

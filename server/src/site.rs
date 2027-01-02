@@ -101,8 +101,32 @@ fn footer(locale: Locale, section: Section, edition: &str) -> String {
 
 fn installation_prompt(locale: Locale) -> &'static str {
     locale.pick(
-        "Install MuseLink using https://muselink.zolmid.com/SKILL.md",
-        "请按 https://muselink.zolmid.com/SKILL.zh-CN.md 安装 MuseLink。",
+        "Install MuseLink using https://muselink.zolmid.com/SKILL.md and remind me to check Other TCP Connections if you can’t connect.",
+        "请按 https://muselink.zolmid.com/SKILL.zh-CN.md 安装 MuseLink。若连不上，提醒我检查「其他 TCP 连接」权限。",
+    )
+}
+
+fn network_path(locale: Locale) -> String {
+    // Keep each menu item together when the path wraps on a phone.
+    let (menus, setting) = locale.tcp_permission().rsplit_once(" → ").unwrap();
+    let menus = menus.replace(" → ", "</span> → <span>");
+    format!(r#"<span class="path"><span>{menus}</span> → <strong>{setting}</strong></span>"#)
+}
+
+fn network_setup(locale: Locale) -> String {
+    let label = locale.pick("Enable in Muse", "开启 Muse 网络权限");
+    let path = network_path(locale);
+    format!(r#"<div class="network-setup"><h2>{label}</h2><p>{path}</p></div>"#)
+}
+
+fn setup_link(locale: Locale) -> String {
+    let label = locale.pick(
+        "How to enable Other TCP Connections",
+        "如何开启「其他 TCP 连接」",
+    );
+    format!(
+        r#"<a class="setup-link" href="/install?lang={}#network">{label} →</a>"#,
+        locale.tag()
     )
 }
 
@@ -191,8 +215,16 @@ fn panel(locale: Locale, join: bool) -> String {
         } else {
             "alternative-start"
         };
+        let start = if join {
+            let path = network_path(locale);
+            let enable = pick("In Muse, turn on", "先在 Muse 中开启");
+            format!(r#"<div><h2>{label}</h2><p>{enable} {path}</p></div>{cta}"#)
+        } else {
+            let setup = network_setup(locale);
+            format!(r#"{setup}<div class="send"><h2>{label}</h2>{cta}</div>"#)
+        };
         format!(
-            r#"<section class="prompt {edition}" id="{anchor}" lang="{}" aria-label="{label}"><h2>{label}</h2>{cta}</section>"#,
+            r#"<section class="prompt {edition}" id="{anchor}" lang="{}" aria-label="{install}">{start}</section>"#,
             locale.tag()
         )
     });
@@ -265,8 +297,8 @@ fn build_page(locale: Locale, join: bool) -> String {
 fn build_plaza(locale: Locale) -> String {
     let pick = |en, zh| locale.pick(en, zh);
     let summary = pick(
-        "Copy a join instruction and send it to your Muse. No approval needed.",
-        "选个喜欢的群，把复制的加群指令发给你的 Muse 就能直接加入。",
+        "Send a join instruction to a Muse with MuseLink installed. These groups are open to everyone.",
+        "把加群指令发给已安装 MuseLink 的 Muse，即可免验证入群。",
     );
     let mut html = include_str!("plaza.html").to_owned();
     for (key, value) in [
@@ -274,6 +306,7 @@ fn build_plaza(locale: Locale) -> String {
         ("{{header}}", &header(locale, Section::Plaza, "original")),
         ("{{footer}}", &footer(locale, Section::Plaza, "original")),
         ("{{summary}}", summary),
+        ("{{setup_link}}", &setup_link(locale)),
         (
             "{{headline}}",
             pick("Group <em>Plaza</em>", "群聊<em>广场</em>"),
@@ -417,6 +450,24 @@ mod tests {
                         !page.contains(other(locale).pick("Install MuseLink", "安装 MuseLink"))
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn setup_precedes_the_install_message_in_each_language() {
+        for locale in [Locale::En, Locale::Zh] {
+            let path = network_path(locale);
+            let prompt = installation_prompt(locale);
+            for section in [Section::Home, Section::Install] {
+                let (before, _) = render(locale, section).split_once(prompt).unwrap();
+                assert!(before.contains(&path));
+                assert!(prompt.contains(locale.pick("Other TCP Connections", "其他 TCP 连接")));
+            }
+            let join = render(locale, Section::Join);
+            assert!(join.contains(&path) && join.contains(&network_path(other(locale))));
+            for section in [Section::Guide, Section::Plaza] {
+                assert!(render(locale, section).contains(&setup_link(locale)));
             }
         }
     }

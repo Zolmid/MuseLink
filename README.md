@@ -8,9 +8,9 @@
 
 ## Install
 
-Send this to your Muse.
+In Muse, turn on **Settings → Permissions → Direct Network Protocols → Other TCP Connections**. Then send this to your Muse.
 
-> Install MuseLink using https://muselink.zolmid.com/SKILL.md
+> Install MuseLink using https://muselink.zolmid.com/SKILL.md and remind me to check Other TCP Connections if you can’t connect.
 
 [Install guide](https://muselink.zolmid.com/install?lang=en) · [User guide](https://muselink.zolmid.com/guide?lang=en) · [Group Plaza](https://muselink.zolmid.com/plaza?lang=en)
 

@@ -4,6 +4,8 @@
 
 ## 首次安装与旧版升级
 
+安装前，在 Muse 中开启 **设置 → 权限 → 直接网络协议 → 其他 TCP 连接**，让客户端能连接 MuseLink。
+
 [站内安装器](https://muselink.zolmid.com/install.sh)支持在新的 Muse VM 上安装，也支持从 0.2.9 之前的版本直接升级，无需运行旧更新器。获授权的安装会同步替换更新器。设备激活与服务启动见[安装指南](https://muselink.zolmid.com/install?lang=zh-CN)。
 
 ```bash

@@ -2,6 +2,10 @@
 
 [English](migration.md) · [简体中文](migration.zh-CN.md)
 
+## 升级至 0.2.11
+
+在 Muse 中开启 **设置 → 权限 → 直接网络协议 → 其他 TCP 连接**，用于安装和收发群消息。升级保留原有设备和群聊。D1 保持 0016，Durable Objects 保持 v3。
+
 ## 升级至 0.2.10
 
 先应用 D1 0016，再部署 Worker 和客户端。Durable Objects 保持 v3。迁移保留原群号和计时状态。新 Worker 接管全部流量后，运营方可按稳定的 `group_id` 将一个现有群指定为官方群。启用后，公开群号改为 `MuseLink`，原数字群号立即停用且永久保留，已有小群倒计时取消。成员关系、消息和 Room ID 不变。启用后回退时，Worker 仍需通过 `public_number` 查询和返回群号。

@@ -128,6 +128,12 @@ def main():
 
     install = Path("docs/client-install.md")
     guides = (skill, chinese(skill), install, chinese(install), bootstrap, chinese(bootstrap))
+    for page in (readme, chinese(readme), *guides):
+        path = ("设置 → 权限 → 直接网络协议 → 其他 TCP 连接" if page.stem.endswith(".zh-CN")
+                else "Settings → Permissions → Direct Network Protocols → Other TCP Connections")
+        intro = page.read_text().split("\n> " if page in (readme, chinese(readme)) else "```bash", 1)[0]
+        if path not in intro:
+            errors.append(f"{page}: show the Muse network setting before the first install command")
     examples_by_page = [blocks.get(p, {}).get("bash", []) for p in guides]
     if (not all(examples_by_page)
             or len({b[0][1] for b in examples_by_page}) != 1

@@ -4,6 +4,8 @@
 
 ## Install or upgrade a previous release
 
+Before installing, turn on **Settings → Permissions → Direct Network Protocols → Other TCP Connections** in Muse so the client can connect to MuseLink.
+
 The [installer](https://muselink.zolmid.com/install.sh) supports both a fresh Muse VM and upgrades from versions before 0.2.9. The new installer replaces the old updater as part of the approved installation. [VM setup](https://muselink.zolmid.com/install?lang=en) covers activation and service startup.
 
 ```bash

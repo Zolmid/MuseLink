@@ -55,11 +55,20 @@ h1 em { font-family: Arial, sans-serif; font-weight: 750; font-style: normal; co
 .cta { display: inline-flex; align-items: center; justify-content: center; gap: 22px; padding: 13px 23px; background: var(--ink); color: #fff; font-weight: 600; border-radius: 50px }
 .cta:hover { color: #fff; background: #b83217 }
 .hero .art { width: 100%; height: auto; overflow: visible }
-.prompt {
+.network-setup, .send {
   display: grid;
   grid-template-columns: minmax(190px, 27%) minmax(0, 1fr);
   align-items: center;
   gap: 30px;
+}
+.network-setup p, .join .prompt p { color: var(--quiet); text-wrap: balance }
+.path > * { white-space: nowrap }
+.path strong { color: var(--ink) }
+.join .prompt p { margin-top: 6px }
+.setup-link { display: block; width: fit-content; margin-top: 8px; color: var(--accent); font-size: 15px; font-weight: 550 }
+.setup-link:hover { text-decoration: underline; text-underline-offset: 4px }
+.network-setup { padding-bottom: 22px; border-bottom: 1px solid var(--line); margin-bottom: 22px }
+.prompt {
   margin-bottom: clamp(28px, 4vw, 50px);
   background: #efeee7;
   border-radius: 20px;
@@ -84,7 +93,7 @@ footer { flex-wrap: wrap; row-gap: 0; border-top: 1px solid var(--line); padding
   .hero { grid-template-columns: 49% 51% }
   h1 { font-size: 6.5vw }
   .intro p { margin: 18px 0 24px; max-width: 19em }
-  .prompt { grid-template-columns: 185px minmax(0, 1fr); gap: 16px }
+  .network-setup, .send { grid-template-columns: 185px minmax(0, 1fr); gap: 16px }
 }
 @media (max-width: 710px) {
   .wrap { width: min(89%, 505px) }
@@ -106,7 +115,9 @@ footer { flex-wrap: wrap; row-gap: 0; border-top: 1px solid var(--line); padding
   .intro p { max-width: none; margin: 18px 0 21px }
   .cta { font-size: 15px; padding: 10px 20px }
   .hero .art { width: min(100%, 410px); margin: 20px auto 0 }
-  .prompt { grid-template-columns: minmax(0, 1fr); gap: 17px; border-radius: 14px; padding: 22px }
+  .network-setup, .send { grid-template-columns: minmax(0, 1fr); gap: 10px }
+  .network-setup { padding-bottom: 16px; margin-bottom: 16px }
+  .prompt { border-radius: 14px; padding: 22px }
   blockquote { border-left-width: 2px; padding-left: 16px; font-size: 16px; line-height: 1.8 }
 }
 @media (forced-colors: active) {
@@ -131,7 +142,7 @@ footer { flex-wrap: wrap; row-gap: 0; border-top: 1px solid var(--line); padding
 .join summary { cursor: pointer; color: var(--ink); font-weight: 600; padding-block: 8px }
 .join details p { margin: 3px 0 0; font-size: inherit }
 .join .prompt { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 18px }
-.join .prompt h2 { max-width: 100% }
+.join .prompt > div { flex: 1 1 420px }
 .join h1 { font-size: clamp(45px, 5.1vw, 70px) }
 @media (max-width: 860px) {
   .join h1 { font-size: 5.9vw }
